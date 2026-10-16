@@ -1,0 +1,20 @@
+[package]
+name = "crate-config"
+description = "Port of pgBackRest src/config — config option/command types and build.rs codegen from upstream build/config.yaml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+# yaml-rust2: parse upstream config.yaml (tolerates duplicate keys, preserves order)
+yaml-rust2 = "0.13"
+
+[dependencies]
+# phf: compile-time perfect-hash map for O(1) option-name→metadata lookup at runtime
+phf = { version = "0.11", features = ["macros"] }
+
+[lints]
+workspace = true
