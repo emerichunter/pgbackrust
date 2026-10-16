@@ -9,12 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-# yaml-rust2: parse upstream config.yaml (tolerates duplicate keys, preserves order)
-yaml-rust2 = "0.13"
+# None. build.rs parses the upstream config.yaml subset with a hand-rolled parser
+# (AGENTS.md R8: zero dependencies, matching upstream's own dependency-free runtime).
 
 [dependencies]
-# phf: compile-time perfect-hash map for O(1) option-name→metadata lookup at runtime
-phf = { version = "0.11", features = ["macros"] }
+# None. OPTION_MAP is a generated sorted static table with binary search (see build.rs).
 
 [lints]
 workspace = true

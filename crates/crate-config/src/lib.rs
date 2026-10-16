@@ -14,8 +14,8 @@
 //! - [`ConfigOptionType`] — type tag for each option value type.
 //! - [`OptionMeta`] — static array indexed by [`ConfigOption`] discriminant, carrying type,
 //!   default value, min/max range, and boolean flags (negate, reset, internal, secure).
-//! - [`OPTION_MAP`](phf::Map) — compile-time perfect-hash map from option name
-//!   (as a `&str`) to `(ConfigOption, bool, bool, bool)` for O(1) lookup.
+//! - [`OPTION_MAP`] — generated sorted static table from option name (as a `&str`) to
+//!   `(ConfigOption, bool, bool, bool)`, looked up by binary search with no runtime dependency.
 //!
 //! # Lookup API
 //!
@@ -257,9 +257,9 @@ mod tests {
         );
     }
 
-    /// The phf map should contain live entries for all options.
+    /// The lookup table should contain live entries for all options.
     #[test]
-    fn test_phf_map_contains_all_options() {
+    fn test_option_map_contains_all_options() {
         for name in &[
             "allow-root",
             "stanza",
@@ -284,7 +284,7 @@ mod tests {
         ] {
             assert!(
                 OPTION_MAP.contains_key(name),
-                "phf map should contain '{name}'"
+                "lookup table should contain '{name}'"
             );
         }
     }
