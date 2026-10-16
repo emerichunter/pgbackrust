@@ -67,14 +67,14 @@ pub struct CfgParseOptionResult {
 /// Returns `None` when the name is not found (not a known option and not a deprecation alias).
 #[must_use]
 pub fn cfg_parse_option_name(name: &str) -> Option<CfgParseOptionResult> {
-    OPTION_MAP.get(name).map(|&(id, negate, reset, deprecated)| {
-        CfgParseOptionResult {
+    OPTION_MAP
+        .get(name)
+        .map(|&(id, negate, reset, deprecated)| CfgParseOptionResult {
             id,
             negate,
             reset,
             deprecated,
-        }
-    })
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -138,7 +138,11 @@ mod tests {
             let result = cfg_parse_option_name(name);
             assert!(result.is_some(), "expected to find option '{name}'");
             let res = result.unwrap();
-            assert_eq!(res.id.to_string(), *name, "option id display should match name");
+            assert_eq!(
+                res.id.to_string(),
+                *name,
+                "option id display should match name"
+            );
         }
     }
 
@@ -161,7 +165,10 @@ mod tests {
         // The live name should NOT be deprecated
         let live = cfg_parse_option_name("pg-path");
         assert!(live.is_some());
-        assert!(!live.unwrap().deprecated, "pg-path should not be deprecated");
+        assert!(
+            !live.unwrap().deprecated,
+            "pg-path should not be deprecated"
+        );
     }
 
     /// All 22 commands exist in the enum and display correctly.
@@ -200,7 +207,8 @@ mod tests {
     /// At least 20 options exist in the enum.
     #[test]
     fn test_option_enum_variants() {
-        assert!(CFG_OPTION_TOTAL >= 20, "expected at least 20 options, got {CFG_OPTION_TOTAL}");
+        // Compile-time guarantee: the generated table must never come back empty.
+        const { assert!(CFG_OPTION_TOTAL >= 20, "expected at least 20 options") };
         assert_eq!(ConfigOption::Stanza.to_string(), "stanza");
         assert_eq!(ConfigOption::CompressType.to_string(), "compress-type");
         assert_eq!(ConfigOption::BufferSize.to_string(), "buffer-size");
@@ -210,8 +218,11 @@ mod tests {
     #[test]
     fn test_build_rs_generated_file_integrity() {
         assert_eq!(CFG_COMMAND_TOTAL, 22, "expected CFG_COMMAND_TOTAL = 22");
-        assert!(CFG_OPTION_TOTAL > 0, "expected CFG_OPTION_TOTAL > 0");
-        assert!(OPTION_MAP.len() >= CFG_OPTION_TOTAL, "OPTION_MAP should have at least as many entries as options");
+        const { assert!(CFG_OPTION_TOTAL > 0, "expected CFG_OPTION_TOTAL > 0") };
+        assert!(
+            OPTION_MAP.len() >= CFG_OPTION_TOTAL,
+            "OPTION_MAP should have at least as many entries as options"
+        );
     }
 
     /// CFG_COMMAND_TOTAL must be exactly 22.
@@ -224,25 +235,57 @@ mod tests {
     #[test]
     fn test_option_defaults_parsed() {
         // stanza has no default
-        assert!(OPTION_META[ConfigOption::Stanza as usize].default_value.is_none());
+        assert!(
+            OPTION_META[ConfigOption::Stanza as usize]
+                .default_value
+                .is_none()
+        );
         // dry-run defaults to false
-        assert_eq!(OPTION_META[ConfigOption::DryRun as usize].default_value, Some("false"));
+        assert_eq!(
+            OPTION_META[ConfigOption::DryRun as usize].default_value,
+            Some("false")
+        );
         // online defaults to true
-        assert_eq!(OPTION_META[ConfigOption::Online as usize].default_value, Some("true"));
+        assert_eq!(
+            OPTION_META[ConfigOption::Online as usize].default_value,
+            Some("true")
+        );
         // verbose defaults to false
-        assert_eq!(OPTION_META[ConfigOption::Verbose as usize].default_value, Some("false"));
+        assert_eq!(
+            OPTION_META[ConfigOption::Verbose as usize].default_value,
+            Some("false")
+        );
     }
 
     /// The phf map should contain live entries for all options.
     #[test]
     fn test_phf_map_contains_all_options() {
         for name in &[
-            "allow-root", "stanza", "pg-path", "repo-type", "repo-path",
-            "compress-type", "log-level-console", "online", "force", "delta",
-            "process-max", "archive-timeout", "protocol-timeout", "buffer-size",
-            "verbose", "target", "type", "backup-standby", "link-all", "resume",
+            "allow-root",
+            "stanza",
+            "pg-path",
+            "repo-type",
+            "repo-path",
+            "compress-type",
+            "log-level-console",
+            "online",
+            "force",
+            "delta",
+            "process-max",
+            "archive-timeout",
+            "protocol-timeout",
+            "buffer-size",
+            "verbose",
+            "target",
+            "type",
+            "backup-standby",
+            "link-all",
+            "resume",
         ] {
-            assert!(OPTION_MAP.contains_key(name), "phf map should contain '{name}'");
+            assert!(
+                OPTION_MAP.contains_key(name),
+                "phf map should contain '{name}'"
+            );
         }
     }
 
