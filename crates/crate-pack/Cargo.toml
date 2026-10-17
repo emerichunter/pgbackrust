@@ -1,0 +1,24 @@
+[package]
+name = "crate-pack"
+description = "Rust port of pgBackRest src/common/type/pack — the pack wire-format codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# crate-types for Buffer (the pack bytes container) and crate-error for the upstream error codes
+# thrown by pack.c (format, assert, file-read). No external crates (AGENTS.md R8): the pack codec
+# is a faithful std-only reimplementation of the wire format — no serde, no bindgen.
+crate-types = { workspace = true }
+crate-error = { workspace = true }
+
+[dev-dependencies]
+# crate-types is already a normal dependency; it is repeated here so the integration test in
+# tests/ can construct a Buffer for write_bin. Workspace path crate, not an external dependency.
+crate-types = { workspace = true }
+
+[lints]
+workspace = true

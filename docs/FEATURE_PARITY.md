@@ -68,7 +68,7 @@ Upstream reference: /root/pgbackrest.
 |---|---|---|---|
 | Config + codegen | build/config.yaml src/config | crate-config | ported (round 2. build.rs codegen from config.yaml. 202 options. 22 commands. 11 tests) |
 | Error codes | build/error.yaml src/common/error | crate-error | ported (round 1. 8 tests) |
-| Pack codec | src/common/type/pack.c | crate-pack | not-started |
+| Pack codec | src/common/type/pack.c | crate-pack | ported (round 2. wire format verified against upstream packTest.c golden hex. 11 parity tests + 6 varint unit tests) |
 | Types (buffer. list. kvl. variant. json. ini) | src/common/type | crate-types | ported (round 1. buffer+hex only. 12 tests) |
 | IO + filters | src/common/io | crate-io | not-started |
 | Crypto (hash. cipher) | src/common/crypto | crate-crypto | not-started |

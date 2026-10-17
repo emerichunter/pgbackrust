@@ -6,7 +6,13 @@
 # comment.
 [workspace]
 resolver = "2"
-members = ["crates/crate-error", "crates/crate-log", "crates/crate-types", "crates/crate-config"]
+members = [
+    "crates/crate-error",
+    "crates/crate-log",
+    "crates/crate-types",
+    "crates/crate-config",
+    "crates/crate-pack",
+]
 
 [workspace.package]
 version = "0.1.0"
