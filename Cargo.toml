@@ -7,6 +7,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/crate-crypto",
     "crates/crate-error",
     "crates/crate-log",
     "crates/crate-types",
@@ -53,3 +54,18 @@ thiserror = "2"
 crate-types = { path = "crates/crate-types" }
 crate-log = { path = "crates/crate-log" }
 crate-error = { path = "crates/crate-error" }
+crate-pack = { path = "crates/crate-pack" }
+
+# Approved crypto dependencies for Round 3 crate-crypto port (AGENTS.md R8 exception).
+# All are pure-Rust crates from the RustCrypto family (no unsafe, no FFI, no openssl linkage):
+#   aes + cbc for AES-256-CBC block-cipher + CBC mode
+#   hmac for HMAC-SHA2 (keyed-hash message authentication)
+#   sha2 / sha1 / md-5 for the digest types upstream uses (hash.h declares sha-1, md-5, sha-256)
+#   xxhash-rust for the XXH3 128-bit variant upstream uses (xxhash.c, NOT XXH64)
+aes = "0.9.3"
+cbc = "0.2.1"
+hmac = "0.13.0"
+sha2 = "0.11.1"
+sha1 = "0.11.0"
+md-5 = "0.11.0"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }

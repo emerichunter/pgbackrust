@@ -77,8 +77,16 @@ synchronous and this is a deliberate match).
   build time. Option names. defaults. dependencies. groups. validation. identical.
 - **Compression.** IO filter trait matching upstream filter chains. gz. bz2. lz4. zstd.
   Defaults identical to upstream (check current defaults at port time).
-- **Crypto.** cipherBlock format (AES-256-CBC + HMAC key derivation) is a HARD
-  compatibility surface. Do not modernize it. Implement it byte-identically.
+- **Crypto.** cipherBlock format (AES-256-CBC with EVP_BytesToKey key derivation, digest
+  supplied by the cipher spec) is a HARD compatibility surface. Do not modernize it.
+  Implement it byte-identically.
+  **Approved dependency exception (user-approved 2026-10-16).** The primitives come from
+  RustCrypto instead of being hand-rolled: `aes`, `cbc`, `hmac`, `sha2`, `sha1`, `md-5`,
+  `xxhash-rust`. Rationale: hand-rolled AES/HMAC/SHA puts ~2500 lines of security-critical
+  code in front of a human reviewer, has no AES-NI, and would fail R6. The parts that decide
+  compatibility (EVP_BytesToKey, the `Salted__` framing, the cipher spec pack format, the
+  hash type ids) stay our own code and are tested against the real `openssl` CLI. Every other
+  crate keeps the zero-dependency rule.
 - **No .c.inc emulation.** Upstream uses .c.inc include-twice files. Rust expresses this
   with generics and modules. Do not copy the pattern.
 - **No memContext emulation.** Upstream manual memory trees become scoped lifetimes and
