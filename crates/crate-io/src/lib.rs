@@ -58,6 +58,7 @@
 
 pub mod buffer_read;
 pub mod buffer_write;
+pub mod compress;
 pub mod fd;
 pub mod fd_read;
 pub mod fd_write;

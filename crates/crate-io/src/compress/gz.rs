@@ -1,0 +1,247 @@
+//! gzip filter — port of `src/common/compress/gz/{compress.c,decompress.c}`.
+//!
+//! Upstream calls `deflateInit2(level, Z_DEFLATED, (raw ? 0 : WANT_GZ) | WINDOW_BITS, 9,
+//! Z_DEFAULT_STRATEGY)`, where `WINDOW_BITS = 15` and `WANT_GZ = 16`:
+//!
+//! - `raw = false` → windowBits 31 → **gzip wrapper** (`GZ_EXT` `.gz`)
+//! - `raw = true`  → windowBits 15 → **raw deflate**, no wrapper
+//!
+//! Level `-1` means `Z_DEFAULT_COMPRESSION`, which zlib treats as 6.
+
+use std::io::Write as _;
+
+use crate_types::Buffer;
+
+use super::{CompressType, OutputPump, compress_param_list, decompress_param_list};
+use crate::filter::Filter;
+
+/// `STRID5("gz-cmp", 0x20d1ef470)`.
+pub const GZ_COMPRESS_FILTER_TYPE: u64 = 0x20d1ef470;
+/// `STRID5("gz-dcmp", 0x41a326f470)`.
+pub const GZ_DECOMPRESS_FILTER_TYPE: u64 = 0x41a326f470;
+
+/// zlib's "use the default level" sentinel (`Z_DEFAULT_COMPRESSION`).
+const LEVEL_DEFAULT: i32 = -1;
+
+fn level_to_compression(level: i32) -> flate2::Compression {
+    if level == LEVEL_DEFAULT {
+        flate2::Compression::new(6)
+    } else {
+        flate2::Compression::new(level as u32)
+    }
+}
+
+enum Encoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Raw(flate2::write::DeflateEncoder<Vec<u8>>),
+}
+
+impl Encoder {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Gzip(enc) => enc.write_all(data),
+            Self::Raw(enc) => enc.write_all(data),
+        }
+    }
+
+    fn produced(&mut self) -> &[u8] {
+        match self {
+            Self::Gzip(enc) => enc.get_mut(),
+            Self::Raw(enc) => enc.get_mut(),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            // Writing into a Vec cannot fail.
+            Self::Gzip(enc) => enc.finish().expect("gzip finish into Vec"),
+            Self::Raw(enc) => enc.finish().expect("deflate finish into Vec"),
+        }
+    }
+}
+
+enum Decoder {
+    Gzip(flate2::write::GzDecoder<Vec<u8>>),
+    Raw(flate2::write::DeflateDecoder<Vec<u8>>),
+}
+
+impl Decoder {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Gzip(dec) => dec.write_all(data),
+            Self::Raw(dec) => dec.write_all(data),
+        }
+    }
+
+    fn produced(&mut self) -> &[u8] {
+        match self {
+            Self::Gzip(dec) => dec.get_mut(),
+            Self::Raw(dec) => dec.get_mut(),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Self::Gzip(dec) => dec.finish().expect("gzip decoder finish"),
+            Self::Raw(dec) => dec.finish().expect("deflate decoder finish"),
+        }
+    }
+}
+
+/// gzip compressing filter.
+#[derive(Debug)]
+pub struct GzCompress {
+    encoder: Option<Encoder>,
+    pump: OutputPump,
+    param: Vec<u8>,
+    finished: bool,
+}
+
+impl GzCompress {
+    /// Create a compressing filter (`gzCompressNew(level, raw)`).
+    ///
+    /// # Errors
+    /// CompressionError when the parameter pack cannot be built.
+    pub fn new(level: i32, raw: bool) -> crate::Result<Self> {
+        let compression = level_to_compression(level);
+        let encoder = if raw {
+            Encoder::Raw(flate2::write::DeflateEncoder::new(Vec::new(), compression))
+        } else {
+            Encoder::Gzip(flate2::write::GzEncoder::new(Vec::new(), compression))
+        };
+
+        Ok(Self {
+            encoder: Some(encoder),
+            pump: OutputPump::default(),
+            param: compress_param_list(level, raw)?,
+            finished: false,
+        })
+    }
+}
+
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Gzip(_) => "GzipEncoder",
+            Self::Raw(_) => "DeflateEncoder",
+        })
+    }
+}
+
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Gzip(_) => "GzipDecoder",
+            Self::Raw(_) => "DeflateDecoder",
+        })
+    }
+}
+
+impl Filter for GzCompress {
+    fn filter_type(&self) -> u64 {
+        GZ_COMPRESS_FILTER_TYPE
+    }
+
+    fn param_list(&self) -> Option<&[u8]> {
+        Some(&self.param)
+    }
+
+    fn process_in_out(&mut self, input: Option<&Buffer>, output: &mut Buffer) {
+        match input {
+            Some(input) => {
+                let encoder = self.encoder.as_mut().expect("encoder open");
+                encoder
+                    .write(input.bytes())
+                    .expect("in-memory compression cannot fail");
+                let produced = encoder.produced();
+                self.pump.sync(produced);
+            }
+            None if !self.finished => {
+                let encoder = self.encoder.take().expect("encoder open");
+                let produced = encoder.finish();
+                self.pump.sync(&produced);
+                self.finished = true;
+            }
+            None => {}
+        }
+
+        self.pump.emit(output);
+        if self.pump.remaining() == 0 {
+            self.pump.compact();
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.finished && self.pump.remaining() == 0
+    }
+}
+
+/// gzip decompressing filter.
+#[derive(Debug)]
+pub struct GzDecompress {
+    decoder: Option<Decoder>,
+    pump: OutputPump,
+    param: Vec<u8>,
+    finished: bool,
+}
+
+impl GzDecompress {
+    /// Create a decompressing filter (`gzDecompressNew(raw)`). Infallible in upstream too.
+    #[must_use]
+    pub fn new(raw: bool) -> Self {
+        let decoder = if raw {
+            Decoder::Raw(flate2::write::DeflateDecoder::new(Vec::new()))
+        } else {
+            Decoder::Gzip(flate2::write::GzDecoder::new(Vec::new()))
+        };
+
+        Self {
+            decoder: Some(decoder),
+            pump: OutputPump::default(),
+            param: decompress_param_list(raw).expect("bool pack"),
+            finished: false,
+        }
+    }
+}
+
+impl Filter for GzDecompress {
+    fn filter_type(&self) -> u64 {
+        GZ_DECOMPRESS_FILTER_TYPE
+    }
+
+    fn param_list(&self) -> Option<&[u8]> {
+        Some(&self.param)
+    }
+
+    fn process_in_out(&mut self, input: Option<&Buffer>, output: &mut Buffer) {
+        match input {
+            Some(input) => {
+                let decoder = self.decoder.as_mut().expect("decoder open");
+                decoder
+                    .write(input.bytes())
+                    .expect("in-memory decompression cannot fail");
+                let produced = decoder.produced();
+                self.pump.sync(produced);
+            }
+            None if !self.finished => {
+                let decoder = self.decoder.take().expect("decoder open");
+                let produced = decoder.finish();
+                self.pump.sync(&produced);
+                self.finished = true;
+            }
+            None => {}
+        }
+
+        self.pump.emit(output);
+        if self.pump.remaining() == 0 {
+            self.pump.compact();
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.finished && self.pump.remaining() == 0
+    }
+}
+
+/// The compression type these filters serve.
+pub const COMPRESS_TYPE: CompressType = CompressType::Gz;

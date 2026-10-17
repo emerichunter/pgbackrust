@@ -1,0 +1,330 @@
+//! Compression filter tests.
+//!
+//! Two things are asserted: the filters reproduce upstream behaviour (levels, ranges, raw mode,
+//! streaming through a small output buffer), and the streams interoperate with the real tools —
+//! our output decompressed by the CLI, and the CLI's output decompressed by us.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use crate_io::compress::{
+    COMPRESS_TYPE_BZ2, COMPRESS_TYPE_GZ, COMPRESS_TYPE_LZ4, COMPRESS_TYPE_NONE, COMPRESS_TYPE_ZST,
+    CompressType, bz2, compress_param_list, decompress_param_list, gz, lz4, zst,
+};
+use crate_io::filter::Filter;
+use crate_pack::{IdParam, PackRead, ReadParam};
+use crate_types::Buffer;
+
+/// Run a filter over `data` with a deliberately small output buffer, so multi-buffer handling and
+/// the flush path are exercised on every call.
+fn run(filter: &mut dyn Filter, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let input = Buffer::from_bytes(data);
+
+    let mut buffer = Buffer::new(4096);
+    filter.process_in_out(Some(&input), &mut buffer);
+    out.extend_from_slice(buffer.bytes());
+
+    let mut guard = 0usize;
+    loop {
+        let mut buffer = Buffer::new(4096);
+        filter.process_in_out(None, &mut buffer);
+        out.extend_from_slice(buffer.bytes());
+
+        if filter.done() {
+            break;
+        }
+
+        guard += 1;
+        assert!(guard < 100_000, "filter never finished");
+    }
+
+    out
+}
+
+fn round_trip(compress_type: CompressType, level: i32, raw: bool, data: &[u8]) -> Vec<u8> {
+    let mut compressor = compress_type
+        .compress_filter(level, raw)
+        .expect("compressor");
+    let compressed = run(&mut *compressor, data);
+
+    let mut decompressor = compress_type.decompress_filter(raw).expect("decompressor");
+    run(&mut *decompressor, &compressed)
+}
+
+fn payload(len: usize) -> Vec<u8> {
+    let mut data: Vec<u8> = b"pgbackrust compression ".repeat(len / 22 + 1);
+    data.truncate(len);
+    data
+}
+
+fn have(cmd: &str) -> bool {
+    Command::new(cmd)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn pipe(cmd: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.as_mut()?.write_all(input).ok()?;
+    let out = child.wait_with_output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// gzip via the system tool, to check our decompressor against a foreign encoder.
+fn cli_compress(cmd: &str, args: &[&str], data: &[u8]) -> Option<Vec<u8>> {
+    pipe(cmd, args, data)
+}
+
+fn cli_decompress(cmd: &str, args: &[&str], data: &[u8]) -> Option<Vec<u8>> {
+    pipe(cmd, args, data)
+}
+
+#[test]
+fn types_and_levels_match_upstream() {
+    assert_eq!(CompressType::None.id(), COMPRESS_TYPE_NONE);
+    assert_eq!(CompressType::Gz.id(), COMPRESS_TYPE_GZ);
+    assert_eq!(CompressType::Bz2.id(), COMPRESS_TYPE_BZ2);
+    assert_eq!(CompressType::Lz4.id(), COMPRESS_TYPE_LZ4);
+    assert_eq!(CompressType::Zst.id(), COMPRESS_TYPE_ZST);
+
+    assert_eq!(CompressType::Gz.level_default(), 6);
+    assert_eq!(CompressType::Bz2.level_default(), 9);
+    assert_eq!(CompressType::Lz4.level_default(), 1);
+    assert_eq!(CompressType::Zst.level_default(), 3);
+
+    assert_eq!(CompressType::Gz.level_range(), (-1, 9));
+    assert_eq!(CompressType::Bz2.level_range(), (1, 9));
+    assert_eq!(CompressType::Lz4.level_range(), (-5, 12));
+    assert_eq!(CompressType::Zst.level_range(), (-7, 22));
+
+    assert_eq!(CompressType::Gz.extension(), ".gz");
+    assert_eq!(CompressType::Bz2.extension(), ".bz2");
+    assert_eq!(CompressType::Lz4.extension(), ".lz4");
+    assert_eq!(CompressType::Zst.extension(), ".zst");
+}
+
+#[test]
+fn level_outside_range_is_an_error() {
+    assert!(CompressType::Gz.compress_filter(10, false).is_err());
+    assert!(CompressType::Gz.compress_filter(-2, false).is_err());
+    assert!(CompressType::Bz2.compress_filter(0, false).is_err());
+    assert!(CompressType::Lz4.compress_filter(13, false).is_err());
+    assert!(CompressType::Zst.compress_filter(23, false).is_err());
+
+    assert!(CompressType::Gz.compress_filter(-1, false).is_ok());
+    assert!(CompressType::Zst.compress_filter(-7, false).is_ok());
+}
+
+#[test]
+fn parameter_packs_match_upstream_field_layout() {
+    // compressParamList: field 1 i32 level, field 2 bool raw.
+    // Typed readers consume the pending tag themselves, so they are called in order without
+    // read_next() (which is for iterating containers whose types are unknown).
+    let pack = compress_param_list(6, true).expect("compress params");
+    let mut reader = PackRead::new(&pack);
+    assert_eq!(reader.read_i32(ReadParam::Default).expect("level"), 6);
+    assert!(reader.read_bool(ReadParam::Default).expect("raw"));
+
+    // decompressParamList: field 1 bool raw.
+    let pack = decompress_param_list(false).expect("decompress params");
+    let mut reader = PackRead::new(&pack);
+    assert!(!reader.read_bool(ReadParam::Default).expect("raw"));
+    let _ = IdParam::Default;
+}
+
+#[test]
+fn round_trip_every_type_at_default_level() {
+    let data = payload(10_000);
+
+    for compress_type in [
+        CompressType::Gz,
+        CompressType::Bz2,
+        CompressType::Lz4,
+        CompressType::Zst,
+    ] {
+        let level = compress_type.level_default();
+        assert_eq!(
+            round_trip(compress_type, level, false, &data),
+            data,
+            "{compress_type:?} default level"
+        );
+    }
+}
+
+#[test]
+fn round_trip_at_level_extremes() {
+    let data = payload(20_000);
+
+    for (compress_type, levels) in [
+        (CompressType::Gz, vec![-1, 1, 9]),
+        (CompressType::Bz2, vec![1, 9]),
+        (CompressType::Lz4, vec![-5, 12]),
+        (CompressType::Zst, vec![-7, 3, 22]),
+    ] {
+        for level in levels {
+            assert_eq!(
+                round_trip(compress_type, level, false, &data),
+                data,
+                "{compress_type:?} level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn round_trip_empty_and_large_inputs() {
+    for compress_type in [
+        CompressType::Gz,
+        CompressType::Bz2,
+        CompressType::Lz4,
+        CompressType::Zst,
+    ] {
+        let level = compress_type.level_default();
+        assert_eq!(
+            round_trip(compress_type, level, false, b""),
+            Vec::<u8>::new(),
+            "{compress_type:?} empty"
+        );
+
+        // 1 MiB forces multiple internal buffers and several emit passes.
+        let data = payload(1024 * 1024);
+        assert_eq!(
+            round_trip(compress_type, level, false, &data),
+            data,
+            "{compress_type:?} 1 MiB"
+        );
+    }
+}
+
+#[test]
+fn gz_raw_mode_round_trips_and_has_no_wrapper() {
+    let data = payload(5_000);
+
+    let mut compressor = CompressType::Gz
+        .compress_filter(6, true)
+        .expect("raw compressor");
+    let raw = run(&mut *compressor, &data);
+
+    // Raw deflate has no gzip magic.
+    assert_ne!(&raw[..2], &[0x1f, 0x8b]);
+    assert_eq!(round_trip(CompressType::Gz, 6, true, &data), data);
+}
+
+#[test]
+fn gz_filter_streams_through_a_small_output_buffer() {
+    let data = payload(200_000);
+
+    let mut compressor = CompressType::Gz
+        .compress_filter(6, false)
+        .expect("compressor");
+    let mut buffer = Buffer::new(512);
+    let input = Buffer::from_bytes(&data);
+
+    compressor.process_in_out(Some(&input), &mut buffer);
+    // The codec decides how much to emit: deflate only writes its header until it has buffered
+    // enough input, so the useful assertion is that output keeps flowing and the stream is valid.
+    assert!(
+        !compressor.done(),
+        "200 KB of input plus a flush cannot be complete yet"
+    );
+
+    // Draining the rest must produce a stream the CLI can read.
+    let mut compressed = buffer.bytes().to_vec();
+    let mut guard = 0;
+    while !compressor.done() {
+        let mut more = Buffer::new(512);
+        compressor.process_in_out(None, &mut more);
+        compressed.extend_from_slice(more.bytes());
+        guard += 1;
+        assert!(guard < 100_000);
+    }
+
+    if have("gzip") {
+        let back = cli_decompress("gzip", &["-d", "-c"], &compressed).expect("gzip decode");
+        assert_eq!(back, data);
+    }
+}
+
+#[test]
+fn our_streams_are_readable_by_the_system_tools() {
+    let data = payload(50_000);
+
+    if have("gzip") {
+        let mut compressor = CompressType::Gz.compress_filter(6, false).unwrap();
+        let ours = run(&mut *compressor, &data);
+        assert_eq!(
+            cli_decompress("gzip", &["-d", "-c"], &ours).expect("gzip"),
+            data
+        );
+    }
+
+    if have("bzip2") {
+        let mut compressor = CompressType::Bz2.compress_filter(9, false).unwrap();
+        let ours = run(&mut *compressor, &data);
+        assert_eq!(
+            cli_decompress("bzip2", &["-d", "-c"], &ours).expect("bzip2"),
+            data
+        );
+    }
+
+    if have("zstd") {
+        let mut compressor = CompressType::Zst.compress_filter(3, false).unwrap();
+        let ours = run(&mut *compressor, &data);
+        assert_eq!(
+            cli_decompress("zstd", &["-d", "-c"], &ours).expect("zstd"),
+            data
+        );
+    }
+}
+
+#[test]
+fn we_read_streams_produced_by_the_system_tools() {
+    let data = payload(50_000);
+
+    if have("gzip") {
+        let theirs = cli_compress("gzip", &["-6", "-c"], &data).expect("gzip");
+        let mut decompressor = CompressType::Gz.decompress_filter(false).unwrap();
+        assert_eq!(run(&mut *decompressor, &theirs), data);
+    }
+
+    if have("bzip2") {
+        let theirs = cli_compress("bzip2", &["-9", "-c"], &data).expect("bzip2");
+        let mut decompressor = CompressType::Bz2.decompress_filter(false).unwrap();
+        assert_eq!(run(&mut *decompressor, &theirs), data);
+    }
+
+    if have("zstd") {
+        let theirs = cli_compress("zstd", &["-3", "-c"], &data).expect("zstd");
+        let mut decompressor = CompressType::Zst.decompress_filter(false).unwrap();
+        assert_eq!(run(&mut *decompressor, &theirs), data);
+    }
+}
+
+#[test]
+fn filter_type_ids_match_upstream_headers() {
+    let gz_cmp = CompressType::Gz.compress_filter(6, false).unwrap();
+    assert_eq!(gz_cmp.filter_type(), gz::GZ_COMPRESS_FILTER_TYPE);
+    assert_eq!(gz::GZ_COMPRESS_FILTER_TYPE, 0x20d1ef470);
+
+    let gz_dcmp = CompressType::Gz.decompress_filter(false).unwrap();
+    assert_eq!(gz_dcmp.filter_type(), gz::GZ_DECOMPRESS_FILTER_TYPE);
+    assert_eq!(gz::GZ_DECOMPRESS_FILTER_TYPE, 0x41a326f470);
+
+    assert_eq!(bz2::BZ2_COMPRESS_FILTER_TYPE, 0x41a3df3420);
+    assert_eq!(bz2::BZ2_DECOMPRESS_FILTER_TYPE, 0x83464df3420);
+    assert_eq!(lz4::LZ4_COMPRESS_FILTER_TYPE, 0x103436e068c1);
+    assert_eq!(lz4::LZ4_DECOMPRESS_FILTER_TYPE, 0x40d0c46e068c1);
+    assert_eq!(zst::ZST_COMPRESS_FILTER_TYPE, 0x41a3dd27a0);
+    assert_eq!(zst::ZST_DECOMPRESS_FILTER_TYPE, 0x83464dd27a0);
+}

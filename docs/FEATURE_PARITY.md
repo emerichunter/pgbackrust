@@ -70,7 +70,7 @@ Upstream reference: /root/pgbackrest.
 | Error codes | build/error.yaml src/common/error | crate-error | ported (round 1. 8 tests) |
 | Pack codec | src/common/type/pack.c | crate-pack | ported (round 2. wire format verified against upstream packTest.c golden hex. 11 parity tests + 6 varint unit tests) |
 | Types (buffer. list. kvl. variant. json. ini) | src/common/type | crate-types | ported (round 1. buffer+hex only. 12 tests) |
-| IO + filters | src/common/io | crate-io | ported - core + filter framework (round 4: read/write/io/bufferRead/bufferWrite/limitRead/fdRead/fdWrite/fd, 25 tests. round 5a: filter/filterGroup/buffer/size/sink, 9 tests. compression filters pending round 5b) |
+| IO + filters + compression | src/common/io, src/common/compress | crate-io | ported (round 4: read/write/io/bufferRead/bufferWrite/limitRead/fdRead/fdWrite/fd, 25 tests. round 5a: filter framework, 9 tests. round 5b: gz/bz2/lz4/zst compress+decompress filters, 11 tests. lz4 level is a no-op with lz4_flex, lz4 decompress buffers - both documented) |
 | Crypto (hash. cipher) | src/common/crypto | crate-crypto | ported (round 3. ciphertext byte-identical to openssl across 2 digests x 10 lengths. 18 tests) |
 | Lock/wait/stat/time | src/common (lock.c etc) | crate-common | not-started |
 | Postgres interface | src/postgres/interface | crate-postgres | not-started |
