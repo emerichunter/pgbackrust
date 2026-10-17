@@ -1,8 +1,7 @@
 //! PgBackRust type primitives ported from pgBackRest `src/common/type`.
 //!
-//! Scope for this round is deliberately minimal: the byte buffer and the byte/hex helpers that
-//! `crate-error` and `crate-log` need. The upstream `String`, `List`, `Kv` and `VariantList` types
-//! are not ported here.
+//! Rounds 1 + 7a: byte buffer and hex helpers, plus the core containers (String, StringId, List,
+//! StringList, KeyValue) that everything else is built on.
 //!
 //! Parity notes (AGENTS.md R5):
 //!
@@ -14,15 +13,33 @@
 //! - Hex decoding matches `decodeToBinValidateHex()`/`encodeToBin*` in `src/common/encode.c`: both
 //!   `0-9a-f` and `0-9A-F` are accepted, everything else is rejected, and the error message text is
 //!   byte-identical to the upstream `FormatError` messages.
-//!
-//! Documented deviation from the C: upstream throws `FormatError` from the hex decoder. Throwing
-//! requires `crate-error`, and `crate-error` sits above the type primitives in the upstream
-//! dependency order, so a dependency would be circular. [`EncodeError`] therefore carries the same
-//! message text and reports the same error code ([`EncodeError::code`] = 29, `format`) so callers
-//! can rethrow it through `crate-error` unchanged.
+//! - [`String`](string::String) is byte-oriented (arbitrary bytes survive round-trip), unlike
+//!   `std::string::String`; this matches upstream's byte buffer + length model.
+//! - [`StringId`](string_id::StringId) reproduces the 5-/6-bit packing from `stringId.c`,
+//!   verified against the upstream header constants (e.g. `STRID5("gz", 0x3470)`).
+//! - [`List`], [`StringList`] and [`KeyValue`] reproduce insert-order, comparator-driven find, and
+//!   `kvAdd` list-accumulation semantics.
 
 pub mod buffer;
 pub mod encode;
+/// KeyValue store (round 7a): ordered pairs with put/add/get/dedup semantics.
+pub mod key_value;
+/// Generic list (round 7a): add/insert/remove/find/sort with a caller comparator.
+pub mod list;
+/// Byte-oriented string (round 7a): raw bytes that round-trip exactly.
+pub mod string;
+/// StringId short-string packing (round 7a): 5/6-bit encodings verified against upstream.
+pub mod string_id;
+/// StringList (round 7a): String list with split/join semantics.
+pub mod string_list;
 
 pub use buffer::Buffer;
 pub use encode::{EncodeError, decode_hex, encode_hex};
+pub use key_value::KeyValue;
+pub use list::List;
+/// The crate-level byte string; re-exported under [`ByteString`] as well so consumers that also
+/// import `std::string::String` can disambiguate.
+pub use string::String;
+pub use string::String as ByteString;
+pub use string_id::StringId;
+pub use string_list::StringList;
