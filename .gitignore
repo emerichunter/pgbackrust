@@ -12,3 +12,4 @@ Cargo.lock
 .DS_Store
 
 # Local state (keep .upstream/state.json + reports tracked. they are versioned on purpose)
+.aider*

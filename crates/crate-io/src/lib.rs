@@ -59,13 +59,13 @@
 pub mod buffer_read;
 pub mod buffer_write;
 pub mod fd;
+pub mod fd_read;
+pub mod fd_write;
 pub mod filter;
 pub mod filter_buffer;
 pub mod filter_group;
 pub mod filter_sink;
 pub mod filter_size;
-pub mod fd_read;
-pub mod fd_write;
 pub mod io;
 pub mod limit_read;
 pub mod read;

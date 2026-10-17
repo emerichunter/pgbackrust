@@ -1,6 +1,6 @@
 [package]
 name = "crate-io"
-description = "Rust port of pgBackRest src/common/io core (read/write/buffer/limit/fd). Filters are round 5"
+description = "Rust port of pgBackRest src/common/io: read/write/buffer/limit/fd core plus the filter framework"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 crate-error = { workspace = true }
+crate-pack = { workspace = true }
 crate-types = { workspace = true }
 # No external crates (AGENTS.md R8): std-only port. O_DIRECT is expressed as a documented
 # OpenFlags variant and rejected with an explicit error because std::fs cannot set it
