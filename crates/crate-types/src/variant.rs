@@ -23,6 +23,8 @@ pub enum VariantType {
     Int64,
     /// KeyValue map value.
     KeyValue,
+    /// Null value (JSON null support).
+    Null,
     /// String (byte-oriented) value.
     String,
     /// Unsigned 32-bit integer value.
@@ -34,11 +36,12 @@ pub enum VariantType {
 }
 
 /// Upstream type name strings for error messages.
-const VARIANT_TYPE_NAME: &[&str; 8] = &[
+const VARIANT_TYPE_NAME: &[&str; 9] = &[
     "bool",
     "int",
     "int64",
     "KeyValue",
+    "null",
     "String",
     "unsigned int",
     "uint64",
@@ -60,6 +63,8 @@ pub enum Variant {
     Int64(i64),
     /// KeyValue map (`varTypeKeyValue`).
     KeyValue(KeyValue),
+    /// Null value (`varTypeNull`).
+    Null,
     /// String value (`varTypeString`).
     String(String),
     /// Unsigned 32-bit integer value (`varTypeUInt`).
@@ -146,6 +151,7 @@ pub fn var_type(this: &Variant) -> VariantType {
         Variant::Int(_) => VariantType::Int,
         Variant::Int64(_) => VariantType::Int64,
         Variant::KeyValue(_) => VariantType::KeyValue,
+        Variant::Null => VariantType::Null,
         Variant::String(_) => VariantType::String,
         Variant::UInt(_) => VariantType::UInt,
         Variant::UInt64(_) => VariantType::UInt64,
@@ -249,6 +255,7 @@ pub fn var_bool_force(this: &Variant) -> bool {
         Variant::Bool(v) => *v,
         Variant::Int(v) => *v != 0,
         Variant::Int64(v) => *v != 0,
+        Variant::Null => false,
         Variant::String(v) => {
             let bool_strings: &[&[u8]; 12] = &[
                 b"n", b"f", b"0", b"no", b"false", b"off", b"y", b"t", b"1", b"yes", b"true", b"on",
@@ -463,6 +470,7 @@ pub fn var_eq(this1: &Option<Variant>, this2: &Option<Variant>) -> bool {
                 VariantType::Bool => var_bool(v1) == var_bool(v2),
                 VariantType::Int => var_int(v1) == var_int(v2),
                 VariantType::Int64 => var_int64(v1) == var_int64(v2),
+                VariantType::Null => true,
                 VariantType::String => var_str(v1).eq(var_str(v2)),
                 VariantType::UInt => var_uint(v1) == var_uint(v2),
                 VariantType::UInt64 => var_uint64(v1) == var_uint64(v2),
@@ -488,6 +496,7 @@ pub fn var_to_log(this: &Variant) -> String {
         Variant::Int(v) => String::from_bytes(format!("{{{}}}", *v).as_bytes()),
         Variant::Int64(v) => String::from_bytes(format!("{{{}}}", *v).as_bytes()),
         Variant::KeyValue(_) => String::from_bytes(b"{KeyValue}"),
+        Variant::Null => String::from_bytes(b"{null}"),
         Variant::String(v) => {
             // Upstream varToLog delegates to strToLog, which formats the value as {"value"}.
             let mut result = String::from_bytes(b"{\"");

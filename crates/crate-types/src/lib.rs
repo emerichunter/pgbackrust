@@ -29,6 +29,8 @@ pub mod buffer;
 /// Convert C types — to/from string conversions (round 7b).
 pub mod convert;
 pub mod encode;
+/// JSON reader/writer (round 7c).
+pub mod json;
 /// Generic key-value store (round 7a).
 pub mod key_value;
 /// Generic list (round 7a).
@@ -58,6 +60,9 @@ pub use convert::{
     cvt_z_to_uint64, cvt_z_to_uint64_base,
 };
 pub use encode::{EncodeError, decode_hex, encode_hex};
+pub use json::{
+    JsonRead, JsonType, JsonWrite, NumberResult, json_from_var, json_to_var, json_validate,
+};
 pub use key_value::KeyValue;
 pub use list::List;
 pub use object::Object;

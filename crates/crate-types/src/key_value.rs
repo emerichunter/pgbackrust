@@ -1,14 +1,13 @@
 use crate::string::String;
+use crate::variant::Variant;
 
 /// KeyValue store ported from pgBackRest `src/common/type/keyValue.c`.
 ///
-/// Upstream stores keys and values as `Variant`s. This round has no `Variant` yet (round 7b), so
-/// the store is typed on [`String`] keys and `Option<String>` values. The visible semantics are
-/// preserved exactly: insertion order, `kvPut` replacement, `kvAdd` list accumulation, `kvGet`,
-/// `kvGetDefault`, `kvKeyExists`, `kvRemove`, and `kvDup`.
+/// Keys are [`String`]s; values are [`Option<Variant>`] (None = upstream's NULL Variant pointer).
+/// The visible semantics match upstream: insertion order, `kvPut` replacement, `kvAdd` list
+/// accumulation, `kvGet`, `kvGetDefault`, `kvKeyExists`, `kvRemove`, and `kvDup`.
 ///
-/// The stored value for a key mirrors upstream's `Variant`/`VariantList` shape: a single value or
-/// a list once `add` has been called on a populated key.
+/// JSON support requires `put_var`/`get_var` for storing non-string Variant values.
 /// Constant to indicate key not found (`keyValue.h:18`).
 pub const KEY_NOT_FOUND: u32 = 0xFFFFFFFF;
 
@@ -16,9 +15,9 @@ pub const KEY_NOT_FOUND: u32 = 0xFFFFFFFF;
 #[derive(Clone, Debug)]
 enum KvValue {
     /// Single value; `None` is the upstream "NULL value" case.
-    Single(Option<String>),
+    Single(Option<Variant>),
     /// List of values accumulated by `add`.
-    List(Vec<Option<String>>),
+    List(Vec<Option<Variant>>),
 }
 
 #[derive(Clone, Debug)]
@@ -65,53 +64,23 @@ impl KeyValue {
     }
 
     /// Put a key/value pair, replacing the value when the key exists and adding it otherwise.
-    /// Mirrors `kvPut()`.
+    /// Mirrors `kvPut()`. Wraps the string in a `Variant::String`.
     pub fn put(&mut self, key: &String, value: &Option<String>) -> &mut Self {
-        let idx = self.get_idx(key);
-        if idx == KEY_NOT_FOUND {
-            self.pairs.push(KeyValuePair {
-                key: key.dup(),
-                value: KvValue::Single(value.clone()),
-            });
-        } else {
-            self.pairs[idx as usize].value = KvValue::Single(value.clone());
-        }
-        self
+        let var = value.as_ref().map(|s| Variant::String(s.dup()));
+        self.put_var(key, &var)
     }
 
     /// Add a value to a key: an existing single value becomes a list (`kvAdd()` semantics), an
     /// existing list grows, and a missing key behaves like `kvPut`.
     ///
-    /// Mirrors `kvAdd()` (`keyValue.c:184-226`).
+    /// Mirrors `kvAdd()` (`keyValue.c:184-226`). Wraps the string in a `Variant::String`.
     pub fn add(&mut self, key: &String, value: &Option<String>) -> &mut Self {
-        let idx = self.get_idx(key);
-        if idx == KEY_NOT_FOUND {
-            self.pairs.push(KeyValuePair {
-                key: key.dup(),
-                value: KvValue::Single(value.clone()),
-            });
-        } else {
-            let old = &self.pairs[idx as usize].value;
-            match old {
-                KvValue::Single(None) => {
-                    self.pairs[idx as usize].value = KvValue::Single(value.clone())
-                }
-                KvValue::Single(Some(_)) => {
-                    self.pairs[idx as usize].value =
-                        KvValue::List(vec![old.clone().into_single(), value.clone()]);
-                }
-                KvValue::List(list) => {
-                    let mut new_list = list.clone();
-                    new_list.push(value.clone());
-                    self.pairs[idx as usize].value = KvValue::List(new_list);
-                }
-            }
-        }
-        self
+        let var = value.as_ref().map(|s| Variant::String(s.dup()));
+        self.add_var(key, &var)
     }
 
-    /// Get the value for a key, or `None` both when the key is missing and when its value is NULL.
-    /// Mirrors `kvGet()`.
+    /// Get the value for a key, or `None` both when the key is missing and when its value is NULL
+    /// or not a string. Mirrors `kvGet()`.
     #[must_use]
     pub fn get(&self, key: &String) -> Option<&String> {
         let idx = self.get_idx(key);
@@ -119,17 +88,20 @@ impl KeyValue {
             return None;
         }
         match &self.pairs[idx as usize].value {
-            KvValue::Single(value) => value.as_ref(),
-            // For a list value, upstream returns the list itself (cast to Variant); the caller
-            // then fetches from the list, so expose the single-value rendering of the first
-            // element as the degenerate case.
+            KvValue::Single(value) => value.as_ref().and_then(|v| {
+                if let Variant::String(s) = v {
+                    Some(s)
+                } else {
+                    None
+                }
+            }),
             KvValue::List(_) => None,
         }
     }
 
     /// Get a value as a list, duplicating a stored list or wrapping a single value. Mirrors
-    /// `kvGetList()`. Missing keys and NULL values yield a single-element list containing `None`,
-    /// exactly matching upstream's `varLstAdd(list, varDup(value))` with a NULL value.
+    /// `kvGetList()`. Missing keys and NULL values yield a single-element list containing `None`.
+    /// String values are returned as-is; other Variant types are converted via `var_str_force`.
     #[must_use]
     pub fn get_list(&self, key: &String) -> Vec<Option<String>> {
         let idx = self.get_idx(key);
@@ -137,8 +109,28 @@ impl KeyValue {
             return vec![None];
         }
         match &self.pairs[idx as usize].value {
-            KvValue::Single(value) => vec![value.clone()],
-            KvValue::List(list) => list.clone(),
+            KvValue::Single(value) => {
+                vec![value.as_ref().map(|v| {
+                    if let Variant::String(s) = v {
+                        s.dup()
+                    } else {
+                        // Should not happen for JSON; convert for safety
+                        crate::variant::var_str_force(v)
+                    }
+                })]
+            }
+            KvValue::List(list) => list
+                .iter()
+                .map(|v| {
+                    v.as_ref().map(|v| {
+                        if let Variant::String(s) = v {
+                            s.dup()
+                        } else {
+                            crate::variant::var_str_force(v)
+                        }
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -155,7 +147,13 @@ impl KeyValue {
             return default_value.as_ref();
         }
         match &self.pairs[idx as usize].value {
-            KvValue::Single(value) => value.as_ref(),
+            KvValue::Single(value) => value.as_ref().and_then(|v| {
+                if let Variant::String(s) = v {
+                    Some(s)
+                } else {
+                    None
+                }
+            }),
             KvValue::List(_) => None,
         }
     }
@@ -193,12 +191,81 @@ impl KeyValue {
     pub fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }
+
+    /// Put a key/Variant pair, replacing the value when the key exists and adding it otherwise.
+    /// This is the variant-level `kvPut()` used by JSON and other Variant-aware consumers.
+    pub fn put_var(&mut self, key: &String, value: &Option<Variant>) -> &mut Self {
+        let idx = self.get_idx(key);
+        if idx == KEY_NOT_FOUND {
+            self.pairs.push(KeyValuePair {
+                key: key.dup(),
+                value: KvValue::Single(value.clone()),
+            });
+        } else {
+            self.pairs[idx as usize].value = KvValue::Single(value.clone());
+        }
+        self
+    }
+
+    /// Add a Variant value to a key (kvAdd semantics). When the key already has a single
+    /// non-null value, it promotes to a list.
+    pub fn add_var(&mut self, key: &String, value: &Option<Variant>) -> &mut Self {
+        let idx = self.get_idx(key);
+        if idx == KEY_NOT_FOUND {
+            self.pairs.push(KeyValuePair {
+                key: key.dup(),
+                value: KvValue::Single(value.clone()),
+            });
+        } else {
+            let old = &self.pairs[idx as usize].value;
+            match old {
+                KvValue::Single(None) => {
+                    self.pairs[idx as usize].value = KvValue::Single(value.clone());
+                }
+                KvValue::Single(Some(_)) => {
+                    let old_val = match old {
+                        KvValue::Single(v) => v.clone(),
+                        _ => unreachable!(),
+                    };
+                    self.pairs[idx as usize].value = KvValue::List(vec![old_val, value.clone()]);
+                }
+                KvValue::List(list) => {
+                    let mut new_list = list.clone();
+                    new_list.push(value.clone());
+                    self.pairs[idx as usize].value = KvValue::List(new_list);
+                }
+            }
+        }
+        self
+    }
+
+    /// Get the Variant value for a key. Returns `None` when the key is missing.
+    /// Returns `Some(None)` when the value is null.
+    /// Returns `Some(Some(&Variant))` for a non-null value.
+    #[must_use]
+    pub fn get_var(&self, key: &String) -> Option<Option<&Variant>> {
+        let idx = self.get_idx(key);
+        if idx == KEY_NOT_FOUND {
+            return None;
+        }
+        match &self.pairs[idx as usize].value {
+            KvValue::Single(value) => Some(value.as_ref()),
+            KvValue::List(list) => {
+                if list.is_empty() {
+                    Some(None)
+                } else {
+                    Some(list[0].as_ref())
+                }
+            }
+        }
+    }
 }
 
 impl KvValue {
     /// The single-value rendering of this value (first element of a list), used by `add` when
     /// promoting a single value to a list.
-    fn into_single(self) -> Option<String> {
+    #[allow(dead_code)]
+    fn into_single(self) -> Option<Variant> {
         match self {
             KvValue::Single(value) => value,
             KvValue::List(_) => None,
