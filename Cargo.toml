@@ -13,6 +13,7 @@ members = [
     "crates/crate-types",
     "crates/crate-config",
     "crates/crate-pack",
+    "crates/crate-io",
 ]
 
 [workspace.package]
