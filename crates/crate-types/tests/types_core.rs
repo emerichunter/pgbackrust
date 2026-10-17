@@ -11,6 +11,21 @@ use crate_types::string_id::{
 };
 use crate_types::string_list::StringList;
 
+/// Assert that a call panics, mirroring the upstream test harness where a THROW
+/// aborts the statement.
+fn assert_panics<F: FnOnce()>(f: F) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    // AssertUnwindSafe: the closure is throwaway test code, nothing observes the value after a
+    // panic, so there is no broken invariant to propagate.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    std::panic::set_hook(previous);
+    assert!(
+        result.is_err(),
+        "expected a panic, but the call returned normally"
+    );
+}
+
 fn s(bytes: &[u8]) -> String {
     String::from_bytes(bytes)
 }
@@ -716,4 +731,507 @@ fn key_value_insertion_order_preserved() {
     assert_eq!(keys[1].bytes(), b"second");
     assert_eq!(keys[2].bytes(), b"third");
     assert_eq!(store.len(), 3);
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// String gap functions (round 7b): base, path, path_absolute, size_format
+// -------------------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn string_base_basename() {
+    assert_eq!(s(b"abc/def/file.txt").base().bytes(), b"file.txt");
+    assert_eq!(s(b"file.txt").base().bytes(), b"file.txt");
+    assert_eq!(s(b"").base().bytes(), b"");
+    assert_eq!(s(b"/").base().bytes(), b"");
+    assert_eq!(s(b"a/b/c").base_z(), b"c");
+}
+
+#[test]
+fn string_path_dirname() {
+    assert_eq!(s(b"abc/def/file.txt").path().bytes(), b"abc/def");
+    assert_eq!(s(b"file.txt").path().bytes(), b"");
+    // strPath("/") is "/", and strPath("a/b/") strips only the trailing separator: "a/b".
+    assert_eq!(s(b"/").path().bytes(), b"/");
+    assert_eq!(s(b"a/b/").path().bytes(), b"a/b");
+}
+
+#[test]
+fn string_path_absolute_relative() {
+    let base = s(b"/a/b");
+    let rel = s(b"c/d");
+    let result = rel.path_absolute(&base);
+    assert_eq!(result.bytes(), b"/a/b/c/d");
+}
+
+#[test]
+fn string_path_absolute_already_absolute() {
+    let base = s(b"/a/b");
+    let abs = s(b"/x/y");
+    let result = abs.path_absolute(&base);
+    assert_eq!(result.bytes(), b"/x/y");
+}
+
+#[test]
+fn string_size_format_basic() {
+    assert_eq!(String::size_format(0).bytes(), b"0B");
+    assert_eq!(String::size_format(1).bytes(), b"1B");
+    assert_eq!(String::size_format(1023).bytes(), b"1023B");
+    assert_eq!(String::size_format(1024).bytes(), b"1KB");
+    assert_eq!(String::size_format(1536).bytes(), b"1KB");
+    assert_eq!(String::size_format(1024 * 1024).bytes(), b"1MB");
+    assert_eq!(String::size_format(1024 * 1024 * 1024).bytes(), b"1GB");
+}
+
+#[test]
+fn string_from_string_id() {
+    let str_id = crate_types::string_id::str_id_from_zn(
+        b"gz",
+        2,
+        crate_types::string_id::STRING_ID_SEQ_NONE,
+    );
+    let string = String::from_string_id(str_id);
+    assert_eq!(string.bytes(), b"gz");
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Convert tests (round 7b)
+// -------------------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn convert_cvt_bool_to_z() {
+    let mut buf = [0u8; 64];
+    let n = crate_types::cvt_bool_to_z(true, &mut buf, 64);
+    assert_eq!(&buf[..n], b"true");
+
+    let n = crate_types::cvt_bool_to_z(false, &mut buf, 64);
+    assert_eq!(&buf[..n], b"false");
+}
+
+#[test]
+fn convert_cvt_bool_to_const_z() {
+    assert_eq!(crate_types::cvt_bool_to_const_z(true), b"true");
+    assert_eq!(crate_types::cvt_bool_to_const_z(false), b"false");
+}
+
+#[test]
+fn convert_cvt_int_to_z_round_trip() {
+    let mut buf = [0u8; 64];
+    let n = crate_types::cvt_int_to_z(12345, &mut buf, 64);
+    assert_eq!(&buf[..n], b"12345");
+
+    let n = crate_types::cvt_int_to_z(-999, &mut buf, 64);
+    assert_eq!(&buf[..n], b"-999");
+}
+
+#[test]
+fn convert_cvt_z_to_int() {
+    assert_eq!(crate_types::cvt_z_to_int(b"0"), 0);
+    assert_eq!(crate_types::cvt_z_to_int(b"1234567890"), 1234567890);
+    assert_eq!(crate_types::cvt_z_to_int(b"-1234567890"), -1234567890);
+
+    // Leading whitespace is rejected (upstream strtoll rejects it via cvtZToIntValid)
+    assert_panics(|| {
+        crate_types::cvt_z_to_int(b" 1");
+    });
+}
+
+#[test]
+fn convert_cvt_z_to_int64() {
+    assert_eq!(
+        crate_types::cvt_z_to_int64(b"9223372036854775807"),
+        9223372036854775807
+    );
+    assert_eq!(
+        crate_types::cvt_z_to_int64(b"-9223372036854775807"),
+        -9223372036854775807
+    );
+    assert_eq!(crate_types::cvt_z_to_int64(b"0"), 0);
+}
+
+#[test]
+fn convert_cvt_z_to_uint() {
+    assert_eq!(crate_types::cvt_z_to_uint(b"3333333333"), 3_333_333_333u32);
+
+    // Negative numbers rejected
+    assert_panics(|| {
+        crate_types::cvt_z_to_uint(b"-1");
+    });
+    // Out of range
+    assert_panics(|| {
+        crate_types::cvt_z_to_uint(b"5000000000");
+    });
+}
+
+#[test]
+fn convert_cvt_z_to_uint64() {
+    assert_eq!(
+        crate_types::cvt_z_to_uint64(b"18446744073709551615"),
+        18446744073709551615u64
+    );
+    assert_eq!(crate_types::cvt_z_to_uint64_base(b"FF", 16), 255);
+
+    // Negative numbers rejected
+    assert_panics(|| {
+        crate_types::cvt_z_to_uint64(b"-1");
+    });
+    // Leading whitespace
+    assert_panics(|| {
+        crate_types::cvt_z_to_uint64(b" 10");
+    });
+}
+
+#[test]
+fn convert_cvt_size_to_z() {
+    let mut buf = [0u8; 64];
+    let n = crate_types::cvt_size_to_z(4294967295, &mut buf, 64);
+    assert_eq!(&buf[..n], b"4294967295");
+}
+
+#[test]
+fn convert_cvt_mode_to_z_and_back() {
+    let mut buf = [0u8; 64];
+    let n = crate_types::cvt_mode_to_z(0o777, &mut buf, 64);
+    assert_eq!(&buf[..n], b"0777");
+    assert_eq!(crate_types::cvt_z_to_mode(b"0700"), 0o700u32);
+}
+
+#[test]
+fn convert_cvt_varint128() {
+    let mut buf = [0u8; 10];
+    let mut pos: usize = 0;
+    crate_types::cvt_uint64_to_var_int128(0xFFFFFFFFFFFFFFFF, &mut buf, &mut pos, 10);
+    assert_eq!(pos, 10);
+
+    pos = 0;
+    let result = crate_types::cvt_uint64_from_var_int128(&buf, &mut pos, 10);
+    assert_eq!(result, 0xFFFFFFFFFFFFFFFF);
+    assert_eq!(pos, 10);
+}
+
+#[test]
+fn convert_cvt_zigzag() {
+    assert_eq!(crate_types::cvt_int32_to_zig_zag(-1), 1u32);
+    assert_eq!(crate_types::cvt_int32_from_zig_zag(1), -1i32);
+    assert_eq!(crate_types::cvt_int64_to_zig_zag(-1), 1u64);
+    assert_eq!(crate_types::cvt_int64_from_zig_zag(1), -1i64);
+}
+
+#[test]
+fn convert_cvt_z_sub_n() {
+    assert_eq!(crate_types::cvt_z_sub_n_to_int_base(b"XFFX", 1, 2, 16), 255);
+    assert_eq!(
+        crate_types::cvt_z_sub_n_to_int64_base(b"X-FFX", 1, 3, 16),
+        -255
+    );
+    assert_eq!(
+        crate_types::cvt_z_sub_n_to_uint_base(b"XFFX", 1, 2, 16),
+        255u32
+    );
+    assert_eq!(
+        crate_types::cvt_z_sub_n_to_uint64_base(b"XFFX", 1, 2, 16),
+        255u64
+    );
+}
+
+#[test]
+fn convert_cvt_pct_to_z() {
+    let mut buf = [0u8; 8];
+    let n = crate_types::cvt_pct_to_z(467, 467, &mut buf, 8);
+    assert_eq!(&buf[..n], b"100.00%");
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Variant tests (round 7b)
+// -------------------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn variant_bool_new_and_access() {
+    let v = crate_types::var_new_bool(true);
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::Bool);
+    assert!(crate_types::var_bool(&v));
+
+    let v = crate_types::var_new_bool(false);
+    assert!(!crate_types::var_bool(&v));
+}
+
+#[test]
+fn variant_int_new_and_access() {
+    let v = crate_types::var_new_int(44);
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::Int);
+    assert_eq!(crate_types::var_int(&v), 44);
+}
+
+#[test]
+fn variant_int64_new_and_access() {
+    let v = crate_types::var_new_int64(9223372036854775807);
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::Int64);
+    assert_eq!(crate_types::var_int64(&v), 9223372036854775807);
+}
+
+#[test]
+fn variant_uint_new_and_access() {
+    let v = crate_types::var_new_uint(787);
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::UInt);
+    assert_eq!(crate_types::var_uint(&v), 787u32);
+}
+
+#[test]
+fn variant_uint64_new_and_access() {
+    let v = crate_types::var_new_uint64(18446744073709551615);
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::UInt64);
+    assert_eq!(crate_types::var_uint64(&v), 18446744073709551615);
+}
+
+#[test]
+fn variant_string_new_and_access() {
+    let v = crate_types::var_new_str(&s(b"test-str"));
+    assert_eq!(crate_types::var_type(&v), crate_types::VariantType::String);
+    assert_eq!(crate_types::var_str(&v).bytes(), b"test-str");
+}
+
+#[test]
+fn variant_string_new_from_z() {
+    let v = crate_types::var_new_str_z(b"test-z-str");
+    assert_eq!(crate_types::var_str(&v).bytes(), b"test-z-str");
+}
+
+#[test]
+fn variant_keyvalue_new_and_access() {
+    let kv = crate_types::KeyValue::new();
+    let v = crate_types::var_new_kv(&kv);
+    assert_eq!(
+        crate_types::var_type(&v),
+        crate_types::VariantType::KeyValue
+    );
+}
+
+#[test]
+fn variant_varlist_new_and_access() {
+    let list = crate_types::VariantList::new();
+    let v = crate_types::var_new_var_lst(&list);
+    assert_eq!(
+        crate_types::var_type(&v),
+        crate_types::VariantType::VariantList
+    );
+}
+
+#[test]
+fn variant_bool_force() {
+    assert!(!crate_types::var_bool_force(&crate_types::var_new_bool(
+        false
+    )));
+    assert!(crate_types::var_bool_force(&crate_types::var_new_int(1)));
+    assert!(!crate_types::var_bool_force(&crate_types::var_new_uint(0)));
+    assert!(!crate_types::var_bool_force(&crate_types::var_new_int64(0)));
+    assert!(crate_types::var_bool_force(&crate_types::var_new_uint64(
+        12
+    )));
+}
+
+#[test]
+fn variant_int_force() {
+    assert_eq!(
+        crate_types::var_int_force(&crate_types::var_new_bool(true)),
+        1
+    );
+    assert_eq!(
+        crate_types::var_int_force(&crate_types::var_new_int64(999)),
+        999
+    );
+    assert_eq!(
+        crate_types::var_int_force(&crate_types::var_new_uint(54321)),
+        54321
+    );
+
+    assert_panics(|| {
+        crate_types::var_int_force(&crate_types::var_new_int64(2147483648));
+    });
+}
+
+#[test]
+fn variant_int64_force() {
+    assert_eq!(
+        crate_types::var_int64_force(&crate_types::var_new_bool(true)),
+        1
+    );
+    assert_eq!(
+        crate_types::var_int64_force(&crate_types::var_new_int(2147483647)),
+        2147483647
+    );
+    assert_eq!(
+        crate_types::var_int64_force(&crate_types::var_new_uint(4294967295)),
+        4294967295
+    );
+}
+
+#[test]
+fn variant_uint64_force() {
+    assert_eq!(
+        crate_types::var_uint64_force(&crate_types::var_new_bool(true)),
+        1
+    );
+    assert_eq!(
+        crate_types::var_uint64_force(&crate_types::var_new_int(2147483647)),
+        2147483647
+    );
+    assert_eq!(
+        crate_types::var_uint64_force(&crate_types::var_new_uint(4294967295)),
+        4294967295
+    );
+
+    assert_panics(|| {
+        crate_types::var_uint64_force(&crate_types::var_new_int64(-1));
+    });
+}
+
+#[test]
+fn variant_str_force() {
+    let v = crate_types::var_new_int(999);
+    let s = crate_types::var_str_force(&v);
+    assert_eq!(s.bytes(), b"999");
+
+    let v = crate_types::var_new_bool(true);
+    let s = crate_types::var_str_force(&v);
+    assert_eq!(s.bytes(), b"true");
+
+    let v = crate_types::var_new_bool(false);
+    let s = crate_types::var_str_force(&v);
+    assert_eq!(s.bytes(), b"false");
+}
+
+#[test]
+fn variant_eq_bool() {
+    assert!(crate_types::var_eq(
+        &Some(crate_types::var_new_bool(true)),
+        &Some(crate_types::var_new_bool(true))
+    ));
+    assert!(!crate_types::var_eq(
+        &Some(crate_types::var_new_bool(true)),
+        &Some(crate_types::var_new_bool(false))
+    ));
+    assert!(!crate_types::var_eq(
+        &Some(crate_types::var_new_bool(true)),
+        &Some(crate_types::var_new_int(1))
+    ));
+}
+
+#[test]
+fn variant_eq_int() {
+    assert!(crate_types::var_eq(
+        &Some(crate_types::var_new_int(123)),
+        &Some(crate_types::var_new_int(123))
+    ));
+    assert!(!crate_types::var_eq(
+        &Some(crate_types::var_new_int(444)),
+        &Some(crate_types::var_new_int(123))
+    ));
+}
+
+#[test]
+fn variant_eq_null() {
+    assert!(crate_types::var_eq(&None, &None));
+    assert!(!crate_types::var_eq(
+        &None,
+        &Some(crate_types::var_new_int(123))
+    ));
+    assert!(!crate_types::var_eq(
+        &Some(crate_types::var_new_int(123)),
+        &None
+    ));
+}
+
+#[test]
+fn variant_dup_bool() {
+    let v = crate_types::var_new_bool(true);
+    let dup = crate_types::var_dup(&v);
+    assert!(crate_types::var_bool(&dup));
+}
+
+#[test]
+fn variant_to_log_string() {
+    let v = crate_types::var_new_str(&s(b"testme"));
+    let log = crate_types::var_to_log(&v);
+    assert_eq!(log.bytes(), b"{\"testme\"}");
+}
+
+#[test]
+fn variant_to_log_bool() {
+    let v = crate_types::var_new_bool(false);
+    let log = crate_types::var_to_log(&v);
+    assert_eq!(log.bytes(), b"{false}");
+}
+
+#[test]
+fn variant_to_log_kv() {
+    let kv = crate_types::KeyValue::new();
+    let v = crate_types::var_new_kv(&kv);
+    let log = crate_types::var_to_log(&v);
+    assert_eq!(log.bytes(), b"{KeyValue}");
+}
+
+#[test]
+fn variant_to_log_varlist() {
+    let list = crate_types::VariantList::new();
+    let v = crate_types::var_new_var_lst(&list);
+    let log = crate_types::var_to_log(&v);
+    assert_eq!(log.bytes(), b"{VariantList}");
+}
+
+#[test]
+fn variant_type_strict_access_panics_on_wrong_type() {
+    let v = crate_types::var_new_bool(true);
+    assert_panics(|| {
+        crate_types::var_int(&v);
+    });
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Object tests (round 7b)
+// -------------------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn object_new_is_empty() {
+    let obj = crate_types::Object::<String>::new();
+    assert!(obj.is_empty());
+    assert_eq!(obj.size(), 0);
+}
+
+#[test]
+fn object_add_find_get_size() {
+    let mut obj = crate_types::Object::<String>::new();
+    let one = s(b"value1");
+    let two = s(b"value2");
+
+    obj.add(&s(b"key1"), &one);
+    obj.add(&s(b"key2"), &two);
+    assert_eq!(obj.size(), 2);
+
+    let found = obj.find(&s(b"key1"));
+    assert!(found.is_some());
+    assert_eq!(found.unwrap().value.bytes(), b"value1");
+
+    let got = obj.get(0);
+    assert_eq!(got.name.bytes(), b"key1");
+}
+
+#[test]
+fn object_duplicate_name_panics() {
+    let mut obj = crate_types::Object::<String>::new();
+    obj.add(&s(b"dup"), &s(b"first"));
+    assert_panics(|| {
+        obj.add(&s(b"dup"), &s(b"second"));
+    });
+}
+
+#[test]
+fn object_sort_by_name() {
+    let mut obj = crate_types::Object::<String>::new();
+    obj.add(&s(b"z"), &s(b"z-val"));
+    obj.add(&s(b"a"), &s(b"a-val"));
+    obj.add(&s(b"m"), &s(b"m-val"));
+
+    obj.sort();
+    assert_eq!(obj.get(0).name.bytes(), b"a");
+    assert_eq!(obj.get(1).name.bytes(), b"m");
+    assert_eq!(obj.get(2).name.bytes(), b"z");
 }

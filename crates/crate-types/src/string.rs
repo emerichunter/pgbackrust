@@ -1,6 +1,8 @@
+use crate::string_list::StringList;
 use std::cmp::Ordering;
 
 const STRING_SIZE_MAX: usize = 1073741824;
+const STRING_EXTRA_MIN: usize = 64;
 
 fn check_size(size: usize) {
     assert!(
@@ -16,12 +18,21 @@ fn check_size(size: usize) {
 ///
 /// Like the upstream object, the payload length (`used`) is tracked separately from any trailing
 /// terminator that [`String::z`] materializes, so requesting `z()` never changes [`String::size`].
+///
+/// ## Known gaps (functions declared in `string.h` that need modules not yet ported)
+///
+/// - `strNewTime` / `strCatTime` — blocked until the time/date module is ported
+///   (`src/common/time.c`).
+/// - `strNewEncode` / `strCatEncode` — blocked until the full `src/common/encode` module is ported
+///   (only partial hex encoding exists in `encode.rs` today).
 #[derive(Debug)]
 pub struct String {
     /// Allocation; `data[..used]` is the payload, `data[used]` may hold a NUL terminator.
     data: Vec<u8>,
     /// Bytes in use. Mirrors upstream `StringPub::size`.
     used: usize,
+    /// Extra space allocated for expansion (after `used`). Mirrors upstream `StringPub::extra`.
+    extra: usize,
 }
 
 impl String {
@@ -31,6 +42,7 @@ impl String {
         Self {
             data: Vec::new(),
             used: 0,
+            extra: 0,
         }
     }
 
@@ -41,6 +53,7 @@ impl String {
         Self {
             data: source.to_vec(),
             used: source.len(),
+            extra: 0,
         }
     }
 
@@ -52,6 +65,21 @@ impl String {
             .position(|byte| *byte == 0)
             .unwrap_or(source.len());
         Self::from_bytes(&source[..len])
+    }
+
+    /// Create from a counted buffer, truncating at the first NUL within `size` bytes.
+    /// Mirrors `strNewZN()`.
+    #[must_use]
+    pub fn from_z_n(source: &[u8], size: usize) -> Self {
+        Self::from_z(&source[..size])
+    }
+
+    /// Create a string from a StringId. Mirrors `strNewStrId()`.
+    #[must_use]
+    pub fn from_string_id(str_id: crate::string_id::StringId) -> Self {
+        let mut buf = [0u8; crate::string_id::STRID_MAX];
+        let size = crate::string_id::str_id_to_zn(str_id, &mut buf);
+        Self::from_bytes(&buf[..size])
     }
 
     /// Convenience over [`String::from_bytes`] for UTF-8 text.
@@ -109,12 +137,26 @@ impl String {
         self.used = new_size;
     }
 
-    /// Grow the allocation so `used + count` bytes can be written at the payload tail.
-    fn ensure_capacity(&mut self, count: usize) {
-        if self.data.len() < self.used + count {
-            self.data.resize(self.used + count, 0);
+    /// Ensure space for `requested` more bytes, growing the allocation as needed.
+    /// Mirrors the upstream `strResize()` helper (`string.c:395-429`).
+    fn resize_for_append(&mut self, requested: usize) {
+        if requested > self.extra {
+            let total_new = self.used + requested;
+            check_size(total_new);
+            let new_extra = requested + (total_new / 2);
+            self.extra = if new_extra < STRING_EXTRA_MIN {
+                STRING_EXTRA_MIN
+            } else {
+                new_extra
+            };
+            let new_len = self.used + self.extra + 1;
+            if self.data.len() < new_len {
+                self.data.resize(new_len, 0);
+            }
         }
     }
+
+    // NOTE: `ensure_capacity` was removed; `resize_for_append` replaced it.
 
     /// Append another string. Mirrors `strCat()`.
     pub fn cat(&mut self, other: &String) -> &Self {
@@ -128,9 +170,11 @@ impl String {
 
     fn cat_bytes(&mut self, other: &[u8]) -> &Self {
         if !other.is_empty() {
-            self.ensure_capacity(other.len());
+            self.resize_for_append(other.len());
             self.data[self.used..self.used + other.len()].copy_from_slice(other);
             self.used += other.len();
+            self.extra -= other.len();
+            self.data[self.used] = 0;
         }
         self
     }
@@ -138,9 +182,11 @@ impl String {
     /// Append a single byte. Mirrors `strCatChr()`.
     pub fn cat_chr(&mut self, byte: u8) -> &Self {
         assert!(byte != 0);
-        self.ensure_capacity(1);
+        self.resize_for_append(1);
         self.data[self.used] = byte;
         self.used += 1;
+        self.extra -= 1;
+        self.data[self.used] = 0;
         self
     }
 
@@ -151,6 +197,25 @@ impl String {
             self.cat_bytes(&source[..cat_size]);
         }
         self
+    }
+
+    /// Append the contents of a byte slice. Mirrors `strCatBuf()`.
+    pub fn cat_buf(&mut self, source: &[u8]) -> &Self {
+        self.cat_bytes(source)
+    }
+
+    /// Create a new string from a Rust `format!()` result. Mirrors `strNewFmt()`.
+    ///
+    /// The mapping is:
+    /// upstream `strNewFmt("%s %d", str, n)` → `String::from_std_str(format!("{} {}", str, n))`.
+    #[must_use]
+    pub fn from_std_str(s: &str) -> Self {
+        Self::from_bytes(s.as_bytes())
+    }
+
+    /// Append a Rust `format!()` result. Mirrors `strCatFmt()`.
+    pub fn cat_std_str(&mut self, s: &str) -> &Self {
+        self.cat_z(s.as_bytes())
     }
 
     /// Deep copy. Mirrors `strDup()`.
@@ -357,6 +422,163 @@ impl String {
     #[must_use]
     pub fn log_text(&self) -> std::string::String {
         std::string::String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+
+    /// Return the file part of a path (everything after the last `/`, or the whole string).
+    /// Mirrors `strBase()`.
+    #[must_use]
+    pub fn base(&self) -> Self {
+        Self::from_z(self.base_z())
+    }
+
+    /// Return the file part of a path as a byte slice (no copy). Mirrors `strBaseZ()`.
+    #[must_use]
+    pub fn base_z(&self) -> &[u8] {
+        if self.used == 0 {
+            return b"";
+        }
+        let mut end = self.used;
+        while end > 0 && self.data[end - 1] != b'/' {
+            end -= 1;
+        }
+        &self.data[end..self.used]
+    }
+
+    /// Return the path part of a string (everything before the last `/`, or empty).
+    /// Mirrors `strPath()`.
+    #[must_use]
+    pub fn path(&self) -> Self {
+        if self.used == 0 {
+            return Self::new();
+        }
+        let mut end = self.used;
+        while end > 0 && self.data[end - 1] != b'/' {
+            end -= 1;
+        }
+        let path_len = if end <= 1 { end } else { end - 1 };
+        Self::from_bytes(&self.data[..path_len])
+    }
+
+    /// Combine with a base path to get an absolute path. Mirrors `strPathAbsolute()`.
+    #[must_use]
+    pub fn path_absolute(&self, base: &String) -> Self {
+        if self.used == 0 {
+            return Self::new();
+        }
+
+        // Path is already absolute
+        if self.used > 0 && self.data[0] == b'/' {
+            return self.dup();
+        }
+
+        // Base must be absolute
+        if base.used == 0 || base.data[0] != b'/' {
+            panic!("base path '{}' is not absolute", base.log_text());
+        }
+
+        let mut base_list = StringList::from_split(base, b"/");
+        let mut path_list = StringList::from_split(self, b"/");
+
+        while !path_list.is_empty() {
+            let path_part = path_list.get(0);
+
+            if path_part.size() == 0 {
+                if path_list.size() == 1 {
+                    path_list.remove_idx(0);
+                    break;
+                }
+                panic!("'{}' is not a valid relative path", self.log_text());
+            }
+
+            let dotdot = String::from_bytes(b"..");
+            let dot = String::from_bytes(b".");
+
+            if path_part.eq(&dotdot) {
+                let base_part = base_list.get(base_list.size() - 1);
+                if base_part.size() == 0 {
+                    panic!(
+                        "relative path '{}' goes back too far in base path '{}'",
+                        self.log_text(),
+                        base.log_text()
+                    );
+                }
+                base_list.remove_idx(base_list.size() - 1);
+            } else if !path_part.eq(&dot) {
+                base_list.add(path_part);
+            }
+
+            path_list.remove_idx(0);
+        }
+
+        let result = if base_list.size() == 1 {
+            String::from_bytes(b"/")
+        } else {
+            base_list.join(b"/")
+        };
+
+        // Verify no stray .. or //
+        let bytes = result.bytes();
+        let mut stray = false;
+        for i in 0..bytes.len() - 2 {
+            if bytes[i] == b'/' && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+                stray = true;
+                break;
+            }
+        }
+        for i in 0..bytes.len() - 1 {
+            if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                stray = true;
+                break;
+            }
+        }
+        if stray {
+            panic!("result path '{}' is not absolute", result.log_text());
+        }
+
+        result
+    }
+
+    /// Pointer to zero-terminated string, or empty string (`strZNull()`). Returns an empty byte
+    /// slice when the string is empty (rather than NULL), tailored for Rust consumers.
+    #[must_use]
+    pub fn z_null(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    /// Human-readable file-size formatting. Mirrors `strSizeFormat()`. Returns a new String.
+    #[must_use]
+    pub fn size_format(size: u64) -> Self {
+        if size < 1024 {
+            Self::from_bytes(format!("{}B", size).as_bytes())
+        } else {
+            let (divisor, suffix): (u64, &[u8]);
+
+            if size < 1024 * 1024 {
+                divisor = 1024;
+                suffix = b"KB";
+            } else if size < 1024 * 1024 * 1024 {
+                divisor = 1024 * 1024;
+                suffix = b"MB";
+            } else {
+                divisor = 1024 * 1024 * 1024;
+                suffix = b"GB";
+            }
+
+            // Simple integer division for the size format.
+            // Upstream uses cvtDivToZ with precision; we do integer division.
+            let quotient = size / divisor;
+            let mut result = Self::from_bytes(format!("{}", quotient).as_bytes());
+            result.cat_z(suffix);
+            result
+        }
+    }
+
+    /// Get the payload bytes (alias for [`String::bytes`]) for `strZNull`-style access.
+    /// Mirrors `strZNull()` which returns NULL for a NULL string (our type is always non-NULL so
+    /// this always returns the payload).
+    #[must_use]
+    pub fn as_z_null(&self) -> &[u8] {
+        self.bytes()
     }
 }
 
