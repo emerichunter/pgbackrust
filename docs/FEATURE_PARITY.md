@@ -41,7 +41,9 @@ Upstream reference: /root/pgbackrest.
 | Tablespaces | src/command/restore/tablespace | remap + links parity | not-started |
 | Backup-standby | src/command/backup/db.c.inc | standby discovery parity | not-started |
 | Retention policies | src/command/expire | same retention math | not-started |
-| Encryption | src/common/format/cipherBlockFormat.c | decrypt upstream repos | not-started |
+| Encryption | src/common/format/cipherBlockFormat.c | decrypt upstream repos | ported (round 6. format detection + filter integration. 12 tests) |
+| Format constants + format validation | src/common/format/format.c | repoFormatValidate, repoFormatDigest | ported (round 6. 2 tests) |
+| Cipher spec map | src/common/format/cipherSpecMap.c | key-id → CipherSpec, pack round-trip | ported (round 6. pack round-trip, log redaction. 4 tests) |
 | Compression 4 codecs | src/common/compress | cross-decompress | not-started |
 | Hard links | src/info/manifest/link.c.inc | link semantics parity | not-started |
 | Custom protocol/TLS/SSH | src/protocol | mixed-version interop | not-started |

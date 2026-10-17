@@ -1,0 +1,19 @@
+[package]
+name = "crate-format"
+description = "Rust port of pgBackRest src/common/format — format constants, cipherBlockFormat, cipherSpecMap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-crypto = { workspace = true }
+crate-pack = { workspace = true }
+crate-io = { workspace = true }
+
+[lints]
+workspace = true

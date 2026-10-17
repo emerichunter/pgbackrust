@@ -14,6 +14,7 @@ members = [
     "crates/crate-config",
     "crates/crate-pack",
     "crates/crate-io",
+    "crates/crate-format",
 ]
 
 [workspace.package]
@@ -56,6 +57,8 @@ crate-types = { path = "crates/crate-types" }
 crate-log = { path = "crates/crate-log" }
 crate-error = { path = "crates/crate-error" }
 crate-pack = { path = "crates/crate-pack" }
+crate-crypto = { path = "crates/crate-crypto" }
+crate-io = { path = "crates/crate-io" }
 
 # Approved crypto dependencies for Round 3 crate-crypto port (AGENTS.md R8 exception).
 # All are pure-Rust crates from the RustCrypto family (no unsafe, no FFI, no openssl linkage):
