@@ -1044,9 +1044,10 @@ impl JsonWrite {
                 }
                 VariantType::KeyValue => {
                     let kv = crate::variant::var_kv(v);
-                    if kv.is_empty() {
-                        self.write_null();
-                    } else {
+                    {
+                        // Upstream writes null only when the KeyValue pointer is NULL. An empty
+                        // KeyValue is an empty JSON object, and the distinction is visible on the
+                        // wire (`info --output=json` emits {} rather than null).
                         let key_list = kv.key_list();
                         let mut sorted: Vec<&String> = key_list.into_iter().collect();
                         sorted.sort_by(|a, b| a.bytes().cmp(b.bytes()));
@@ -1068,7 +1069,8 @@ impl JsonWrite {
                 }
                 VariantType::String => {
                     let s = crate::variant::var_str(v);
-                    self.write_str(if s.empty() { None } else { Some(s) });
+                    // An empty String is "" on the wire, not null.
+                    self.write_str(Some(s));
                 }
                 VariantType::UInt => {
                     self.write_uint(crate::variant::var_uint(v));
@@ -1078,15 +1080,12 @@ impl JsonWrite {
                 }
                 VariantType::VariantList => {
                     let list = crate::variant::var_var_lst(v);
-                    if list.is_empty() {
-                        self.write_null();
-                    } else {
-                        self.array_begin();
-                        for i in 0..list.size() {
-                            self.write_var_recurse(Some(list.get(i)));
-                        }
-                        self.array_end();
+                    // An empty VariantList is [] on the wire, not null (same rule as KeyValue).
+                    self.array_begin();
+                    for i in 0..list.size() {
+                        self.write_var_recurse(Some(list.get(i)));
                     }
+                    self.array_end();
                 }
             }
         } else {
