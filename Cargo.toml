@@ -70,3 +70,12 @@ sha2 = "0.11.1"
 sha1 = "0.11.0"
 md-5 = "0.11.0"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+# Compression (round 5b, user-approved 2026-10-17). Three pure Rust, one C:
+# flate2/zlib-rs, bzip2 (libbz2-rs-sys), lz4_flex, zstd (vendored libzstd).
+# Rationale: all four emit standard stream formats, so compatibility needs decompressibility,
+# not byte identity. No pure-Rust zstd *encoder* exists at the levels upstream exposes.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lz4_flex = { version = "0.14", features = ["frame"] }
+zstd = { version = "0.14", features = ["vendored"] }
+
