@@ -13,7 +13,8 @@ publish.workspace = true
 # (AGENTS.md R8: zero dependencies, matching upstream's own dependency-free runtime).
 
 [dependencies]
-# None. OPTION_MAP is a generated sorted static table with binary search (see build.rs).
+crate-error = { workspace = true }
+crate-types = { workspace = true }
 
 [lints]
 workspace = true

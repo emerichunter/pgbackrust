@@ -21,6 +21,15 @@
 //!
 //! [`cfg_parse_option_name`] is the primary entry point: given a string, it returns
 //! `Some((option_id, negate, reset, deprecated))` or `None`.
+//!
+//! # INI parser
+//!
+//! [`ini`] — port of `src/common/ini.c`, used by config loading, info files,
+//! and manifest reading/writing.
+//!
+//! ## Dependencies
+//!
+//! `crate-error` for error types. `crate-types` for the byte-oriented [`String`] type.
 
 #![allow(
     elided_lifetimes_in_paths,
@@ -33,6 +42,8 @@
 // Include generated code — this defines ConfigCommand, ConfigOption, ConfigOptionType,
 // OptionMeta, OPTION_META, OPTION_MAP, and constants inline.
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+
+pub mod ini;
 
 // ---------------------------------------------------------------------------
 // Lookup function — cfg_parse_option_name

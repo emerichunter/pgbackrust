@@ -28,4 +28,5 @@
 //!   `setrlimit`/`alarm`. Documented deviation.
 
 pub mod exec;
+pub mod reg_exp;
 pub mod time;
