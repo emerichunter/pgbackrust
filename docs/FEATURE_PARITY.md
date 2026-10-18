@@ -79,7 +79,7 @@ Upstream reference: /root/pgbackrest.
 | Crypto (hash. cipher) | src/common/crypto | crate-crypto | ported (round 3. ciphertext byte-identical to openssl across 2 digests x 10 lengths. 18 tests) |
 | Lock/wait/stat/time | src/common (lock.c etc) | crate-common | not-started |
 | Postgres interface | src/postgres/interface | crate-postgres | not-started |
-| Manifest | src/info/manifest | crate-manifest | not-started |
+| Manifest | src/info/manifest | crate-info (manifest module) | ported (round 7h: ManifestData types, JSON+INI save/load, lookup helpers, 23 tests) |
 | Info files | src/info | crate-info | ported (round 7g: InfoBackup, InfoArchive, InfoPg data types. INI-based backup.info/archive.info load/save with checksum. JSON-based pgNN.version. 15 tests) |
 | Logging + stack traces | src/common/log.c src/common/stackTrace.c | crate-log | ported (round 1. byte-exact format. 12 tests) |
 | Storage interface + helpers | src/storage/storage.c src/storage/helper.c | crate-storage | ported (round 7e. Storage trait, helper wrappers, PosixStorage backend over std::fs. 11 tests) |

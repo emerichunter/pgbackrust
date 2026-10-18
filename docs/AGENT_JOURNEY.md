@@ -164,7 +164,78 @@ The methodology is now written into the repository rather than living in a chat 
   read-only mirror) and the oracle, the gate and the corpus are treated as the durable assets,
   because tools change monthly and the contract does not.
 
-## 9. Challenges and fixes
+## 11. Addendum: first the gate had to be taught, then the agent
+
+A week later, a round passed every check and was still a third of a job. That is worth recording
+because it changed the method.
+
+### What the old gate actually measured
+
+A commit existed. Lines were added. Formatting was clean. Lints were quiet. Tests passed. All true,
+and all satisfiable by the wrong work. Round 5b proved it with a half written file, and the JSON bug
+proved it with 27 green tests over output that was wrong.
+
+Then round 7f passed all of it, and the module was missing two public functions. Then round 7g
+passed all of it — 354 tests, clean tree, `feat` commit — with **7 of 33 functions**.
+
+### The check that fixed it
+
+The upstream header is a list. Every `FN_EXTERN` function in it is a promise the port makes. So the
+gate now reads the headers named by the round's ticket, extracts every function, and requires a Rust
+counterpart under either accepted idiom: a free function in snake_case, or the method form where the
+C receiver becomes `self`. Missing names fail the round.
+
+It found the 7f gap in ten seconds, after a hand audit had missed it. It found the 7g gap on the
+first run. A line count measures effort; a surface measures delivery.
+
+### Four times the gate was wrong, and had to be corrected
+
+Honesty matters more than a clean origin story here. The check rejected good work four times before
+it was trustworthy:
+
+1. It only accepted free functions and rejected a legitimate `impl` method port.
+2. It measured `HEAD^..HEAD`, so a round with a `feat` commit followed by a `cargo fmt` chore was
+   judged on the chore alone.
+3. It charged the human's own documentation commits to the agent's round, and called them out of
+   scope. Fixed with a `Human-Authored:` trailer and a hash list.
+4. It flagged `description = "..."` in a new crate's manifest as an unapproved dependency. It now
+   only looks inside `[dependencies]` sections, and ignores workspace and path deps.
+
+A gate needs its own negative controls or it silently becomes decoration. The parity check has two:
+a header that is ported must report complete, and a header that is not must report every function
+missing.
+
+### Then the agent needed to see itself
+
+The deeper problem was not the gate. It was that the agent could not tell it had stopped early.
+"Port the info files" is unfalsifiable from the inside. So the measurement was handed to the agent:
+
+- `scripts/parity-status.sh` prints present/total and the missing function names for any header.
+- `scripts/round-selfcheck.sh` runs formatting, lints, tests, ignored tests and the surface, and
+  exits non-zero if anything is outstanding. The agent is told to run it before committing.
+- The runner injects the surface snapshot into the round's opening prompt, and **re-prompts with the
+  missing names** when the gate rejects on completeness, up to twice. A round that compiles but
+  omits half the API is now a round that gets asked again, instead of a round that gets thrown away.
+
+The effect is visible in two consecutive rounds on the same module. The ticket that did not name the
+functions produced 7 of 33. The ticket that listed all 26 remaining names produced 31 of 33. Same
+model, same module, same gate. The difference was that "done" had a definition the agent could
+check.
+
+### Three smaller things
+
+- A dedicated `porter` agent now carries the protocol in its system prompt, so the rules survive a
+  badly written ticket: measure the surface, self-check before committing, never touch the
+  exceptions file, never push.
+- `doom_loop: deny` in the opencode config aborts a session that repeats the same tool call. This
+  is the failure that ate 81 messages in one round and 92 steps in another, and it was borrowed
+  from a competing product after evaluating it and rejecting the product.
+- Rounds are logged to a ledger: model, tier, repair count, completeness attempts, surface at
+  start, verdict, commit, test count. "The rounds got better" is now a query rather than a feeling.
+
+None of this makes the agent a better engineer. It makes incompleteness visible sooner and cheaper.
+
+## 12. Challenges and fixes
 
 | Challenge | How it looked | Fix |
 |---|---|---|
@@ -172,12 +243,15 @@ The methodology is now written into the repository rather than living in a chat 
 | Agent stops mid file | Test module half written, tree not compiling, exit 0 | Harness checks the build after every run and re-prompts with compiler output only |
 | Agent claims success | Two commits about a one line placeholder | Gate measures added lines in the expected crate, not commit messages |
 | Silenced lints | `#![allow(clippy::bool_compare)]` which is not a lint name | Gate fails on any clippy diagnostic, unknown lints included |
+| A partial module that looks finished | 7 of 33 functions, 354 tests green, clean tree, valid `feat` commit | Surface check from the upstream headers. Advisory names in the ticket. Completeness re-prompt with the missing list |
+| A gate that rejects good work | Four false rejections: wrong idiom, wrong commit range, human commits, a `description` key read as a dependency | Every rule now has a negative control and a named failure it prevents. The gate is calibrated against history, not intuition |
+| The same tool call, forever | 81 messages analysing one API, then 92 steps to a half written file | `doom_loop: deny`. Smaller units. Commit before the budget runs out |
 | Green but wrong | JSON wrote `null` for `[]` with 27 tests passing | Real binary as oracle. Golden fixtures committed with their provenance |
 | A wrong constant | Invented hash ids would have corrupted every encrypted backup | Only values copied from source headers are allowed in tickets. Oracle and CLI as second opinion |
 | Credential shape blocked | A `curl` with a bearer token was auto blocked | Correct behaviour. Secrets live in env vars, never on a command line |
 | Slow builds on a small box | 2 vCPU, 7 GB | Reduced parallelism, stopped idle containers, freed 2 GB by removing a retired tool |
 
-## 10. What I would tell someone starting today
+## 13. What I would tell someone starting today
 
 1. Build the counterparty first. Without something that can disagree with you, every test is a
    mirror.
@@ -191,6 +265,11 @@ The methodology is now written into the repository rather than living in a chat 
 7. Keep the tool replaceable. The gate, the oracle and the corpus are the assets. The agent is a
    plugin.
 8. Write down what failed while it is embarrassing. The embarrassing parts are the useful ones.
+9. Give the agent the measurement, not just the instruction. A checklist it can run beats a
+   paragraph it can interpret.
+10. Size rounds by surface, not by lines. Ten functions is a round. Twenty-six is a wish.
+11. Assume your gate is wrong until it has rejected a known-bad case and accepted a known-good one.
+   Mine rejected good work four times, and every rejection looked reasonable at the time.
 
 ---
 

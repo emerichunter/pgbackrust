@@ -18,6 +18,7 @@
 pub mod info_archive;
 pub mod info_backup;
 pub mod info_pg;
+pub mod manifest;
 
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_error::{Error, Result, error_type};
