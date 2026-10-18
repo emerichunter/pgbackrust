@@ -44,6 +44,7 @@
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
 pub mod ini;
+pub mod options;
 
 // ---------------------------------------------------------------------------
 // Lookup function — cfg_parse_option_name
