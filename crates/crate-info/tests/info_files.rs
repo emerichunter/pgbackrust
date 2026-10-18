@@ -30,7 +30,6 @@ use crate_types::Buffer;
 use crate_types::String;
 use crate_types::json::JsonRead;
 use crate_types::key_value::KeyValue;
-use crate_types::string_list::StringList;
 
 fn s(text: &str) -> String {
     String::from_bytes(text.as_bytes())
