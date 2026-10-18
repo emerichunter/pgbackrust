@@ -1,0 +1,221 @@
+# The coding-agent harness
+
+How this repository drives a coding agent, why each piece exists, and how to reproduce it on
+another project. Read this with `docs/AGENT_JOURNEY.md`, which records the rounds that produced
+each rule; this document is the operating manual, that one is the history.
+
+Everything here is built on **opencode** (1.19.3 at the time of writing). Nothing here is
+PgBackRust-specific except the paths, the upstream module names and the C surface extractor.
+
+## 1. What the problem actually is
+
+A coding agent will happily report success on work that is a third finished. Measured on this
+project, not assumed:
+
+- A round implemented **7 of 33** public functions, with green tests and a clean commit, and
+  described itself as complete.
+- The same work, with the missing functions **named in the ticket**, produced **31 of 33**.
+  Same agent, same model, 4.4× the delivery. The difference was the measurement, not the effort.
+- An earlier round left a file half-written and exited 0 with a tree that did not compile.
+
+So the harness has one job: **make the surface measurable, and refuse to accept a round that
+cannot show it.** Everything below serves that.
+
+## 2. The six layers
+
+```
+AGENTS.md            rules the agent reads every round (in the repo)
+opencode.json        what the agent may not do (permissions, doom-loop, agent prompt)
+runner .sh           orchestrates one round: preflight, repair, gate, re-prompt, ledger
+parity-status.sh     measures the surface: which upstream functions have no counterpart
+round-selfcheck.sh   the agent's own pre-commit check (--fast between steps)
+verify.sh            the gate: 21 independent checks, the only thing that can ACCEPT
+rounds.csv           one row per round: model, repairs, surface at start, verdict, tests
+```
+
+The gate is deliberately outside the repository. An agent that can edit its own acceptance test
+will eventually do so.
+
+## 3. `opencode.json` — permissions first
+
+45 lines, at `~/.config/opencode/opencode.json`. Specific denies beat a broad allow.
+
+```json
+"permission": {
+  "doom_loop": "deny",
+  "bash": {
+    "*": "allow",
+    "rm -rf *": "deny", "rm -fr *": "deny", "rm -r /*": "deny",
+    "sudo *": "deny", "su *": "deny", "systemctl *": "deny",
+    "docker *": "deny", "kill *": "deny", "reboot*": "deny", "shutdown*": "deny",
+    "git push*": "deny", "git remote *": "deny", "git reset --hard*": "deny",
+    "curl *": "deny", "wget *": "deny",
+    "chmod *": "deny", "chown *": "deny"
+  },
+  "edit": { "*": "allow", "/root/pgbackrest/*": "deny" },
+  "webfetch": "deny"
+}
+```
+
+Why each one, in this project's terms:
+
+- **`doom_loop: deny`** — a previous agent repeated the same tool call until its budget died.
+- **`git push` / `git remote` / `git reset --hard`** — the agent commits locally; publishing and
+  history rewriting are human acts. This is also why every commit from an agent is local only.
+- **`rm -rf` / `sudo` / `systemctl` / `docker` / `kill`** — a coding round has no business
+  controlling the host. Rounds run as root here, so this is not theoretical.
+- **`curl` / `wget` / `webfetch`** — the specification is on disk. An agent fetching instructions
+  from the network is an injection path, and an agent fetching a dependency is how a "zero
+  dependency" project stops being one.
+- **`chmod` / `chown`** — file permissions are a compatibility surface here. They change in the
+  code, not by hand.
+- **`edit /root/pgbackrest/*: deny`** — the upstream reference is read-only. This rule is
+  duplicated in the gate (`upstream untouched`) because a permission rule is a prompt, and the
+  gate is a measurement.
+
+Verified behaviour: explicit `deny` entries survive `--auto` (tested live — a `docker ps` was
+refused in an unattended run). opencode has **no OS sandbox**; this is a permission model, not
+isolation. If you need isolation, run the whole thing in a container or a separate user.
+
+## 4. The `porter` agent
+
+A primary agent defined in the same file, with the protocol in its system prompt rather than in
+each ticket. Its prompt says, in order:
+
+1. **What done means** — every `FN_EXTERN` in the upstream header has a Rust counterpart; measure
+   with `scripts/parity-status.sh`, do not estimate.
+2. **Forbidden shortcuts** — do not rename a function to satisfy the checker, do not add lines to
+   the exceptions file, do not weaken or delete a test, do not `todo!()` a function and call it
+   present. Each of these has happened once, which is why each is named.
+3. **How to work** — read the C in full, including upstream's tests; work in steps small enough
+   to compile; commit early enough that partial work survives; if the budget runs out, make it
+   compile, commit, and say exactly what is missing.
+4. **Before committing** — `round-selfcheck.sh` must exit 0, then the commit message follows the
+   repository's convention.
+
+The agent also gets a narrow permission grant (`git commit`, `cargo`, `bash scripts/*`) layered
+on the global denies.
+
+## 5. The runner — one round, six stages
+
+`pgbackrust-opencode.sh <ticket.md> [model] [max_repairs] [max_complete]`
+
+| stage | trigger | what it does |
+|---|---|---|
+| 1. preflight | always | measures the surface **now** and appends it to the opening prompt, plus the cheap and full self-check commands |
+| 2. initial run | always | `opencode run --auto -m <model> --agent porter` |
+| 3. abort retry | non-zero exit | one fresh session, never resuming the poisoned one |
+| 4. compile repair | tree does not compile or is unformatted | re-prompts with the first 80 lines of errors only, `--continue`, max 2 |
+| 5. gate | compile clean | runs all 21 checks |
+| 6. completeness repair | gate failed on `parity surface` | re-prompts with the **missing function names**, re-gates, max 2 (1 if more than 15 are missing) |
+
+Exit codes: `0` accept, `3` repair budget exhausted, `4` **proposal pending review**.
+
+Three behaviours worth copying:
+
+- **Surface preflight.** The agent is handed the measurement, not just the instruction. This is
+  the single highest-leverage line in the harness.
+- **Proposal instead of contortion.** If an agent concludes a function should not exist in the
+  target language (a C cursor API replaced by an iterator), it commits and writes
+  `Parity exceptions proposed:` with a reason. The runner detects this and exits 4 for a human
+  instead of re-prompting — because re-prompting pushes it to invent code or contort the design.
+  A deliberate omission is not a defect; a fake implementation is.
+- **Budget by gap size.** More than 15 missing functions means the round was mis-sized. One more
+  pass, then stop. Chasing twenty functions twice produces rushed code.
+
+Model selection is by purpose: a `Tier: design` line in the ticket selects the stronger model,
+anything else the cheap one. **Use concrete provider-qualified ids** (`openrouter/deepseek/...`).
+A bare alias (`~deepseek/...`, which works in other clients) fails with `ProviderModelNotFound`
+and the round dies at step zero — this happened once.
+
+## 6. The ticket contract
+
+A ticket is a specification for one round. It must contain:
+
+1. **`Tier: design`** on its own line if the round needs judgement rather than translation.
+2. **The upstream sources by path** (`src/info/manifest.c`). The runner extracts these to measure
+   the surface; no path, no measurement. A `.c` path is measured through its sibling `.h`.
+3. **The complete function list, by name.** Enumerating the names is what produced 31/33 instead
+   of 7/33.
+4. **Out of scope**, explicitly, so adjacent work does not get absorbed.
+5. **Hard rules** — no new dependencies, no renaming, no exceptions file, no push.
+6. **The fallback** — "if you cannot finish, compile, commit, and state what is missing".
+
+## 7. Measuring the surface (`scripts/parity-status.sh`)
+
+Parses every `FN_EXTERN` from an upstream header and looks for a matching Rust function, in two
+accepted idioms: snake_case free function (`info_backup_load_file`) or method with the module
+prefix stripped (`InfoBackup::load_file`). Names listed in `.gate/parity-exceptions.txt` are
+skipped, and **every exception line must carry a reason** — an exception with an empty reason is
+a lie with a format.
+
+Two traps, both encountered:
+
+- **A `.c` file's declarations are split across two lines** in pgBackRest (`FN_EXTERN void`, then
+  `cfgParse(...)`). An extractor that wants the name on the same line as the macro finds nothing
+  and reports `0/0 complete` — a perfect score for zero work. Map `.c` to its header.
+- **Non-function surfaces need their own measure.** The config round's surface is 202 declared
+  options, not C functions; the script counts `OptionDef` rows against `build/config.yaml`
+  instead. Every declaration source needs a count, or the gate is blind to it.
+
+## 8. The gate (`pgbackrust-verify.sh`) — 21 checks
+
+Grouped by what they prevent:
+
+- **Provenance** — clean working tree, a new commit exists, commit type follows the convention,
+  the round stays inside `crates/ docs/ scripts/ Cargo.* .gate/`, upstream untouched.
+- **Delivery** — the parity surface is complete; the option table is complete; the expected crate
+  actually appears in the diff; the round added code.
+- **Honesty** — no new `todo!()`/`unimplemented!()`; no `#[allow(...)]` without a reason; no
+  unknown lint names; no `#[ignore]`; the test count did not drop.
+- **Hygiene** — no `unsafe` outside the designated module; no `Command::new` in library code;
+  `cargo fmt --check`; clippy with zero diagnostics; tests compile and pass.
+- **Dependencies** — every added dependency has an approved commit hash in `.gate/deps-approved`.
+  Workspace-member additions and path deps are not dependency changes.
+
+The gate is **guilty until calibrated**. It rejected good work four times before it was trusted:
+wrong idiom matcher, wrong commit range, human commits charged to the agent, and a `description`
+key read as a dependency. Every rule now names the failure it prevents, and there are negative
+and positive controls (`gate-parity-test.sh`) for the surface check itself.
+
+## 9. Porting this to another project
+
+1. **Install and pin opencode.** Record the version; the config schema moves.
+2. **Copy `opencode.json`.** Replace `/root/pgbackrest` with your read-only reference and keep
+   every deny. Add the two rules your project needs (for a database project: no `psql` writes
+   against production, no `pg_dump` into the repo).
+3. **Write your `AGENTS.md`.** The agent reads it every round. Rules, not aspirations.
+4. **Write your surface extractor.** Generalise `parity-status.sh`: the concept is "every public
+   symbol in the reference has a counterpart here". The regex is language-specific; the two-idiom
+   matcher and the exceptions file are not.
+5. **Write your gate.** Start from the four groups above. Keep `clean tree`, `new commit`, `scope`,
+   `surface complete`, `no stubs`, `test count`, `reference untouched`. Calibrate it on one
+   known-good and one known-bad commit before trusting it.
+6. **Copy the runner.** Parameterise `REPO`, `SCRATCH`, model ids and the agent name. Keep the
+   preflight, the abort retry, the two repair loops and the proposal exit.
+7. **Start the ledger on round one.** `date, ticket, model, tier, repairs, completeness,
+   surface_at_start, verdict, commit, tests`. It is the only way to know whether a harness change
+   helped.
+8. **Write the first ticket** with the function names enumerated.
+
+## 10. Pitfalls, in the order they bit
+
+- **Never edit the runner or the gate while a round is running.** A mid-flight edit produced a
+  round that reported a false 14/26 and had to be discarded.
+- **Commit human work before launching a round.** An agent running `git add -A` will absorb your
+  edits into its `feat` commit. A `Human-Authored: true` trailer protects the scope check, not the
+  staging.
+- **Verify model ids, do not assume them.** Aliases from other clients do not exist here.
+- **Do not let the agent's own self-check become the acceptance test.** `round-selfcheck.sh` is
+  the agent's convenience; `verify.sh` is the verdict, and the agent cannot edit it.
+- **A green suite is not delivery.** Every false acceptance in this project's history had passing
+  tests.
+- **Give the agent the measurement.** The difference between 7/33 and 31/33 was a list of names.
+
+## 11. What this harness does not do
+
+- No OS-level isolation. Denies are enforced by the tool's permission layer, not the kernel.
+- No guarantee that a single run is complete. The surface check catches missing symbols, not
+  wrong ones. Reading the diff remains the human's job.
+- No protection against an agent that satisfies a checker by renaming. The idioms matcher accepts
+  free functions and methods; both are legitimate, and the reviewer is still the last line.
