@@ -11,17 +11,18 @@
     clippy::manual_range_contains,
     clippy::vec_init_then_push,
     clippy::unnecessary_cast,
-    clippy::needless_borrow
+    clippy::needless_borrow,
+    clippy::too_many_arguments
 )]
 
-use crate_error::Result;
+use crate_error::{Error, Result, error_type};
 use crate_format::format::PROJECT_VERSION;
 use crate_types::{
     String,
     json::{JsonRead, JsonWrite},
     string_id::StringId,
     string_list::StringList,
-    variant::{Variant, var_dup, var_new_str, var_str, var_type},
+    variant::{Variant, var_bool, var_dup, var_new_str, var_str, var_type},
 };
 
 use super::{InfoSection, build_info_bytes, parse_info_bytes, to_json_quoted};
@@ -515,6 +516,18 @@ fn find_byte(bytes: &[u8], needle: u8) -> i32 {
         }
     }
     -1
+}
+
+fn bytes_starts_with(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    for i in 0..needle.len() {
+        if haystack[i] != needle[i] {
+            return false;
+        }
+    }
+    true
 }
 
 // No separate sort function; entries sorted inline
@@ -1575,5 +1588,560 @@ impl Manifest {
     }
     pub fn reference_list(&self) -> &StringList {
         &self.reference_list
+    }
+}
+
+// ── Parity API: free functions matching C FN_EXTERN surface ─────────
+
+/// Strip the "pg_data/" prefix from a manifest path to get the PostgreSQL-relative path.
+/// C equivalent: manifestPathPg (manifest.c:819)
+pub fn manifest_path_pg(manifest_path: &String) -> String {
+    let bytes = manifest_path.bytes();
+    let pg_data_prefix = b"pg_data/";
+    if bytes.len() > pg_data_prefix.len() && bytes[..pg_data_prefix.len()].eq(pg_data_prefix) {
+        String::from_bytes(&bytes[pg_data_prefix.len()..])
+    } else if bytes.eq(b"pg_data") {
+        String::new()
+    } else {
+        // For tablespace targets or other non-pg_data paths, return as-is
+        manifest_path.dup()
+    }
+}
+
+/// Return the absolute path for a target. If the target path is already absolute (starts with '/'),
+/// return it directly. Otherwise construct it relative to the base pg_data target path.
+/// C equivalent: manifestTargetPath (store.c.inc:725)
+pub fn manifest_target_path(manifest: &Manifest, target: &ManifestTarget) -> String {
+    let tpath = target.path.bytes();
+    if tpath.len() > 0 && tpath[0] == b'/' {
+        return target.path.dup();
+    }
+    // Construct: base_path / path_prefix / target.path
+    let base = manifest.target_base();
+    if base.is_none() {
+        return target.path.dup();
+    }
+    let base_path = base.unwrap().path.bytes();
+    // Get the directory part of the target's name relative to pg_data
+    let pg_rel = manifest_path_pg(&target.name);
+    let pg_rel_bytes = pg_rel.bytes();
+    let mut result = String::from_bytes(base_path);
+    let rbytes = result.bytes();
+    if rbytes.len() > 0 && rbytes[rbytes.len() - 1] != b'/' {
+        result.cat_chr(b'/');
+    }
+    if pg_rel_bytes.len() > 0 {
+        // Add directory prefix from pg_rel (strip filename part)
+        let mut last_slash: i32 = -1;
+        for i in 0..pg_rel_bytes.len() {
+            if pg_rel_bytes[i] == b'/' {
+                last_slash = i as i32;
+            }
+        }
+        if last_slash >= 0 {
+            result.cat(&String::from_bytes(&pg_rel_bytes[..last_slash as usize]));
+            result.cat_chr(b'/');
+        }
+    }
+    result.cat(&target.path);
+    result
+}
+
+/// Validate the manifest. In non-strict mode, checks that all files have checksums.
+/// In strict mode, also checks zero-length checksums and non-zero repo sizes.
+/// C equivalent: manifestValidate (manifest.c:769)
+pub fn manifest_validate(manifest: &Manifest, strict: bool) -> Result<()> {
+    let mut error: Option<String> = None;
+
+    for file_idx in 0..manifest.file_total() {
+        let file = manifest.file(file_idx as u32);
+
+        // All files must have a checksum
+        if file.checksum_sha1.is_none() {
+            let msg = format!("\nmissing checksum for file '{}'", file.name.log_text());
+            if error.is_some() {
+                let mut e = error.unwrap();
+                e.cat_z(msg.as_bytes());
+                error = Some(e);
+            } else {
+                error = Some(String::from_bytes(msg.as_bytes()));
+            }
+        }
+
+        if strict {
+            // Zero-length files must have a specific checksum
+            if file.size == 0 && file.checksum_sha1.is_some() {
+                // SHA1 of empty string: da39a3ee5e6b4b0d3255bfef95601890afd80709
+                let zero_hash: Vec<u8> = vec![
+                    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95,
+                    0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
+                ];
+                let cs = file.checksum_sha1.as_ref().unwrap();
+                if cs.len() != 20 || !cs.eq(&zero_hash) {
+                    let msg = format!(
+                        "\ninvalid checksum '{}' for zero size file '{}'",
+                        encode_hex(cs).log_text(),
+                        file.name.log_text()
+                    );
+                    if error.is_some() {
+                        let mut e = error.unwrap();
+                        e.cat_z(msg.as_bytes());
+                        error = Some(e);
+                    } else {
+                        error = Some(String::from_bytes(msg.as_bytes()));
+                    }
+                }
+            }
+
+            // Non-zero size files must have non-zero repo size
+            if file.size_repo == 0 && file.size != 0 {
+                let msg = format!(
+                    "\nrepo size must be > 0 for file '{}'",
+                    file.name.log_text()
+                );
+                if error.is_some() {
+                    let mut e = error.unwrap();
+                    e.cat_z(msg.as_bytes());
+                    error = Some(e);
+                } else {
+                    error = Some(String::from_bytes(msg.as_bytes()));
+                }
+            }
+        }
+    }
+
+    if error.is_some() {
+        return Err(Error::throw(
+            error_type("format"),
+            format!("manifest validation failed:{}", error.unwrap().log_text()),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Ensure symlink targets do not point to the same file, directory or subdirectory of another link.
+/// C equivalent: manifestLinkCheck (link.c.inc:184)
+pub fn manifest_link_check(manifest: &Manifest) -> Result<()> {
+    // Collect link targets with their absolute paths
+    let mut link_items: Vec<(String, Option<String>, String)> = Vec::new(); // (abs_path, file, target_name)
+
+    for target_idx in 0..manifest.target_total() {
+        let target = manifest.target(target_idx as u32);
+
+        if target.type_ != ManifestTargetType::Link {
+            continue;
+        }
+
+        let abs_path = manifest_target_path(manifest, target);
+
+        // Check: link destination must not be in PGDATA
+        let mut found_in_pgdata = false;
+        let abs_path_s = abs_path.log_text();
+        let base = manifest.target_base();
+        if base.is_some() {
+            let base_str = format!("{}/", base.unwrap().path.log_text());
+            if bytes_starts_with(abs_path_s.as_bytes(), base_str.as_bytes()) {
+                found_in_pgdata = true;
+            }
+        }
+        if found_in_pgdata {
+            return Err(Error::throw(
+                error_type("link-destination"),
+                format!(
+                    "link '{}' destination '{}' is in PGDATA",
+                    manifest_path_pg(&target.name).log_text(),
+                    abs_path.log_text(),
+                ),
+            ));
+        }
+
+        // Check against previously collected links
+        for (prior_path, prior_file, prior_name) in &link_items {
+            let prior_path_str = prior_path.log_text();
+            let abs_path_log = abs_path.log_text();
+
+            if prior_file.is_some() && target.file.is_some() {
+                // Both are file links - check if they point to the same file
+                if prior_file
+                    .as_ref()
+                    .unwrap()
+                    .bytes()
+                    .eq(target.file.as_ref().unwrap().bytes())
+                    && prior_path_str.eq(&abs_path_log)
+                {
+                    return Err(Error::throw(
+                        error_type("link-destination"),
+                        format!(
+                            "link '{}' ({}/{}) destination is the same file as link '{}' ({}/{})",
+                            manifest_path_pg(&target.name).log_text(),
+                            abs_path_log,
+                            target.file.as_ref().unwrap().log_text(),
+                            manifest_path_pg(&prior_name).log_text(),
+                            prior_path_str,
+                            prior_file.as_ref().unwrap().log_text(),
+                        ),
+                    ));
+                }
+            } else if prior_file.is_none() && target.file.is_none() {
+                // Both are path links - check for parent/subdirectory overlap
+                let abs_path_bytes = String::from_bytes(abs_path_log.as_bytes());
+                let prior_path_bytes = String::from_bytes(prior_path_str.as_bytes());
+                if bytes_starts_with(abs_path_bytes.bytes(), prior_path_bytes.bytes())
+                    || bytes_starts_with(prior_path_bytes.bytes(), abs_path_bytes.bytes())
+                {
+                    return Err(Error::throw(
+                        error_type("link-destination"),
+                        format!(
+                            "link '{}' ({}) destination is the same directory as link '{}' ({})",
+                            manifest_path_pg(&target.name).log_text(),
+                            abs_path_log,
+                            manifest_path_pg(&prior_name).log_text(),
+                            prior_path_str,
+                        ),
+                    ));
+                }
+            }
+        }
+
+        link_items.push((
+            abs_path,
+            target.file.as_ref().map(|s| s.dup()),
+            target.name.dup(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Type alias: Rust stores ManifestFile directly (not packed), so ManifestFilePack ≅ ManifestFile.
+pub type ManifestFilePack = ManifestFile;
+
+/// Unpack a file from pack format into a full ManifestFile.
+/// In the Rust representation files are always unpacked, so this returns a clone.
+/// C equivalent: manifestFileUnpack (store.c.inc:272)
+pub fn manifest_file_unpack(_manifest: &Manifest, file_pack: &ManifestFile) -> ManifestFile {
+    file_pack.clone()
+}
+
+/// Find a file in pack format by name. Throws if not found (matching C behavior).
+/// C equivalent: manifestFilePackFind (store.c.inc:458)
+pub fn manifest_file_pack_find<'a>(manifest: &'a Manifest, name: &String) -> &'a ManifestFile {
+    let found = manifest.file_find(name);
+    if found.is_none() {
+        // In C this would throw AssertError
+        panic!("unable to find '{}' in manifest file list", name.log_text());
+    }
+    found.unwrap()
+}
+
+/// Load a manifest from raw bytes (the bytes of a complete .manifest file).
+/// C equivalent: manifestNewLoad (manifest.c:672) — but without IoRead/CipherSpec.
+/// The full IO version lives in [manifest_load_file] for file-based loading.
+pub fn manifest_new_load(bytes: &[u8]) -> Result<Manifest> {
+    manifest_load(bytes)
+}
+
+/// Load a backup manifest from a file. Tries the given filename, then filename + ".copy".
+/// C equivalent: manifestLoadFile (serialize.c.inc:1057)
+pub fn manifest_load_file(file_name: &str) -> Result<Manifest> {
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    let mut last_err: Option<Error> = None;
+
+    for i in 0..paths.len() {
+        let path = &paths[i];
+        if let Ok(bytes) = std::fs::read(path.clone()) {
+            let result = manifest_new_load(&bytes);
+            if result.is_ok() {
+                return result;
+            }
+            last_err = Some(result.err().unwrap());
+        } else {
+            let _err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            last_err = Some(Error::throw(
+                error_type("file-open"),
+                format!("unable to open file '{}' for read", *path),
+            ));
+        }
+    }
+
+    let err_msg = if last_err.is_some() {
+        last_err.unwrap().message().to_string()
+    } else {
+        "unable to load backup manifest file".to_string()
+    };
+
+    let msg = format!(
+        "unable to load backup manifest file '{}' or '{}.copy':\n{}\n\
+HINT: backup.manifest cannot be opened and is required to perform a restore.",
+        file_name, file_name, err_msg
+    );
+
+    Err(Error::throw(error_type("file-missing"), msg))
+}
+
+/// Validate timestamps in the manifest before a backup. Sets copy start time and compress type.
+/// If `delta` is false, checks for files with timestamps in the future.
+/// C equivalent: manifestBuildValidate (manifest.c:309)
+pub fn manifest_build_validate(
+    manifest: &mut Manifest,
+    delta: bool,
+    copy_start: i64,
+    compress_type: CompressType,
+) {
+    // Store the delta option
+    if delta {
+        manifest.data.backup_option_delta = Some(Variant::Bool(true));
+    } else {
+        manifest.data.backup_option_delta = None;
+    }
+
+    // If online, add one second to copy start time
+    manifest.data.backup_timestamp_copy_start = copy_start
+        + (if manifest.data.backup_option_online {
+            1
+        } else {
+            0
+        });
+
+    // Store compress type
+    manifest.data.backup_option_compress_type = compress_type;
+
+    // Check for timestamp anomalies if delta is not already enabled
+    if !delta {
+        for file_idx in 0..manifest.file_total() {
+            let file = manifest.file(file_idx as u32);
+            if file.timestamp > copy_start {
+                manifest.data.backup_option_delta = Some(Variant::Bool(true));
+                break;
+            }
+        }
+    }
+}
+
+/// Complete the manifest build by setting final values (LSN, archive, options, db list, etc.).
+/// C equivalent: manifestBuildComplete (manifest.c:572)
+pub fn manifest_build_complete(
+    manifest: &mut Manifest,
+    lsn_start: Option<&String>,
+    archive_start: Option<&String>,
+    timestamp_stop: i64,
+    lsn_stop: Option<&String>,
+    archive_stop: Option<&String>,
+    pg_id: u32,
+    pg_system_id: u64,
+    db_list: Option<&Vec<(u32, String, u32)>>, // (id, name, last_system_id) tuples
+    option_archive_check: bool,
+    option_archive_copy: bool,
+    option_buffer_size: u64,
+    option_compress_level: u32,
+    option_compress_level_network: u32,
+    option_hard_link: bool,
+    option_process_max: u32,
+    option_standby: bool,
+    annotation: Option<&crate_types::key_value::KeyValue>,
+) {
+    // Save info
+    if let Some(s) = lsn_start {
+        manifest.data.lsn_start = Some(s.dup());
+    }
+    if let Some(s) = archive_start {
+        manifest.data.archive_start = Some(s.dup());
+    }
+    manifest.data.backup_timestamp_stop = timestamp_stop;
+    if let Some(s) = lsn_stop {
+        manifest.data.lsn_stop = Some(s.dup());
+    }
+    if let Some(s) = archive_stop {
+        manifest.data.archive_stop = Some(s.dup());
+    }
+    manifest.data.pg_id = pg_id;
+    manifest.data.pg_system_id = pg_system_id;
+
+    // Save db list
+    if let Some(dbs) = db_list {
+        for db_entry in dbs {
+            manifest.db_list.push(ManifestDb {
+                name: db_entry.1.dup(),
+                id: db_entry.0,
+                last_system_id: db_entry.2,
+            });
+        }
+        manifest
+            .db_list
+            .sort_by(|a, b| a.name.bytes().cmp(b.name.bytes()));
+    }
+
+    // Save annotation
+    if let Some(ann) = annotation {
+        if !ann.is_empty() {
+            let mut kv = crate_types::key_value::KeyValue::new();
+            let keys = ann.key_list();
+            for k_idx in 0..keys.len() {
+                let k = keys[k_idx];
+                let v = ann.get(k);
+                if let Some(v_val) = v {
+                    if v_val.size() > 0 {
+                        kv.put(k, &Some(v_val.dup()));
+                    }
+                }
+            }
+            if !kv.is_empty() {
+                manifest.data.annotation = Some(Variant::KeyValue(kv));
+            }
+        }
+    }
+
+    // Save options
+    manifest.data.backup_option_archive_check = option_archive_check;
+    manifest.data.backup_option_archive_copy = option_archive_copy;
+    manifest.data.backup_option_buffer_size = Some(Variant::UInt(option_buffer_size as u32));
+    manifest.data.backup_option_compress_level = Some(Variant::UInt(option_compress_level));
+    manifest.data.backup_option_compress_level_network =
+        Some(Variant::UInt(option_compress_level_network));
+    manifest.data.backup_option_hard_link = option_hard_link;
+    manifest.data.backup_option_process_max = Some(Variant::UInt(option_process_max));
+    manifest.data.backup_option_standby = Some(Variant::Bool(option_standby));
+}
+
+/// Create a new manifest for a PostgreSQL data directory (simplified; no storage scanning).
+/// In the full C version this scans the filesystem via `storagePg`. Without that dependency,
+/// this creates the skeleton with metadata — the caller adds files/links/paths/targets.
+/// C equivalent: manifestNewBuild (manifest.c:77)
+pub fn manifest_new_build(
+    _storage_pg: &(), // placeholder — would be Storage in the full version
+    pg_version: u32,
+    pg_catalog_version: u32,
+    format: u32,
+    timestamp_start: i64,
+    online: bool,
+    checksum_page: bool,
+    bundle: bool,
+    block_incr: bool,
+    _block_incr_map: Option<&ManifestBlockIncrMap>,
+    _exclude_list: Option<&StringList>,
+    _tablespace_list: Option<&()>,
+) -> Manifest {
+    let mut this = Manifest::new(format);
+    this.data.pg_version = pg_version;
+    this.data.pg_catalog_version = pg_catalog_version;
+    this.data.backup_timestamp_start = timestamp_start;
+    this.data.backup_type = BackupType::Full;
+    this.data.backup_option_online = online;
+    if checksum_page {
+        this.data.backup_option_checksum_page = Some(Variant::Bool(true));
+    }
+    this.data.bundle = bundle;
+    this.data.block_incr = block_incr;
+    this.data.bundle_raw = block_incr;
+    this
+}
+
+/// Create a diff/incr backup by comparing to a previous backup manifest.
+/// C equivalent: manifestBuildIncr (manifest.c:422)
+pub fn manifest_build_incr(
+    manifest: &mut Manifest,
+    prior: &Manifest,
+    backup_type: BackupType,
+    archive_start: Option<&String>,
+) {
+    // ASSERT: backup_type must be Diff or Incr
+    if backup_type != BackupType::Diff && backup_type != BackupType::Incr {
+        panic!("manifest_build_incr requires backup type Diff or Incr");
+    }
+
+    // Set prior backup label
+    if let Some(label) = prior.data.backup_label.as_ref() {
+        manifest.data.backup_label_prior = Some(label.dup());
+    }
+
+    // Copy reference list from prior
+    manifest.reference_list = prior.reference_list.dup();
+
+    // Set diff/incr backup type
+    manifest.data.backup_type = backup_type;
+
+    // Bundle raw must not change
+    manifest.data.bundle_raw = prior.data.bundle_raw;
+
+    // Enable delta if timelines differ
+    if archive_start.is_some() && prior.data.archive_stop.is_some() {
+        let a_bytes = archive_start.unwrap().bytes();
+        let prior_stop = prior.data.archive_stop.as_ref().unwrap().bytes();
+        // Compare first 8 chars (timeline part of WAL name)
+        let timeline_match =
+            a_bytes.len() >= 8 && prior_stop.len() >= 8 && a_bytes[..8].eq(&prior_stop[..8]);
+        if !timeline_match {
+            manifest.data.backup_option_delta = Some(Variant::Bool(true));
+        }
+    }
+
+    // Enable delta if online option changed
+    if prior.data.backup_option_online != manifest.data.backup_option_online {
+        manifest.data.backup_option_delta = Some(Variant::Bool(true));
+    }
+
+    // Process file references from prior manifest
+    let delta = manifest.data.backup_option_delta.is_some()
+        && var_bool(manifest.data.backup_option_delta.as_ref().unwrap());
+
+    for file_idx in 0..manifest.file_total() {
+        let file = manifest.file(file_idx as u32);
+        let file_clone = file.clone();
+
+        // Check if prior file exists
+        let prior_file = prior.file_find(&file_clone.name);
+
+        if prior_file.is_some() {
+            let pf = prior_file.unwrap();
+            let file_size_equal = file_clone.size == pf.size;
+            let file_block_incr_preserve =
+                pf.block_incr_map_size > 0 && file_clone.size >= pf.block_incr_size;
+
+            // Perform delta if enabled and file size equal but not zero
+            let mut updated = file_clone.clone();
+            if delta && file_size_equal && file_clone.size != 0 {
+                updated.delta = true;
+            }
+
+            // Do not copy if both are zero-length
+            if file_clone.size == 0 && pf.size == 0 {
+                updated.copy = false;
+            }
+
+            // If delta is disabled and size/timestamp are equal then don't copy
+            if !delta && file_size_equal && file_clone.timestamp == pf.timestamp {
+                updated.copy = false;
+            }
+
+            // Preserve values from prior if sizes equal
+            if file_size_equal || file_block_incr_preserve {
+                updated.size = pf.size;
+                updated.size_repo = pf.size_repo;
+                if let Some(cs) = pf.checksum_sha1.as_ref() {
+                    updated.checksum_sha1 = Some(cs.clone());
+                }
+                if let Some(cs) = pf.checksum_repo_sha1.as_ref() {
+                    updated.checksum_repo_sha1 = Some(cs.clone());
+                }
+                if pf.reference.is_some() {
+                    updated.reference = pf.reference.as_ref().map(|s| s.dup());
+                } else if prior.data.backup_label.is_some() {
+                    updated.reference = prior.data.backup_label.as_ref().map(|s| s.dup());
+                }
+                updated.checksum_page = pf.checksum_page;
+                updated.checksum_page_error = pf.checksum_page_error;
+                if let Some(el) = pf.checksum_page_error_list.as_ref() {
+                    updated.checksum_page_error_list = Some(el.dup());
+                }
+                updated.bundle_id = pf.bundle_id;
+                updated.bundle_offset = pf.bundle_offset;
+                updated.block_incr_size = pf.block_incr_size;
+                updated.block_incr_checksum_size = pf.block_incr_checksum_size;
+                updated.block_incr_map_size = pf.block_incr_map_size;
+            }
+
+            manifest.file_update(&updated);
+        }
     }
 }

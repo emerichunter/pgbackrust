@@ -9,151 +9,16 @@
     clippy::bool_comparison
 )]
 
-use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};
+use crate_format::format::REPOSITORY_FORMAT_5;
 use crate_info::manifest::{
-    BLOCK_INCR_SIZE_FACTOR, BackupType, CompressType, Manifest, ManifestBlockIncrSizeMap,
-    ManifestData, ManifestDb, ManifestFile, ManifestLink, ManifestPath, ManifestTarget,
+    BackupType, CompressType, Manifest, ManifestFile, ManifestLink, ManifestPath, ManifestTarget,
     ManifestTargetType, manifest_load, manifest_save,
 };
-use crate_info::{InfoSection, build_info_bytes, compute_info_checksum, encode_hex_sha1};
-use crate_types::json::JsonRead;
-use crate_types::string_list::StringList;
-use crate_types::variant::{Variant, var_new_bool, var_new_str, var_new_uint, var_new_uint64};
-use crate_types::{Buffer, String};
+use crate_types::String;
+use crate_types::variant::Variant;
 
 fn s(text: &str) -> String {
     String::from_bytes(text.as_bytes())
-}
-
-fn harness_checksum(content: &str) -> Buffer {
-    let mut sections: Vec<InfoSection> = Vec::new();
-    let mut current_entries: Vec<(String, String)> = Vec::new();
-    let mut current_sec: Option<String> = None;
-    let bytes = content.as_bytes();
-    let mut pos: usize = 0;
-
-    while pos < bytes.len() {
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
-        }
-        let line_bytes = &bytes[start..pos];
-        if pos < bytes.len() {
-            pos += 1;
-        }
-
-        let mut ts = 0;
-        let mut te = line_bytes.len();
-        while ts < te
-            && (line_bytes[ts] == b' ' || line_bytes[ts] == b'\t' || line_bytes[ts] == b'\r')
-        {
-            ts += 1;
-        }
-        while te > ts
-            && (line_bytes[te - 1] == b' '
-                || line_bytes[te - 1] == b'\t'
-                || line_bytes[te - 1] == b'\r')
-        {
-            te -= 1;
-        }
-        let line = &line_bytes[ts..te];
-        if line.len() == 0 {
-            continue;
-        }
-
-        if line[0] == b'[' && line[line.len() - 1] == b']' {
-            if current_entries.len() > 0 {
-                sections.push(InfoSection {
-                    name: current_sec.unwrap(),
-                    entries: current_entries,
-                });
-            }
-            current_sec = Some(String::from_bytes(&line[1..line.len() - 1]));
-            current_entries = Vec::new();
-        } else {
-            let mut eq = -1i32;
-            for i in 0..line.len() {
-                if line[i] == b'=' {
-                    eq = i as i32;
-                    break;
-                }
-            }
-            if eq >= 0 {
-                current_entries.push((
-                    String::from_bytes(&line[..eq as usize]),
-                    String::from_bytes(&line[eq as usize + 1..]),
-                ));
-            }
-        }
-    }
-    if current_entries.len() > 0 {
-        sections.push(InfoSection {
-            name: current_sec.unwrap(),
-            entries: current_entries,
-        });
-    }
-
-    // Add backrest header and compute checksum
-    let format_str = format!("{}", REPOSITORY_FORMAT_5);
-    let ver_str = format!("{}", PROJECT_VERSION);
-    let all_sections: Vec<InfoSection> = {
-        let backrest_entries: Vec<(String, String)> = vec![
-            (
-                String::from_bytes(b"backrest-format"),
-                String::from_bytes(format_str.as_bytes()),
-            ),
-            (
-                String::from_bytes(b"backrest-version"),
-                String::from_bytes(format!("\"{}\"", ver_str).as_bytes()),
-            ),
-        ];
-        let mut result = vec![InfoSection {
-            name: String::from_bytes(b"backrest"),
-            entries: backrest_entries,
-        }];
-        for sec in sections {
-            result.push(sec);
-        }
-        result
-    };
-
-    let checksum = compute_info_checksum(&all_sections, false);
-    let checksum_hex = encode_hex_sha1(&checksum);
-
-    // Build full INI
-    let mut result = String::new();
-    // backrest header
-    result.cat_z(b"[backrest]\n");
-    for (k, v) in &all_sections[0].entries {
-        result.cat(k);
-        result.cat_chr(b'=');
-        result.cat(v);
-        result.cat_chr(b'\n');
-    }
-    // content
-    for sec_idx in 1..all_sections.len() {
-        let sec = &all_sections[sec_idx];
-        result.cat_chr(b'\n');
-        result.cat_chr(b'[');
-        result.cat(&sec.name);
-        result.cat_z(b"]\n");
-        for (k, v) in &sec.entries {
-            result.cat(k);
-            result.cat_chr(b'=');
-            result.cat(v);
-            result.cat_chr(b'\n');
-        }
-    }
-    // checksum footer
-    result.cat_z(b"\n[backrest]\nbackrest-checksum=\"");
-    result.cat(&checksum_hex);
-    result.cat_z(b"\"\n");
-
-    Buffer::from_bytes(result.bytes())
-}
-
-fn harness_checksum_str(content: &str) -> String {
-    String::from_bytes(harness_checksum(content).bytes())
 }
 
 // ── Test helpers ───────────────────────────────────────────────────────────
@@ -188,7 +53,7 @@ fn make_minimal_manifest() -> Manifest {
 
 #[test]
 fn manifest_new() {
-    let mut m = Manifest::new(REPOSITORY_FORMAT_5);
+    let m = Manifest::new(REPOSITORY_FORMAT_5);
     assert!(m.data.backup_label.is_none());
     assert!(m.data.backup_type == BackupType::Full);
     assert!(m.file_list.is_empty());
@@ -210,7 +75,7 @@ fn manifest_backup_label_set() {
 
 #[test]
 fn manifest_save_load_roundtrip_minimal() {
-    let mut m = make_minimal_manifest();
+    let m = make_minimal_manifest();
     let bytes = manifest_save(&m);
     let m2 = manifest_load(bytes.bytes());
     assert!(m2.is_ok(), "manifest_load should succeed");
@@ -264,7 +129,7 @@ fn manifest_save_load_roundtrip_minimal() {
 #[test]
 fn manifest_save_file_with_checksum() {
     let mut m = make_minimal_manifest();
-    let mut f = ManifestFile {
+    let f = ManifestFile {
         name: s("pg_data/PG_VERSION"),
         size: 4,
         size_original: 4,
@@ -354,7 +219,7 @@ fn manifest_save_load_with_options() {
 #[test]
 fn manifest_file_find_helpers() {
     let mut m = make_minimal_manifest();
-    let mut f1 = ManifestFile {
+    let f1 = ManifestFile {
         name: s("pg_data/PG_VERSION"),
         size: 3,
         size_original: 3,
@@ -378,7 +243,7 @@ fn manifest_file_find_helpers() {
         block_incr_checksum_size: 6,
         block_incr_map_size: 0,
     };
-    let mut f2 = ManifestFile {
+    let f2 = ManifestFile {
         name: s("pg_data/base/1/16384"),
         size: 8,
         size_original: 8,
@@ -420,7 +285,7 @@ fn manifest_file_find_helpers() {
 
 #[test]
 fn manifest_count_consistency() {
-    let mut m = Manifest::new(REPOSITORY_FORMAT_5);
+    let m = Manifest::new(REPOSITORY_FORMAT_5);
     assert!(m.file_total() == 0);
     assert!(m.link_total() == 0);
     assert!(m.path_total() == 0);
@@ -746,7 +611,7 @@ fn manifest_save_with_block_incr_file() {
 
 #[test]
 fn manifest_db_helpers() {
-    let mut m = Manifest::new(REPOSITORY_FORMAT_5);
+    let m = Manifest::new(REPOSITORY_FORMAT_5);
     // Db list is populated from manifest_load, but we can test the helpers
     assert!(m.db_total() == 0);
     assert!(m.db_find(&s("postgres")).is_none());
@@ -930,7 +795,7 @@ fn manifest_file_update_overwrite_and_sort() {
     assert!(m.file(2).name.bytes().eq(b"c"));
 
     // Update existing
-    let mut f = mkfile("b", 99);
+    let f = mkfile("b", 99);
     m.file_update(&f);
     assert!(m.file_total() == 3);
     assert!(m.file_find(&s("b")).unwrap().size == 99);
