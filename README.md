@@ -14,6 +14,8 @@ Start here: [AGENTS.md](AGENTS.md) — the operating manual, and mandatory readi
 - [Compatibility contract](docs/COMPATIBILITY_CONTRACT.md) — approved deviations and baselines
 - [Dependencies and security](docs/DEPENDENCIES_AND_SECURITY.md) — every dependency, why it exists, what stays ours
 - [Golden oracle](docs/GOLDEN_ORACLE.md) — how the real pgBackRest binary is built and used as a test oracle
+- [How this was built](docs/AGENT_JOURNEY.md) — a field record of porting with autonomous agents, including what failed
+- [Benchmarks](docs/BENCHMARKS.md) — the measurement protocol results, once a command runs end to end
 - [Upstream sync](docs/UPSTREAM_SYNC.md) — the daily duty of tracking upstream changes
 
 ## Status

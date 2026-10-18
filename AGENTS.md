@@ -197,7 +197,7 @@ Performance is a feature (R6), and "it feels fast" is not a measurement. Every c
 becomes runnable end to end must be benchmarked against the real pgBackRest binary on the same
 machine, the same dataset and the same options, and the numbers are committed.
 
-Four measurement axes. Every one of them is required — a command with only the first is not
+Five measurement axes. Every one of them is required — a command with only the first is not
 measured, it is sampled.
 
 ### 9.1 Out-of-the-box performance
@@ -205,6 +205,10 @@ measured, it is sampled.
 pgBackRest vs PgBackRust with **default options**, nothing tuned: wall clock, throughput (MB/s or
 WAL segments/min), peak RSS, CPU time, and for restore the wall clock to usable. This is the number
 users actually get on day one.
+
+The dataset is our own PostgreSQL instance, not a synthetic file tree. Record the server version,
+the schema, the row counts, the on-disk size, and how the data was generated. A benchmark on a
+toy database measures startup cost, not backup throughput.
 
 ### 9.2 Compression at default settings, per algorithm
 
@@ -235,18 +239,42 @@ For each: size with compression, size without, time with and without. An artifac
 compressed in pgBackRest but not in PgBackRust is a compatibility and space bug, and only a
 per-artifact measurement finds it.
 
-### 9.5 How to record a run
+### 9.5 Restore speed and restore reliability
+
+Restore is measured as two separate things, because a fast restore that produces a subtly wrong
+cluster is worse than a slow one.
+
+**Speed** — wall clock from command start to a cluster that accepts queries, plus time to first
+usable table and to full data verification. Report both, because "complete" and "usable" are not
+the same moment.
+
+**Reliability** — every restore run is verified, not assumed:
+
+- restore into a **separate cluster instance**, never over the source. Use a distinct data
+  directory and port. If the machine cannot host two instances, say so instead of restoring over
+  the source and calling it equivalent.
+- verify integrity after restore: full-table checksums or `pg_checksums`, row counts per table,
+  and a query that touches every table. A restore that returns 0 without these is unverified.
+- repeat the restore at least 3 times and report success rate. A 1-in-5 silent failure matters more
+  than any throughput number.
+- run at least one restore from a repository written by the **other** binary: pgBackRest restoring
+  a PgBackRust-written backup, and PgBackRust restoring a pgBackRest-written backup. This is R2 in
+  practice, and it is the only thing that proves the compatibility claim.
+
+Any restore failure blocks the round, regardless of speed.
+
+### 9.6 How to record a run
 
 Every recorded run states: pgBackRest version and commit, PgBackRust commit, CPU model and count,
-RAM, disk type and filesystem, dataset generator and size, the exact command line, and repetitions
-(at least 3 runs; report median and spread). Results live in `docs/BENCHMARKS.md` with the date and
-the commit they belong to. Comparing numbers taken on different machines or datasets is forbidden —
-regenerate rather than guess.
+RAM, disk type and filesystem, PostgreSQL version, dataset generator and size, the exact command
+line, and repetitions (at least 3 runs; report median and spread). Results live in
+`docs/BENCHMARKS.md` with the date and the commit they belong to. Comparing numbers taken on
+different machines or datasets is forbidden — regenerate rather than guess.
 
-### 9.6 When this must be run
+### 9.7 When this must be run
 
 - Whenever a command becomes runnable end to end
-- Whenever compression, crypto or IO code changes
+- Whenever compression, crypto, storage or IO code changes
 - Before any release
 - On demand when an upstream sync touches a ported performance-sensitive module
 
