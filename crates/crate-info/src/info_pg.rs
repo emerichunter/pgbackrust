@@ -8,6 +8,8 @@
     clippy::if_same_then_else
 )]
 
+use super::{InfoSection, build_info_bytes, parse_info_bytes, to_json_quoted};
+use crate_error::{Error, Result, error_type};
 use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};
 
@@ -38,6 +40,189 @@ pub struct InfoPgData {
     pub catalog_version: u32,
     pub control_version: u32,
     pub version: u32,
+}
+
+/// PostgreSQL info handler: history of database info entries.
+#[derive(Clone, Debug, Default)]
+pub struct InfoPg {
+    pub history: Vec<InfoPgData>,
+    pub history_current: u32,
+}
+
+impl InfoPg {
+    pub fn new() -> Self {
+        Self {
+            history: Vec::new(),
+            history_current: 0,
+        }
+    }
+
+    pub fn set(
+        &mut self,
+        pg_version: u32,
+        pg_system_id: u64,
+        pg_catalog_version: u32,
+        pg_type: InfoPgType,
+    ) {
+        let pg_data_id = if self.history.len() > 0 {
+            self.current_data_id() + 1
+        } else {
+            1
+        };
+        let data = InfoPgData {
+            id: pg_data_id,
+            version: pg_version,
+            system_id: pg_system_id,
+            catalog_version: if pg_type == InfoPgType::Backup {
+                pg_catalog_version
+            } else {
+                0
+            },
+            control_version: if pg_type == InfoPgType::Backup {
+                pg_control_version(pg_version)
+            } else {
+                0
+            },
+        };
+        self.history.insert(0, data);
+        self.history_current = 0;
+    }
+
+    pub fn data_total(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn data(&self, idx: u32) -> &InfoPgData {
+        &self.history[idx as usize]
+    }
+
+    pub fn data_current(&self) -> &InfoPgData {
+        self.data(self.data_current_id())
+    }
+
+    pub fn data_current_id(&self) -> u32 {
+        self.history_current
+    }
+
+    pub fn current_data_id(&self) -> u32 {
+        self.data_current().id
+    }
+
+    pub fn new_load_to_sections(sections: &[InfoSection], pg_type: InfoPgType) -> Result<Self> {
+        let mut history: Vec<InfoPgData> = Vec::new();
+        let mut current_id: u32 = 0;
+
+        for sec in sections {
+            let sec_b = sec.name.bytes();
+
+            if sec_b.eq(b"db") {
+                for (key, value) in &sec.entries {
+                    if key.bytes().eq(INFO_KEY_DB_ID) {
+                        let mut jr = JsonRead::new(value);
+                        current_id = jr.read_uint();
+                    }
+                }
+            } else if sec_b.eq(b"db:history") {
+                for (key, value) in &sec.entries {
+                    let id = crate_types::convert::cvt_z_sub_n_to_uint(
+                        key.bytes(),
+                        0,
+                        key.bytes().len(),
+                    );
+                    let mut jr = JsonRead::new(value);
+                    jr.object_begin();
+                    let data = info_pg_data_from_json(&mut jr, pg_type, id);
+                    history.insert(0, data);
+                }
+            }
+        }
+
+        if history.is_empty() {
+            return Err(Error::throw(error_type("format"), "history is missing"));
+        }
+        if current_id == 0 {
+            return Err(Error::throw(error_type("format"), "current id is missing"));
+        }
+
+        let mut history_current: u32 = u32::MAX;
+        for idx in 0..history.len() {
+            if history[idx].id == current_id {
+                history_current = idx as u32;
+                break;
+            }
+        }
+        if history_current == u32::MAX {
+            return Err(Error::throw(
+                error_type("format"),
+                "unable to find current id in history",
+            ));
+        }
+
+        Ok(Self {
+            history,
+            history_current,
+        })
+    }
+
+    pub fn to_sections(&self, pg_type: InfoPgType) -> (InfoSection, InfoSection) {
+        let current_data = self.data_current();
+
+        let mut db_entries: Vec<(String, String)> = Vec::new();
+        db_entries.push((
+            String::from_bytes(INFO_KEY_DB_ID),
+            String::from_bytes(format!("{}", current_data.id).as_bytes()),
+        ));
+        db_entries.push((
+            String::from_bytes(INFO_KEY_DB_SYSTEM_ID),
+            String::from_bytes(format!("{}", current_data.system_id).as_bytes()),
+        ));
+        let quoted_ver = to_json_quoted(&pg_version_to_str(current_data.version));
+        db_entries.push((String::from_bytes(INFO_KEY_DB_VERSION), quoted_ver));
+
+        if pg_type == InfoPgType::Backup {
+            db_entries.push((
+                String::from_bytes(INFO_KEY_DB_CATALOG_VERSION),
+                String::from_bytes(format!("{}", current_data.catalog_version).as_bytes()),
+            ));
+            db_entries.push((
+                String::from_bytes(INFO_KEY_DB_CONTROL_VERSION),
+                String::from_bytes(format!("{}", current_data.control_version).as_bytes()),
+            ));
+        }
+
+        let db_section = InfoSection {
+            name: String::from_bytes(b"db"),
+            entries: db_entries,
+        };
+
+        let mut history_entries: Vec<(String, String)> = Vec::new();
+        for idx in (0..self.history.len()).rev() {
+            let data = &self.history[idx];
+            let json = info_pg_data_to_json(data, pg_type);
+            history_entries.push((String::from_bytes(format!("{}", data.id).as_bytes()), json));
+        }
+        let history_section = InfoSection {
+            name: String::from_bytes(b"db:history"),
+            entries: history_entries,
+        };
+
+        (db_section, history_section)
+    }
+
+    pub fn new_load_from_bytes(bytes: &[u8], pg_type: InfoPgType) -> Result<(Self, u32, String)> {
+        let parse = parse_info_bytes(bytes);
+        if parse.is_err() {
+            return Err(parse.err().unwrap());
+        }
+        let (sections, format, version) = parse.ok().unwrap();
+        let info_pg = Self::new_load_to_sections(&sections, pg_type)?;
+        Ok((info_pg, format, version))
+    }
+
+    pub fn save_to_bytes(&self, pg_type: InfoPgType, format: u32, version: &String) -> String {
+        let (db_sec, history_sec) = self.to_sections(pg_type);
+        build_info_bytes(&[db_sec, history_sec], format, version)
+    }
 }
 
 fn find_byte(bytes: &[u8], needle: u8) -> i32 {
@@ -151,4 +336,40 @@ pub fn info_pg_data_from_json(jr: &mut JsonRead, type_: InfoPgType, id: u32) -> 
     }
 
     data
+}
+
+/// Format InfoPgData for logging.
+/// C equivalent: infoPgDataToLog format {id: %u, version: %u, systemId: %lu, catalogVersion: %u}
+pub fn info_pg_data_to_log(data: &InfoPgData) -> String {
+    String::from_bytes(
+        format!(
+            "{{id: {}, version: {}, systemId: {}, catalogVersion: {}}}",
+            data.id, data.version, data.system_id, data.catalog_version,
+        )
+        .as_bytes(),
+    )
+}
+
+fn pg_control_version(pg_version: u32) -> u32 {
+    if pg_version >= 170000 {
+        1700
+    } else if pg_version >= 160000 {
+        1600
+    } else if pg_version >= 150000 {
+        1500
+    } else if pg_version >= 140000 {
+        1400
+    } else if pg_version >= 130000 {
+        1300
+    } else if pg_version >= 120000 {
+        1200
+    } else if pg_version >= 110000 {
+        1100
+    } else if pg_version >= 100000 {
+        1000
+    } else if pg_version >= 90600 {
+        960
+    } else {
+        0
+    }
 }

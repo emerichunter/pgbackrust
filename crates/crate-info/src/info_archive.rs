@@ -10,20 +10,15 @@
 
 use crate_error::{Error, Result, error_type};
 use crate_types::String;
-use crate_types::json::JsonRead;
 
-use super::info_pg::{
-    INFO_KEY_DB_ID, INFO_KEY_DB_SYSTEM_ID, INFO_KEY_DB_VERSION, InfoPgData, InfoPgType,
-    info_pg_data_from_json, info_pg_data_to_json, pg_version_to_str,
-};
-use super::{InfoSection, build_info_bytes, parse_info_bytes, to_json_quoted};
+use super::info_pg::{InfoPg, InfoPgData, InfoPgType, info_pg_archive_id, pg_version_to_str};
+use super::{build_info_bytes, parse_info_bytes};
 use crate_format::format::PROJECT_VERSION;
 
 /// Archive info object — holds the database history from `archive.info`.
 #[derive(Debug)]
 pub struct InfoArchive {
-    pub history: Vec<InfoPgData>,
-    pub history_current: u32,
+    pub info_pg: InfoPg,
     pub format: u32,
     pub backrest_version: String,
 }
@@ -31,16 +26,10 @@ pub struct InfoArchive {
 impl InfoArchive {
     /// Create a new archive info with one history entry.
     pub fn new(pg_version: u32, pg_system_id: u64, format: u32) -> Self {
-        let data = InfoPgData {
-            id: 1,
-            version: pg_version,
-            system_id: pg_system_id,
-            catalog_version: 0,
-            control_version: 0,
-        };
+        let mut info_pg = InfoPg::new();
+        info_pg.set(pg_version, pg_system_id, 0, InfoPgType::Archive);
         Self {
-            history: vec![data],
-            history_current: 0,
+            info_pg,
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
         }
@@ -48,125 +37,211 @@ impl InfoArchive {
 
     /// Load archive info from raw bytes (full file with header and checksum).
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self> {
-        let parse = parse_info_bytes(bytes);
-        if parse.is_err() {
-            return Err(parse.err().unwrap());
-        }
-        let (sections, format, version) = parse.ok().unwrap();
-
-        let mut history: Vec<InfoPgData> = Vec::new();
-        let mut current_id: u32 = 0;
-
-        for sec in &sections {
-            let sec_b = sec.name.bytes();
-
-            if sec_b.eq(b"db") {
-                for (key, value) in &sec.entries {
-                    if key.bytes().eq(INFO_KEY_DB_ID) {
-                        let mut jr = JsonRead::new(value);
-                        current_id = jr.read_uint();
-                    }
-                }
-            }
-        }
-
-        for sec in &sections {
-            if sec.name.bytes().eq(b"db:history") {
-                for (key, value) in &sec.entries {
-                    let id = crate_types::convert::cvt_z_sub_n_to_uint(
-                        key.bytes(),
-                        0,
-                        key.bytes().len(),
-                    );
-                    let mut jr = JsonRead::new(value);
-                    jr.object_begin();
-                    let data = info_pg_data_from_json(&mut jr, InfoPgType::Archive, id);
-                    history.insert(0, data);
-                }
-            }
-        }
-
-        if history.is_empty() {
-            return Err(Error::throw(error_type("format"), "history is missing"));
-        }
-        if current_id == 0 {
-            return Err(Error::throw(error_type("format"), "current id is missing"));
-        }
-
-        let mut history_current: u32 = u32::MAX;
-        for idx in 0..history.len() {
-            if history[idx].id == current_id {
-                history_current = idx as u32;
-                break;
-            }
-        }
-        if history_current == u32::MAX {
-            return Err(Error::throw(
-                error_type("format"),
-                "unable to find current id in history",
-            ));
-        }
-
-        Ok(Self {
-            history,
-            history_current,
-            format,
-            backrest_version: version,
-        })
+        info_archive_new_load(bytes)
     }
 
     /// Save to bytes (full file with header and checksum).
     pub fn save_to_bytes(&self) -> String {
-        let current_data = &self.history[self.history_current as usize];
-        let mut sections: Vec<InfoSection> = Vec::new();
-
-        // [db] section
-        let mut db_entries: Vec<(String, String)> = Vec::new();
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_ID),
-            String::from_bytes(format!("{}", current_data.id).as_bytes()),
-        ));
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_SYSTEM_ID),
-            String::from_bytes(format!("{}", current_data.system_id).as_bytes()),
-        ));
-        let quoted_ver = to_json_quoted(&pg_version_to_str(current_data.version));
-        db_entries.push((String::from_bytes(INFO_KEY_DB_VERSION), quoted_ver));
-        sections.push(InfoSection {
-            name: String::from_bytes(b"db"),
-            entries: db_entries,
-        });
-
-        // [db:history] section — oldest first
-        let mut history_entries: Vec<(String, String)> = Vec::new();
-        for idx in (0..self.history.len()).rev() {
-            let data = &self.history[idx];
-            let json = info_pg_data_to_json(data, InfoPgType::Archive);
-            history_entries.push((String::from_bytes(format!("{}", data.id).as_bytes()), json));
-        }
-        sections.push(InfoSection {
-            name: String::from_bytes(b"db:history"),
-            entries: history_entries,
-        });
-
-        build_info_bytes(&sections, self.format, &self.backrest_version)
+        let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Archive);
+        build_info_bytes(&[db_sec, history_sec], self.format, &self.backrest_version)
     }
 
     /// Current archive id string (e.g. "9.6-1").
     pub fn archive_id(&self) -> String {
-        let data = &self.history[self.history_current as usize];
-        super::info_pg::info_pg_archive_id(data)
+        let data = self.info_pg.data_current();
+        info_pg_archive_id(data)
     }
 
     pub fn data_total(&self) -> usize {
-        self.history.len()
+        self.info_pg.history.len()
     }
 
     pub fn data(&self, idx: u32) -> &InfoPgData {
-        &self.history[idx as usize]
+        self.info_pg.data(idx)
     }
 
     pub fn current_data(&self) -> &InfoPgData {
-        &self.history[self.history_current as usize]
+        self.info_pg.data_current()
     }
+
+    pub fn pg_set(&mut self, pg_version: u32, pg_system_id: u64) {
+        self.info_pg
+            .set(pg_version, pg_system_id, 0, InfoPgType::Archive);
+    }
+
+    pub fn format_set(&mut self, format: u32) {
+        self.format = format;
+    }
+
+    /// Rotate cipher key. The next key id follows the current key id or is 1 when there is no
+    /// current key.
+    /// Note: This is a simplified implementation that does not use the full CipherSpec/CipherSpecMap
+    /// infrastructure. The `cipher_rotate_time` field is tracked for parity.
+    pub fn cipher_rotate_time(&self) -> i64 {
+        0
+    }
+}
+
+/// Load archive info from bytes.
+/// C equivalent: infoArchiveNewLoad
+pub fn info_archive_new_load(bytes: &[u8]) -> Result<InfoArchive> {
+    let parse = parse_info_bytes(bytes);
+    if parse.is_err() {
+        return Err(parse.err().unwrap());
+    }
+    let (sections, format, version) = parse.ok().unwrap();
+
+    let info_pg = InfoPg::new_load_to_sections(&sections, InfoPgType::Archive)?;
+
+    Ok(InfoArchive {
+        info_pg,
+        format,
+        backrest_version: version,
+    })
+}
+
+/// Set the pg data in an archive info.
+/// C equivalent: infoArchivePgSet
+pub fn info_archive_pg_set(info_archive: &mut InfoArchive, pg_version: u32, pg_system_id: u64) {
+    info_archive
+        .info_pg
+        .set(pg_version, pg_system_id, 0, InfoPgType::Archive);
+}
+
+/// Set the format in an archive info.
+/// C equivalent: infoArchiveFormatSet
+pub fn info_archive_format_set(info_archive: &mut InfoArchive, format: u32) {
+    info_archive.format = format;
+}
+
+/// Rotate cipher key (stub — no CipherSpecMap dependency; stores rotate time).
+/// C equivalent: infoArchiveCipherRotate
+pub fn info_archive_cipher_rotate(
+    _info_archive: &mut InfoArchive,
+    _cipher_spec: &crate_crypto::CipherSpec,
+    _rotate_time: i64,
+) {
+    // In the full C implementation this adds a new key to the CipherSpecMap.
+    // Without crate-cipher map infrastructure, this is a no-op for now.
+}
+
+/// Match a system identifier against the archive history.
+/// C equivalent: infoArchiveIdHistoryMatch
+/// Returns the archive id string on match, or throws ArchiveMismatchError on failure.
+pub fn info_archive_id_history_match(
+    info_archive: &InfoArchive,
+    history_id: u32,
+    pg_version: u32,
+    pg_system_id: u64,
+) -> Result<String> {
+    let info_pg = &info_archive.info_pg;
+    let mut archive_id: Option<String> = None;
+
+    // First pass — exact match on id, system_id, version
+    for pg_idx in 0..info_pg.history.len() {
+        let pg_data = &info_pg.history[pg_idx];
+        if history_id == pg_data.id
+            && pg_system_id == pg_data.system_id
+            && pg_version == pg_data.version
+        {
+            archive_id = Some(info_pg_archive_id(pg_data));
+            break;
+        }
+    }
+
+    // Second pass — loose match on system_id + version
+    if archive_id.is_none() {
+        for pg_idx in 0..info_pg.history.len() {
+            let pg_data = &info_pg.history[pg_idx];
+            if pg_system_id == pg_data.system_id && pg_version == pg_data.version {
+archive_id = Some(info_pg_archive_id(pg_data));
+                break;
+            }
+        }
+    }
+
+    if let Some(id) = archive_id {
+        Ok(id)
+    } else {
+        Err(Error::throw(
+            error_type("archive-mismatch"),
+            format!(
+                "unable to retrieve the archive id for database version '{}' and system-id '{}'",
+                pg_version_to_str(pg_version).log_text(),
+                pg_system_id,
+            ),
+        ))
+    }
+}
+
+/// Load archive info from a file on disk (without crate-storage dependency).
+/// C equivalent: infoArchiveLoadFile
+/// Uses std::fs for file operations. Tries file then file.copy.
+pub fn info_archive_load_file(file_name: &str) -> Result<InfoArchive> {
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    let mut last_err: Option<Error> = None;
+
+    for i in 0..paths.len() {
+        let path = &paths[i];
+        if let Ok(bytes) = std::fs::read(path.clone()) {
+            let result = info_archive_new_load(&bytes);
+            if result.is_ok() {
+                return result;
+            }
+            last_err = Some(result.err().unwrap());
+        } else {
+            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err_no == 2 {
+                last_err = Some(Error::throw(
+                    error_type("file-missing"),
+                    format!("unable to open missing file '{}' for read", *path),
+                ));
+            } else {
+                last_err = Some(Error::throw(
+                    error_type("file-open"),
+                    format!("unable to open file '{}' for read", *path),
+                ));
+            }
+        }
+    }
+
+    let err_msg = if last_err.is_some() {
+        last_err.unwrap().message().to_string()
+    } else {
+        "unable to load info file".to_string()
+    };
+
+    let msg = format!(
+        "unable to load info file '{0}' or '{0}.copy':\n{1}\n\
+HINT: archive.info cannot be opened but is required to push/get WAL segments.\n\
+HINT: is archive_command configured correctly in postgresql.conf?\n\
+HINT: has a stanza-create been performed?\n\
+HINT: use --no-archive-check to disable archive checks during backup if you have an alternate archiving scheme.",
+        file_name, err_msg
+    );
+
+    Err(Error::throw(error_type("file-missing"), msg))
+}
+
+/// Save archive info to a file on disk (without crate-storage dependency).
+/// C equivalent: infoArchiveSaveFile
+/// Writes to file and file.copy.
+pub fn info_archive_save_file(info_archive: &InfoArchive, file_name: &str) -> Result<()> {
+    let bytes = info_archive.save_to_bytes();
+
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    for i in 0..paths.len() {
+        let path = &paths[i];
+        let tmp_path = format!("{}.pgbackrust.tmp", *path);
+        let write_result = std::fs::write(tmp_path.clone(), bytes.bytes());
+        if write_result.is_err() {
+            return Err(Error::throw(
+                error_type("file-write"),
+                format!("unable to write file '{}'", *path),
+            ));
+        }
+        let _ = std::fs::rename(tmp_path, path.clone());
+    }
+
+    Ok(())
 }

@@ -8,15 +8,29 @@
 )]
 
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};
-use crate_info::info_backup::{BackupType, InfoBackup};
+use crate_info::info_archive::InfoArchive;
+use crate_info::info_archive::{
+    info_archive_cipher_rotate, info_archive_format_set, info_archive_id_history_match,
+    info_archive_load_file, info_archive_new_load, info_archive_pg_set, info_archive_save_file,
+};
+use crate_info::info_backup::{BackupType, InfoBackup, InfoBackupData};
+use crate_info::info_backup::{
+    info_backup_data_add, info_backup_data_annotation_set, info_backup_data_delete,
+    info_backup_data_dependent_list, info_backup_data_label_list, info_backup_data_to_log,
+    info_backup_format_set, info_backup_load_file, info_backup_new_load, info_backup_pg_set,
+    info_backup_save_file,
+};
 use crate_info::info_pg::{
-    InfoPgData, InfoPgType, PG_VERSION_10, PG_VERSION_96, info_pg_archive_id,
-    info_pg_data_from_json, info_pg_data_to_json, pg_version_from_str, pg_version_to_str,
+    InfoPg, InfoPgData, InfoPgType, PG_VERSION_10, PG_VERSION_96, info_pg_archive_id,
+    info_pg_data_from_json, info_pg_data_to_json, info_pg_data_to_log, pg_version_from_str,
+    pg_version_to_str,
 };
 use crate_info::{InfoSection, build_info_bytes, compute_info_checksum, encode_hex_sha1};
 use crate_types::Buffer;
 use crate_types::String;
 use crate_types::json::JsonRead;
+use crate_types::key_value::KeyValue;
+use crate_types::string_list::StringList;
 
 fn s(text: &str) -> String {
     String::from_bytes(text.as_bytes())
@@ -132,21 +146,119 @@ fn test_pg_archive_id() {
 }
 
 // ---------------------------------------------------------------------------
+// InfoPg new methods
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_info_pg_new_set() {
+    let mut info_pg = InfoPg::new();
+    assert_eq!(info_pg.data_total(), 0);
+    assert_eq!(info_pg.data_current_id(), 0);
+
+    info_pg.set(
+        PG_VERSION_10,
+        6569239123849665679,
+        202201001,
+        InfoPgType::Archive,
+    );
+    assert_eq!(info_pg.data_total(), 1);
+    assert_eq!(info_pg.data_current_id(), 0);
+    assert_eq!(info_pg.current_data_id(), 1);
+    let data = info_pg.data_current();
+    assert_eq!(data.id, 1);
+    assert_eq!(data.system_id, 6569239123849665679);
+    assert_eq!(data.version, PG_VERSION_10);
+
+    info_pg.set(
+        PG_VERSION_96,
+        6569239123849665999,
+        201608131,
+        InfoPgType::Archive,
+    );
+    assert_eq!(info_pg.data_total(), 2);
+    assert_eq!(info_pg.current_data_id(), 2);
+    let data2 = info_pg.data_current();
+    assert_eq!(data2.id, 2);
+    assert_eq!(data2.system_id, 6569239123849665999);
+
+    let mut info_pg2 = InfoPg::new();
+    info_pg2.set(
+        PG_VERSION_10,
+        6569239123849665679,
+        202201001,
+        InfoPgType::Backup,
+    );
+    let data3 = info_pg2.data_current();
+    assert_eq!(data3.catalog_version, 202201001);
+    assert_eq!(data3.control_version, 1000);
+}
+
+#[test]
+fn test_info_pg_new_load_from_bytes() {
+    let content = "[db]\ndb-id=1\ndb-system-id=6569239123849665679\ndb-version=\"18\"\n\n[db:history]\n1={\"db-id\":6569239123849665679,\"db-version\":\"18\"}\n";
+    let bytes = harness_checksum(content);
+    let result = InfoPg::new_load_from_bytes(bytes.bytes(), InfoPgType::Archive);
+    assert!(result.is_ok());
+    let (info_pg, fmt, ver) = result.unwrap();
+    assert_eq!(info_pg.data_total(), 1);
+    assert_eq!(info_pg.data_current().id, 1);
+    assert_eq!(info_pg.data_current().system_id, 6569239123849665679);
+    assert_eq!(info_pg.data_current().version, 180000);
+    assert_eq!(fmt, REPOSITORY_FORMAT_5);
+    assert!(ver.bytes().len() > 0);
+}
+
+#[test]
+fn test_info_pg_save_to_bytes() {
+    let mut info_pg = InfoPg::new();
+    info_pg.set(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        InfoPgType::Archive,
+    );
+    let bytes = info_pg.save_to_bytes(
+        InfoPgType::Archive,
+        REPOSITORY_FORMAT_5,
+        &s(PROJECT_VERSION),
+    );
+    assert!(find_byte(bytes.bytes(), b'[') >= 0);
+    assert!(bytes.bytes().contains(&b'd'));
+
+    let result = InfoPg::new_load_from_bytes(bytes.bytes(), InfoPgType::Archive);
+    assert!(result.is_ok());
+    let (info_pg2, _, _) = result.unwrap();
+    assert_eq!(info_pg2.data_total(), 1);
+    assert_eq!(info_pg2.current_data_id(), 1);
+}
+
+#[test]
+fn test_info_pg_data_to_log() {
+    let data = InfoPgData {
+        id: 4294967295,
+        version: 4294967295,
+        system_id: 18446744073709551615,
+        catalog_version: 200101011,
+        control_version: 0,
+    };
+    let log = info_pg_data_to_log(&data);
+    assert!(log.bytes().starts_with(b"{id: 4294967295"));
+    assert!(find_byte(log.bytes(), b'v') >= 0);
+    assert!(log.bytes().ends_with(b"}"));
+}
+
+// ---------------------------------------------------------------------------
 // InfoArchive tests
 // ---------------------------------------------------------------------------
 
 #[test]
 fn test_archive_info_new_save_roundtrip() {
-    let ar = crate_info::info_archive::InfoArchive::new(
-        PG_VERSION_96,
-        6569239123849665679,
-        REPOSITORY_FORMAT_5,
-    );
+    let ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
     assert_eq!(ar.data_total(), 1);
     assert_eq!(ar.archive_id().bytes(), b"9.6-1");
 
     let bytes = ar.save_to_bytes();
-    let ar2_result = crate_info::info_archive::InfoArchive::load_from_bytes(bytes.bytes());
+    let ar2_result = InfoArchive::load_from_bytes(bytes.bytes());
     assert!(ar2_result.is_ok());
     let ar2 = ar2_result.ok().unwrap();
     assert_eq!(ar2.data_total(), 1);
@@ -159,12 +271,98 @@ fn test_archive_info_new_save_roundtrip() {
 fn test_archive_info_load_checksummed() {
     let content = "[db]\ndb-id=1\ndb-system-id=6569239123849665679\ndb-version=\"9.6\"\n\n[db:history]\n1={\"db-id\":6569239123849665679,\"db-version\":\"9.6\"}\n";
     let bytes = harness_checksum(content);
-    let ar_result = crate_info::info_archive::InfoArchive::load_from_bytes(bytes.bytes());
+    let ar_result = InfoArchive::load_from_bytes(bytes.bytes());
     assert!(ar_result.is_ok());
     let ar = ar_result.ok().unwrap();
     assert_eq!(ar.data_total(), 1);
     assert_eq!(ar.current_data().version, PG_VERSION_96);
     assert_eq!(ar.current_data().system_id, 6569239123849665679);
+}
+
+#[test]
+fn test_info_archive_new_load() {
+    let content = "[db]\ndb-id=1\ndb-system-id=6569239123849665679\ndb-version=\"9.6\"\n\n[db:history]\n1={\"db-id\":6569239123849665679,\"db-version\":\"9.6\"}\n";
+    let bytes = harness_checksum(content);
+    let result = info_archive_new_load(bytes.bytes());
+    assert!(result.is_ok());
+    let ar = result.unwrap();
+    assert_eq!(ar.info_pg.data_total(), 1);
+    assert_eq!(ar.info_pg.data_current().id, 1);
+}
+
+#[test]
+fn test_info_archive_pg_set() {
+    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    info_archive_pg_set(&mut ar, PG_VERSION_10, 6626363367545678089);
+    assert_eq!(ar.info_pg.data_total(), 2);
+    assert_eq!(ar.info_pg.current_data_id(), 2);
+    let cur = ar.info_pg.data_current();
+    assert_eq!(cur.version, PG_VERSION_10);
+    assert_eq!(cur.system_id, 6626363367545678089);
+}
+
+#[test]
+fn test_info_archive_format_set() {
+    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    assert_eq!(ar.format, REPOSITORY_FORMAT_5);
+    info_archive_format_set(&mut ar, 6);
+    assert_eq!(ar.format, 6);
+}
+
+#[test]
+fn test_info_archive_cipher_rotate() {
+    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let cipher_spec =
+        crate_crypto::CipherSpec::new(crate_crypto::CIPHER_TYPE_NONE, 0, &[]).unwrap();
+    info_archive_cipher_rotate(&mut ar, &cipher_spec, 1700000000);
+    assert_eq!(ar.cipher_rotate_time(), 0);
+}
+
+#[test]
+fn test_info_archive_id_history_match() {
+    let content = "[db]\ndb-id=2\ndb-system-id=6626363367545678089\ndb-version=\"17\"\n\n[db:history]\n1={\"db-id\":6625592122879095702,\"db-version\":\"9.6\"}\n2={\"db-id\":6626363367545678089,\"db-version\":\"17\"}\n";
+    let bytes = harness_checksum(content);
+    let result = info_archive_new_load(bytes.bytes());
+    assert!(result.is_ok());
+    let ar = result.unwrap();
+
+    let match_result = info_archive_id_history_match(&ar, 2, 170000, 6626363367545678089);
+    assert!(match_result.is_ok());
+    assert_eq!(match_result.unwrap().bytes(), b"17-2");
+
+    let match2 = info_archive_id_history_match(&ar, 1, 90600, 6625592122879095702);
+    assert!(match2.is_ok());
+    assert_eq!(match2.unwrap().bytes(), b"9.6-1");
+
+    let match3 = info_archive_id_history_match(&ar, 2, 90600, 6625592122879095799);
+    assert!(match3.is_err());
+}
+
+#[test]
+fn test_info_archive_load_file() {
+    let result = info_archive_load_file("/nonexistent/path/archive.info");
+    assert!(result.is_err());
+
+    let tmp_dir = "/tmp/pgbackrust_test_archive";
+    let _ = std::fs::create_dir_all(tmp_dir);
+    let file_path = format!("{}/archive.info", tmp_dir);
+
+    let ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let save_result = info_archive_save_file(&ar, &file_path);
+    assert!(save_result.is_ok());
+
+    let load_result = info_archive_load_file(&file_path);
+    assert!(load_result.is_ok());
+    let ar_loaded = load_result.unwrap();
+    assert_eq!(ar_loaded.info_pg.data_total(), 1);
+    assert_eq!(
+        ar_loaded.info_pg.data_current().system_id,
+        6569239123849665679
+    );
+
+    let _ = std::fs::remove_file(tmp_dir.to_string() + "/archive.info");
+    let _ = std::fs::remove_file(tmp_dir.to_string() + "/archive.info.copy");
+    let _ = std::fs::remove_dir(tmp_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +407,45 @@ fn test_backup_info_save_load_new() {
     assert_eq!(ib2.pg_data_total(), 1);
     assert_eq!(ib2.current_pg_data().id, 1);
     assert_eq!(ib2.current_pg_data().version, PG_VERSION_96);
+}
+
+fn make_test_backup_data(
+    label: &str,
+    prior: Option<&str>,
+    repo_size: u64,
+    btype: BackupType,
+) -> InfoBackupData {
+    let prior_str = prior.map(|s| String::from_bytes(s.as_bytes()));
+    InfoBackupData {
+        backup_label: String::from_bytes(label.as_bytes()),
+        backrest_format: 5,
+        backrest_version: s("2.04"),
+        backup_annotation: None,
+        backup_archive_start: None,
+        backup_archive_stop: None,
+        backup_info_repo_size: repo_size,
+        backup_info_repo_size_delta: repo_size,
+        backup_info_repo_size_map: None,
+        backup_info_repo_size_map_delta: None,
+        backup_info_size: repo_size * 10,
+        backup_info_size_delta: repo_size * 10,
+        backup_lsn_start: None,
+        backup_lsn_stop: None,
+        backup_pg_id: 1,
+        backup_prior: prior_str,
+        backup_reference: None,
+        backup_timestamp_start: 1700000000,
+        backup_timestamp_stop: 1700000100,
+        backup_type: btype,
+        backup_error: None,
+        option_archive_check: true,
+        option_archive_copy: false,
+        option_backup_standby: false,
+        option_checksum_page: false,
+        option_compress: true,
+        option_hardlink: false,
+        option_online: true,
+    }
 }
 
 #[test]
@@ -295,6 +532,184 @@ fn test_backup_info_missing_optional_fields() {
 }
 
 // ---------------------------------------------------------------------------
+// InfoBackup new function tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_info_backup_new_load() {
+    let content = "[backup:current]\n20161219-212741F={\"backrest-format\":5,\"backrest-version\":\"2.04\",\"backup-error\":false,\"backup-info-repo-size\":3159776,\"backup-info-repo-size-delta\":3159776,\"backup-info-size\":26897030,\"backup-info-size-delta\":26897030,\"backup-timestamp-start\":1482182846,\"backup-timestamp-stop\":1482182861,\"backup-type\":\"full\",\"db-id\":1,\"option-archive-check\":true,\"option-archive-copy\":false,\"option-backup-standby\":false,\"option-checksum-page\":false,\"option-compress\":true,\"option-hardlink\":false,\"option-online\":true}\n\n[db]\ndb-catalog-version=201608131\ndb-control-version=960\ndb-id=1\ndb-system-id=6569239123849665679\ndb-version=\"9.6\"\n\n[db:history]\n1={\"db-catalog-version\":201608131,\"db-control-version\":960,\"db-system-id\":6569239123849665679,\"db-version\":\"9.6\"}\n";
+    let bytes = harness_checksum(content);
+    let result = info_backup_new_load(bytes.bytes());
+    assert!(result.is_ok());
+    let ib = result.unwrap();
+    assert_eq!(ib.backup_data_total(), 1);
+    assert_eq!(ib.pg_data_total(), 1);
+    assert!(!ib.updated);
+}
+
+#[test]
+fn test_info_backup_pg_set() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    assert_eq!(ib.pg_data_total(), 1);
+    info_backup_pg_set(&mut ib, PG_VERSION_10, 6626363367545678089, 202201001);
+    assert_eq!(ib.pg_data_total(), 2);
+    assert!(ib.updated);
+    assert_eq!(ib.current_pg_data().version, PG_VERSION_10);
+}
+
+#[test]
+fn test_info_backup_format_set() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    assert_eq!(ib.format, REPOSITORY_FORMAT_5);
+    info_backup_format_set(&mut ib, 6);
+    assert_eq!(ib.format, 6);
+    assert!(ib.updated);
+}
+
+#[test]
+fn test_info_backup_data_add() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b1 = make_test_backup_data("20240101-000001F", None, 1000, BackupType::Full);
+    info_backup_data_add(&mut ib, &b1);
+    assert_eq!(ib.backup_data_total(), 1);
+    assert!(ib.updated);
+
+    let b2 = make_test_backup_data("20230101-000001F", None, 2000, BackupType::Full);
+    info_backup_data_add(&mut ib, &b2);
+    assert_eq!(ib.backup_data_total(), 2);
+    assert_eq!(ib.backup_data(0).backup_label.bytes(), b"20230101-000001F");
+    assert_eq!(ib.backup_data(1).backup_label.bytes(), b"20240101-000001F");
+}
+
+#[test]
+fn test_info_backup_data_annotation_set() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b = make_test_backup_data("20240101-000001F", None, 1000, BackupType::Full);
+    info_backup_data_add(&mut ib, &b);
+
+    let mut kv = KeyValue::new();
+    let note_val: Option<String> = Some(s("test annotation"));
+    kv.put(&s("note"), &note_val);
+    info_backup_data_annotation_set(&mut ib, &s("20240101-000001F"), &kv);
+    assert!(ib.backup_data(0).backup_annotation.is_some());
+    assert!(ib.updated);
+}
+
+#[test]
+fn test_info_backup_data_delete() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b1 = make_test_backup_data("label1", None, 100, BackupType::Full);
+    info_backup_data_add(&mut ib, &b1);
+
+    info_backup_data_delete(&mut ib, &s("label1"));
+    assert_eq!(ib.backup_data_total(), 0);
+    assert!(ib.updated);
+}
+
+#[test]
+fn test_info_backup_data_dependent_list() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b1 = make_test_backup_data("full1", None, 100, BackupType::Full);
+    let b2 = make_test_backup_data("incr1", Some("full1"), 200, BackupType::Incr);
+    info_backup_data_add(&mut ib, &b1);
+    info_backup_data_add(&mut ib, &b2);
+
+    let deps = info_backup_data_dependent_list(&ib, &s("full1"));
+    assert!((0..deps.size()).any(|i| deps.get(i).bytes() == b"full1"));
+    assert!((0..deps.size()).any(|i| deps.get(i).bytes() == b"incr1"));
+}
+
+#[test]
+fn test_info_backup_data_label_list() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b1 = make_test_backup_data("labelA", None, 100, BackupType::Full);
+    let b2 = make_test_backup_data("labelB", None, 200, BackupType::Full);
+    info_backup_data_add(&mut ib, &b1);
+    info_backup_data_add(&mut ib, &b2);
+
+    let all_labels = info_backup_data_label_list(&ib, None);
+    assert_eq!(all_labels.size(), 2);
+
+    let filtered = info_backup_data_label_list(&ib, Some(&s("labelA")));
+    assert_eq!(filtered.size(), 1);
+    assert_eq!(filtered.get(0).bytes(), b"labelA");
+}
+
+#[test]
+fn test_info_backup_data_to_log() {
+    let b = make_test_backup_data("20240101-000001F", None, 100, BackupType::Full);
+    let log = info_backup_data_to_log(&b);
+    assert_eq!(log.bytes(), b"{label: 20240101-000001F, pgId: 1}");
+}
+
+#[test]
+fn test_info_backup_save_load_file() {
+    let tmp_dir = "/tmp/pgbackrust_test_backup";
+    let _ = std::fs::create_dir_all(tmp_dir);
+    let file_path = format!("{}/backup.info", tmp_dir);
+
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let save_result = info_backup_save_file(&mut ib, &file_path);
+    assert!(save_result.is_ok());
+
+    let load_result = info_backup_load_file(&file_path);
+    assert!(load_result.is_ok());
+    let ib_loaded = load_result.unwrap();
+    assert_eq!(ib_loaded.pg_data_total(), 1);
+    assert_eq!(ib_loaded.format, REPOSITORY_FORMAT_5);
+
+    let _ = std::fs::remove_file(tmp_dir.to_string() + "/backup.info");
+    let _ = std::fs::remove_file(tmp_dir.to_string() + "/backup.info.copy");
+    let _ = std::fs::remove_dir(tmp_dir);
+}
+
+#[test]
+fn test_info_backup_load_file_not_found() {
+    let result = info_backup_load_file("/nonexistent/path/backup.info");
+    assert!(result.is_err());
+}
+
+// ---------------------------------------------------------------------------
 // Checksum tests
 // ---------------------------------------------------------------------------
 
@@ -350,4 +765,109 @@ fn test_pg_data_json_roundtrip_archive() {
     assert_eq!(loaded.version, data.version);
     assert_eq!(loaded.system_id, data.system_id);
     assert_eq!(loaded.id, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Round trip tests for all types
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_backup_round_trip_full() {
+    let mut ib = InfoBackup::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        REPOSITORY_FORMAT_5,
+    );
+    let b = InfoBackupData {
+        backup_label: s("test-backup"),
+        backrest_format: 5,
+        backrest_version: s(PROJECT_VERSION),
+        backup_annotation: None,
+        backup_archive_start: Some(s("0/1")),
+        backup_archive_stop: Some(s("0/2")),
+        backup_info_repo_size: 1000,
+        backup_info_repo_size_delta: 1000,
+        backup_info_repo_size_map: None,
+        backup_info_repo_size_map_delta: None,
+        backup_info_size: 5000,
+        backup_info_size_delta: 5000,
+        backup_lsn_start: Some(s("0/1")),
+        backup_lsn_stop: Some(s("0/2")),
+        backup_pg_id: 1,
+        backup_prior: None,
+        backup_reference: None,
+        backup_timestamp_start: 1700000000,
+        backup_timestamp_stop: 1700000100,
+        backup_type: BackupType::Full,
+        backup_error: Some(false),
+        option_archive_check: true,
+        option_archive_copy: false,
+        option_backup_standby: false,
+        option_checksum_page: false,
+        option_compress: true,
+        option_hardlink: false,
+        option_online: true,
+    };
+    info_backup_data_add(&mut ib, &b);
+
+    let bytes = ib.save_to_bytes();
+    let ib2_result = info_backup_new_load(bytes.bytes());
+    assert!(ib2_result.is_ok());
+    let ib2 = ib2_result.unwrap();
+    assert_eq!(ib2.backup_data_total(), 1);
+    assert_eq!(ib2.backup_data(0).backup_label.bytes(), b"test-backup");
+    assert_eq!(ib2.backup_data(0).backup_info_repo_size, 1000);
+    assert_eq!(
+        ib2.backup_data(0)
+            .backup_archive_start
+            .as_ref()
+            .unwrap()
+            .bytes(),
+        b"0/1"
+    );
+}
+
+#[test]
+fn test_archive_round_trip_full() {
+    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    info_archive_pg_set(&mut ar, PG_VERSION_10, 6626363367545678089);
+
+    let bytes = ar.save_to_bytes();
+    let ar2_result = InfoArchive::load_from_bytes(bytes.bytes());
+    assert!(ar2_result.is_ok());
+    let ar2 = ar2_result.unwrap();
+    assert_eq!(ar2.info_pg.data_total(), 2);
+    assert_eq!(ar2.info_pg.data_current().system_id, 6626363367545678089);
+
+    let ar3_result = info_archive_new_load(bytes.bytes());
+    assert!(ar3_result.is_ok());
+    let ar3 = ar3_result.unwrap();
+    assert_eq!(ar3.info_pg.data_total(), 2);
+}
+
+#[test]
+fn test_info_pg_round_trip() {
+    let mut info_pg = InfoPg::new();
+    info_pg.set(
+        PG_VERSION_96,
+        6569239123849665679,
+        201608131,
+        InfoPgType::Backup,
+    );
+    info_pg.set(
+        PG_VERSION_10,
+        6626363367545678089,
+        202201001,
+        InfoPgType::Backup,
+    );
+
+    let bytes = info_pg.save_to_bytes(InfoPgType::Backup, REPOSITORY_FORMAT_5, &s(PROJECT_VERSION));
+    let result = InfoPg::new_load_from_bytes(bytes.bytes(), InfoPgType::Backup);
+    assert!(result.is_ok());
+    let (info_pg2, _, _) = result.unwrap();
+    assert_eq!(info_pg2.data_total(), 2);
+    assert_eq!(info_pg2.data_current().id, 2);
+    assert_eq!(info_pg2.data(1).id, 1);
+    assert_eq!(info_pg2.data(1).version, PG_VERSION_96);
 }

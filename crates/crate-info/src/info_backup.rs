@@ -11,15 +11,12 @@
 use crate_error::{Error, Result, error_type};
 use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};
+use crate_types::key_value::KeyValue;
 use crate_types::string_list::StringList;
-use crate_types::variant::Variant;
+use crate_types::variant::{Variant, var_dup, var_kv};
 
-use super::info_pg::{
-    INFO_KEY_DB_CATALOG_VERSION, INFO_KEY_DB_CONTROL_VERSION, INFO_KEY_DB_ID,
-    INFO_KEY_DB_SYSTEM_ID, INFO_KEY_DB_VERSION, InfoPgData, InfoPgType, info_pg_data_from_json,
-    info_pg_data_to_json, pg_version_to_str,
-};
-use super::{InfoSection, build_info_bytes, parse_info_bytes, to_json_quoted};
+use super::info_pg::{InfoPg, InfoPgData, InfoPgType};
+use super::{InfoSection, build_info_bytes, parse_info_bytes};
 use crate_format::format::PROJECT_VERSION;
 
 // ── Backup type ──────────────────────────────────────────────────────────
@@ -84,10 +81,39 @@ pub struct InfoBackupData {
     pub option_online: bool,
 }
 
-#[derive(Debug)]
-pub struct InfoPg {
-    pub history: Vec<InfoPgData>,
-    pub history_current: u32,
+impl InfoBackupData {
+    pub fn dup(&self) -> Self {
+        Self {
+            backup_label: self.backup_label.dup(),
+            backrest_format: self.backrest_format,
+            backrest_version: self.backrest_version.dup(),
+            backup_annotation: self.backup_annotation.as_ref().map(var_dup),
+            backup_archive_start: self.backup_archive_start.as_ref().map(|s| s.dup()),
+            backup_archive_stop: self.backup_archive_stop.as_ref().map(|s| s.dup()),
+            backup_info_repo_size: self.backup_info_repo_size,
+            backup_info_repo_size_delta: self.backup_info_repo_size_delta,
+            backup_info_repo_size_map: self.backup_info_repo_size_map,
+            backup_info_repo_size_map_delta: self.backup_info_repo_size_map_delta,
+            backup_info_size: self.backup_info_size,
+            backup_info_size_delta: self.backup_info_size_delta,
+            backup_lsn_start: self.backup_lsn_start.as_ref().map(|s| s.dup()),
+            backup_lsn_stop: self.backup_lsn_stop.as_ref().map(|s| s.dup()),
+            backup_pg_id: self.backup_pg_id,
+            backup_prior: self.backup_prior.as_ref().map(|s| s.dup()),
+            backup_reference: self.backup_reference.as_ref().map(|sl| sl.dup()),
+            backup_timestamp_start: self.backup_timestamp_start,
+            backup_timestamp_stop: self.backup_timestamp_stop,
+            backup_type: self.backup_type,
+            backup_error: self.backup_error,
+            option_archive_check: self.option_archive_check,
+            option_archive_copy: self.option_archive_copy,
+            option_backup_standby: self.option_backup_standby,
+            option_checksum_page: self.option_checksum_page,
+            option_compress: self.option_compress,
+            option_hardlink: self.option_hardlink,
+            option_online: self.option_online,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -137,18 +163,15 @@ const KEY_VERSION: &[u8] = b"backrest-version";
 
 impl InfoBackup {
     pub fn new(pg_version: u32, pg_system_id: u64, pg_catalog_version: u32, format: u32) -> Self {
-        let data = InfoPgData {
-            id: 1,
-            version: pg_version,
-            system_id: pg_system_id,
-            catalog_version: pg_catalog_version,
-            control_version: pg_control_version(pg_version),
-        };
+        let mut info_pg = InfoPg::new();
+        info_pg.set(
+            pg_version,
+            pg_system_id,
+            pg_catalog_version,
+            InfoPgType::Backup,
+        );
         Self {
-            info_pg: InfoPg {
-                history: vec![data],
-                history_current: 0,
-            },
+            info_pg,
             backups: Vec::new(),
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
@@ -157,87 +180,7 @@ impl InfoBackup {
     }
 
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self> {
-        let parse = parse_info_bytes(bytes);
-        if parse.is_err() {
-            return Err(parse.err().unwrap());
-        }
-        let (sections, format, version) = parse.ok().unwrap();
-
-        let mut history: Vec<InfoPgData> = Vec::new();
-        let mut current_id: u32 = 0;
-        let mut backups: Vec<InfoBackupData> = Vec::new();
-
-        for sec in &sections {
-            let sec_b = sec.name.bytes();
-
-            if sec_b.eq(SEC_DB) {
-                for (key, value) in &sec.entries {
-                    let mut jr = JsonRead::new(value);
-                    if key.bytes().eq(INFO_KEY_DB_ID) {
-                        current_id = jr.read_uint();
-                    } else if key.bytes().eq(INFO_KEY_DB_SYSTEM_ID) {
-                        // skip, only used from db:history
-                    } else if key.bytes().eq(INFO_KEY_DB_VERSION) {
-                        // skip, only used from db:history
-                    } else if key.bytes().eq(INFO_KEY_DB_CATALOG_VERSION) {
-                        // skip
-                    } else if key.bytes().eq(INFO_KEY_DB_CONTROL_VERSION) {
-                        // skip
-                    }
-                }
-            } else if sec_b.eq(SEC_DB_HISTORY) {
-                for (key, value) in &sec.entries {
-                    let id = crate_types::convert::cvt_z_sub_n_to_uint(
-                        key.bytes(),
-                        0,
-                        key.bytes().len(),
-                    );
-                    let mut jr = JsonRead::new(value);
-                    jr.object_begin();
-                    let data = info_pg_data_from_json(&mut jr, InfoPgType::Backup, id);
-                    history.insert(0, data);
-                }
-            } else if sec_b.eq(SEC_BACKUP_CURRENT) {
-                for (key, value) in &sec.entries {
-                    let backup = parse_backup_json(key, value);
-                    backups.push(backup);
-                }
-            }
-        }
-
-        if history.is_empty() {
-            return Err(Error::throw(error_type("format"), "history is missing"));
-        }
-        if current_id == 0 {
-            return Err(Error::throw(error_type("format"), "current id is missing"));
-        }
-
-        let mut history_current: u32 = u32::MAX;
-        for idx in 0..history.len() {
-            if history[idx].id == current_id {
-                history_current = idx as u32;
-                break;
-            }
-        }
-        if history_current == u32::MAX {
-            return Err(Error::throw(
-                error_type("format"),
-                "unable to find current id in history",
-            ));
-        }
-
-        backups.sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
-
-        Ok(Self {
-            info_pg: InfoPg {
-                history,
-                history_current,
-            },
-            backups,
-            format,
-            backrest_version: version,
-            updated: false,
-        })
+        info_backup_new_load(bytes)
     }
 
     pub fn save_to_bytes(&self) -> String {
@@ -253,45 +196,10 @@ impl InfoBackup {
             entries: backup_entries,
         });
 
-        // [db]
-        let cur = self.current_pg_data();
-        let mut db_entries: Vec<(String, String)> = Vec::new();
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_CATALOG_VERSION),
-            String::from_bytes(format!("{}", cur.catalog_version).as_bytes()),
-        ));
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_CONTROL_VERSION),
-            String::from_bytes(format!("{}", cur.control_version).as_bytes()),
-        ));
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_ID),
-            String::from_bytes(format!("{}", cur.id).as_bytes()),
-        ));
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_SYSTEM_ID),
-            String::from_bytes(format!("{}", cur.system_id).as_bytes()),
-        ));
-        let qv = to_json_quoted(&pg_version_to_str(cur.version));
-        db_entries.push((String::from_bytes(INFO_KEY_DB_VERSION), qv));
-        sections.push(InfoSection {
-            name: String::from_bytes(SEC_DB),
-            entries: db_entries,
-        });
-
-        // [db:history] — oldest first
-        let mut history_entries: Vec<(String, String)> = Vec::new();
-        for idx in (0..self.info_pg.history.len()).rev() {
-            let data = &self.info_pg.history[idx];
-            history_entries.push((
-                String::from_bytes(format!("{}", data.id).as_bytes()),
-                info_pg_data_to_json(data, InfoPgType::Backup),
-            ));
-        }
-        sections.push(InfoSection {
-            name: String::from_bytes(SEC_DB_HISTORY),
-            entries: history_entries,
-        });
+        // [db] and [db:history] from info_pg
+        let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Backup);
+        sections.push(db_sec);
+        sections.push(history_sec);
 
         build_info_bytes(&sections, self.format, &self.backrest_version)
     }
@@ -299,10 +207,10 @@ impl InfoBackup {
     // ── Accessors ──────────────────────────────────────────────────────
 
     pub fn pg_data(&self, idx: u32) -> &InfoPgData {
-        &self.info_pg.history[idx as usize]
+        self.info_pg.data(idx)
     }
     pub fn current_pg_data(&self) -> &InfoPgData {
-        &self.info_pg.history[self.info_pg.history_current as usize]
+        self.info_pg.data_current()
     }
     pub fn pg_data_total(&self) -> usize {
         self.info_pg.history.len()
@@ -314,21 +222,24 @@ impl InfoBackup {
         &self.backups[idx as usize]
     }
 
+    pub fn label_exists(&self, label: &String) -> bool {
+        self.backups
+            .iter()
+            .any(|b| b.backup_label.bytes().eq(label.bytes()))
+    }
+
     pub fn set_pg(&mut self, pg_version: u32, pg_system_id: u64, pg_catalog_version: u32) {
-        let new_id = if self.pg_data_total() > 0 {
-            self.current_pg_data().id + 1
-        } else {
-            1
-        };
-        let data = InfoPgData {
-            id: new_id,
-            version: pg_version,
-            system_id: pg_system_id,
-            catalog_version: pg_catalog_version,
-            control_version: pg_control_version(pg_version),
-        };
-        self.info_pg.history.insert(0, data);
-        self.info_pg.history_current = 0;
+        self.info_pg.set(
+            pg_version,
+            pg_system_id,
+            pg_catalog_version,
+            InfoPgType::Backup,
+        );
+        self.updated = true;
+    }
+
+    pub fn format_set(&mut self, format: u32) {
+        self.format = format;
         self.updated = true;
     }
 
@@ -344,10 +255,73 @@ impl InfoBackup {
         self.updated = true;
     }
 
-    pub fn label_exists(&self, label: &String) -> bool {
+    pub fn data_add(&mut self, backup: &InfoBackupData) {
+        self.backups.push(backup.dup());
         self.backups
-            .iter()
-            .any(|b| b.backup_label.bytes().eq(label.bytes()))
+            .sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
+        self.updated = true;
+    }
+
+    pub fn data_annotation_set(&mut self, label: &String, annotation_kv: &KeyValue) {
+        for b in &mut self.backups {
+            if b.backup_label.bytes().eq(label.bytes()) {
+                let mut kv = KeyValue::new();
+                if b.backup_annotation.is_some() {
+                    let inner_kv = var_kv(b.backup_annotation.as_ref().unwrap());
+                    kv = inner_kv.dup();
+                }
+                let keys = annotation_kv.key_list();
+                for k in keys {
+                    let v = annotation_kv.get(k);
+                    if v.is_some() {
+                        let v_str = v.unwrap();
+                        if v_str.size() == 0 {
+                            kv.remove(k);
+                        } else {
+                            let opt_v: Option<String> = Some(v_str.dup());
+                            kv.put(k, &opt_v);
+                        }
+                    }
+                }
+                if kv.is_empty() {
+                    b.backup_annotation = None;
+                } else {
+                    b.backup_annotation = Some(Variant::KeyValue(kv));
+                }
+                break;
+            }
+        }
+        self.updated = true;
+    }
+
+    pub fn data_dependent_list(&self, label: &String) -> StringList {
+        let mut result = StringList::new();
+        result.add(label);
+        for idx in 0..self.backups.len() {
+            let b = &self.backups[idx];
+            if b.backup_prior.is_some() {
+                let prior = b.backup_prior.as_ref().unwrap();
+                if result.exists(prior) {
+                    result.add(&b.backup_label);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn data_label_list(&self, expression: Option<&String>) -> StringList {
+        let mut result = StringList::new();
+        for b in &self.backups {
+            if expression.is_none() || b.backup_label.bytes().eq(expression.unwrap().bytes()) {
+                result.add(&b.backup_label);
+            }
+        }
+        result
+    }
+
+    pub fn data_to_log(&self, idx: u32) -> String {
+        let data = self.backup_data(idx);
+        info_backup_data_to_log(data)
     }
 }
 
@@ -388,11 +362,9 @@ fn parse_backup_json(label: &String, value: &String) -> InfoBackupData {
         option_online: false,
     };
 
-    // backrest-format
     jr.read_key_require_z(KEY_FORMAT);
     data.backrest_format = jr.read_uint();
 
-    // backrest-version
     jr.read_key_require_z(KEY_VERSION);
     {
         let v = jr.read_str();
@@ -401,89 +373,71 @@ fn parse_backup_json(label: &String, value: &String) -> InfoBackupData {
         }
     }
 
-    // backup-annotation (optional)
     if jr.read_key_expect_z(KEY_BACKUP_ANNOTATION) {
         data.backup_annotation = jr.read_var();
     }
 
-    // backup-archive-start (optional)
     if jr.read_key_expect_z(KEY_BACKUP_ARCHIVE_START) {
         data.backup_archive_start = jr.read_str();
     }
 
-    // backup-archive-stop (optional)
     if jr.read_key_expect_z(KEY_BACKUP_ARCHIVE_STOP) {
         data.backup_archive_stop = jr.read_str();
     }
 
-    // backup-error (optional)
     if jr.read_key_expect_z(KEY_BACKUP_ERROR) {
         data.backup_error = Some(jr.read_bool());
     }
 
-    // backup-info-repo-size
     jr.read_key_require_z(KEY_BACKUP_INFO_REPO_SIZE);
     data.backup_info_repo_size = jr.read_uint64();
 
-    // backup-info-repo-size-delta
     jr.read_key_require_z(KEY_BACKUP_INFO_REPO_SIZE_DELTA);
     data.backup_info_repo_size_delta = jr.read_uint64();
 
-    // backup-info-repo-size-map + delta (optional pair)
     if jr.read_key_expect_z(KEY_BACKUP_INFO_REPO_SIZE_MAP) {
         data.backup_info_repo_size_map = Some(jr.read_uint64());
         jr.read_key_require_z(KEY_BACKUP_INFO_REPO_SIZE_MAP_DELTA);
         data.backup_info_repo_size_map_delta = Some(jr.read_uint64());
     }
 
-    // backup-info-size
     jr.read_key_require_z(KEY_BACKUP_INFO_SIZE);
     data.backup_info_size = jr.read_uint64();
 
-    // backup-info-size-delta
     jr.read_key_require_z(KEY_BACKUP_INFO_SIZE_DELTA);
     data.backup_info_size_delta = jr.read_uint64();
 
-    // backup-lsn-start (optional)
     if jr.read_key_expect_z(KEY_BACKUP_LSN_START) {
         data.backup_lsn_start = jr.read_str();
     }
 
-    // backup-lsn-stop (optional)
     if jr.read_key_expect_z(KEY_BACKUP_LSN_STOP) {
         data.backup_lsn_stop = jr.read_str();
     }
 
-    // backup-prior (optional)
     if jr.read_key_expect_z(KEY_BACKUP_PRIOR) {
         data.backup_prior = jr.read_str();
     }
 
-    // backup-reference (optional)
     if jr.read_key_expect_z(KEY_BACKUP_REFERENCE) {
         data.backup_reference = Some(jr.read_str_lst());
     }
 
-    // backup-timestamp-start
     jr.read_key_require_z(KEY_BACKUP_TIMESTAMP_START);
     data.backup_timestamp_start = jr.read_int64();
 
-    // backup-timestamp-stop
     jr.read_key_require_z(KEY_BACKUP_TIMESTAMP_STOP);
     data.backup_timestamp_stop = jr.read_int64();
 
-    // backup-type
     jr.read_key_require_z(KEY_BACKUP_TYPE);
     {
         let ts = jr.read_str().expect("backup-type must be a string");
         data.backup_type = backup_type_from_str(&ts);
     }
 
-    // db-id
     jr.read_key_require_z(KEY_DB_ID);
     data.backup_pg_id = jr.read_uint();
 
-    // options
     jr.read_key_require_z(KEY_OPT_ARCHIVE_CHECK);
     data.option_archive_check = jr.read_bool();
     jr.read_key_require_z(KEY_OPT_ARCHIVE_COPY);
@@ -574,46 +528,230 @@ fn encode_backup_json(data: &InfoBackupData) -> String {
     jw.key_z(KEY_OPT_HARDLINK).write_bool(data.option_hardlink);
     jw.key_z(KEY_OPT_ONLINE).write_bool(data.option_online);
 
+    jw.object_end();
     jw.result().dup()
 }
 
 fn maybe_write_backup_reference(data: &InfoBackupData, jw: &mut JsonWrite) {
-    // Use a workaround for compiler limitation with StringList in if/let patterns
-    let mut written = false;
-    let mut sl = StringList::new();
     if data.backup_reference.is_some() {
-        // Can't use `let ref = ...` due to parser quirk, so use copy approach
+        let mut sl = StringList::new();
         let src = data.backup_reference.as_ref().unwrap();
         for idx in 0..src.size() {
             sl.add(src.get(idx));
         }
-        written = true;
-    }
-    if written {
-        jw.key_z(KEY_BACKUP_REFERENCE).write_str_lst(&sl);
+        if sl.size() > 0 {
+            jw.key_z(KEY_BACKUP_REFERENCE).write_str_lst(&sl);
+        }
     }
 }
 
-fn pg_control_version(pg_version: u32) -> u32 {
-    if pg_version >= 170000 {
-        1700
-    } else if pg_version >= 160000 {
-        1600
-    } else if pg_version >= 150000 {
-        1500
-    } else if pg_version >= 140000 {
-        1400
-    } else if pg_version >= 130000 {
-        1300
-    } else if pg_version >= 120000 {
-        1200
-    } else if pg_version >= 110000 {
-        1100
-    } else if pg_version >= 100000 {
-        1000
-    } else if pg_version >= 90600 {
-        960
-    } else {
-        0
+// ── Free functions (public API) ──────────────────────────────────────────
+
+/// Load backup info from bytes. C equivalent: infoBackupNewLoad
+pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
+    let parse = parse_info_bytes(bytes);
+    if parse.is_err() {
+        return Err(parse.err().unwrap());
     }
+    let (sections, format, version) = parse.ok().unwrap();
+
+    let mut backups: Vec<InfoBackupData> = Vec::new();
+
+    for sec in &sections {
+        let sec_b = sec.name.bytes();
+
+        if sec_b.eq(SEC_DB) || sec_b.eq(SEC_DB_HISTORY) {
+            continue;
+        } else if sec_b.eq(SEC_BACKUP_CURRENT) {
+            for (key, value) in &sec.entries {
+                let backup = parse_backup_json(key, value);
+                backups.push(backup);
+            }
+        }
+    }
+
+    let info_pg = InfoPg::new_load_to_sections(&sections, InfoPgType::Backup)?;
+
+    backups.sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
+
+    Ok(InfoBackup {
+        info_pg,
+        backups,
+        format,
+        backrest_version: version,
+        updated: false,
+    })
+}
+
+/// Set the pg data. C equivalent: infoBackupPgSet
+pub fn info_backup_pg_set(
+    info_backup: &mut InfoBackup,
+    pg_version: u32,
+    pg_system_id: u64,
+    pg_catalog_version: u32,
+) {
+    info_backup.info_pg.set(
+        pg_version,
+        pg_system_id,
+        pg_catalog_version,
+        InfoPgType::Backup,
+    );
+    info_backup.updated = true;
+}
+
+/// Set the format. C equivalent: infoBackupFormatSet
+pub fn info_backup_format_set(info_backup: &mut InfoBackup, format: u32) {
+    info_backup.format = format;
+    info_backup.updated = true;
+}
+
+/// Add a backup entry. C equivalent: infoBackupDataAdd
+pub fn info_backup_data_add(info_backup: &mut InfoBackup, backup: &InfoBackupData) {
+    info_backup.backups.push(backup.dup());
+    info_backup
+        .backups
+        .sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
+    info_backup.updated = true;
+}
+
+/// Set annotation on a backup. C equivalent: infoBackupDataAnnotationSet
+pub fn info_backup_data_annotation_set(
+    info_backup: &mut InfoBackup,
+    label: &String,
+    annotation_kv: &KeyValue,
+) {
+    info_backup.data_annotation_set(label, annotation_kv);
+}
+
+/// Delete a backup by label. C equivalent: infoBackupDataDelete
+pub fn info_backup_data_delete(info_backup: &mut InfoBackup, label: &String) {
+    info_backup.delete_backup(label);
+}
+
+/// Get the dependent list for a backup label. C equivalent: infoBackupDataDependentList
+pub fn info_backup_data_dependent_list(info_backup: &InfoBackup, label: &String) -> StringList {
+    info_backup.data_dependent_list(label)
+}
+
+/// Get list of backup labels. C equivalent: infoBackupDataLabelList
+pub fn info_backup_data_label_list(
+    info_backup: &InfoBackup,
+    expression: Option<&String>,
+) -> StringList {
+    info_backup.data_label_list(expression)
+}
+
+/// Format backup data for logging. C equivalent: infoBackupDataToLog
+pub fn info_backup_data_to_log(data: &InfoBackupData) -> String {
+    String::from_bytes(
+        format!(
+            "{{label: {}, pgId: {}}}",
+            data.backup_label.log_text(),
+            data.backup_pg_id,
+        )
+        .as_bytes(),
+    )
+}
+
+/// Load backup info from a file on disk.
+/// C equivalent: infoBackupLoadFile
+pub fn info_backup_load_file(file_name: &str) -> Result<InfoBackup> {
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    let mut last_err: Option<Error> = None;
+
+    for i in 0..paths.len() {
+        let path = &paths[i];
+        if let Ok(bytes) = std::fs::read(path.clone()) {
+            let result = info_backup_new_load(&bytes);
+            if result.is_ok() {
+                return result;
+            }
+            last_err = Some(result.err().unwrap());
+        } else {
+            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err_no == 2 {
+                last_err = Some(Error::throw(
+                    error_type("file-missing"),
+                    format!("unable to open missing file '{}' for read", *path),
+                ));
+            } else {
+                last_err = Some(Error::throw(
+                    error_type("file-open"),
+                    format!("unable to open file '{}' for read", *path),
+                ));
+            }
+        }
+    }
+
+    let err_msg = if last_err.is_some() {
+        last_err.unwrap().message().to_string()
+    } else {
+        "unable to load info file".to_string()
+    };
+
+    let msg = format!(
+        "unable to load info file '{0}' or '{0}.copy':\n{1}\n\
+HINT: backup.info cannot be opened and is required to perform a backup.\n\
+HINT: has a stanza-create been performed?",
+        file_name, err_msg
+    );
+
+    Err(Error::throw(error_type("file-missing"), msg))
+}
+
+/// Load backup info and reconstruct it by cross-referencing manifests on disk.
+/// C equivalent: infoBackupLoadFileReconstruct
+pub fn info_backup_load_file_reconstruct(file_name: &str) -> Result<InfoBackup> {
+    let mut info_backup = info_backup_load_file(file_name)?;
+
+    // Phase 1: remove backups whose manifests are missing
+    let mut idx = 0;
+    while idx < info_backup.backups.len() {
+        let label = &info_backup.backups[idx].backup_label;
+        let manifest_path = format!("backup/{}/backup.manifest", label.log_text());
+
+        if !std::path::Path::new(&manifest_path).exists() {
+            let deps = info_backup.data_dependent_list(label);
+            let mut dep_labels: Vec<String> = Vec::new();
+            for d_idx in 0..deps.size() {
+                dep_labels.push(deps.get(d_idx).dup());
+            }
+            for dep_label in &dep_labels {
+                info_backup.delete_backup(dep_label);
+            }
+            idx = 0;
+        } else {
+            idx += 1;
+        }
+    }
+
+    Ok(info_backup)
+}
+
+/// Save backup info to a file on disk (only if updated).
+/// C equivalent: infoBackupSaveFile
+pub fn info_backup_save_file(info_backup: &mut InfoBackup, file_name: &str) -> Result<()> {
+    if !info_backup.updated {
+        return Ok(());
+    }
+
+    let bytes = info_backup.save_to_bytes();
+
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    for i in 0..paths.len() {
+        let path = &paths[i];
+        let tmp_path = format!("{}.pgbackrust.tmp", *path);
+        let write_result = std::fs::write(tmp_path.clone(), bytes.bytes());
+        if write_result.is_err() {
+            return Err(Error::throw(
+                error_type("file-write"),
+                format!("unable to write file '{}'", *path),
+            ));
+        }
+        let _ = std::fs::rename(tmp_path, path.clone());
+    }
+
+    info_backup.updated = false;
+
+    Ok(())
 }
