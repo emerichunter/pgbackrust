@@ -1,0 +1,207 @@
+# Decision ledger: dependencies versus parity
+
+This document exists because three goals in this project pull against each other, and pretending
+otherwise produces bad decisions.
+
+1. **One-for-one parity with pgBackRest** (R3). Every feature, every format, every behaviour.
+2. **Zero C dependency.** The original motivation for a Rust rewrite was memory safety.
+3. **Near-zero Rust package dependency.** Small surface, auditable, cheap to keep current.
+
+They cannot all be maximised at once. This file states the frontier, the decisions still open, the
+alternatives for each, and where each choice leaves us on all three axes.
+
+## Where we actually are, measured
+
+Taken from `cargo tree --workspace` on the current tree, not from intention:
+
+- **C libraries linked: 1** — `libzstd`, vendored, compiled from source, isolated behind one
+  module.
+- **Direct external Rust crates: 12** — `thiserror`, `aes`, `cbc`, `hmac`, `sha2`, `sha1`, `md-5`,
+  `xxhash-rust`, `flate2`, `bzip2`, `lz4_flex`, `zstd`.
+- **External crates in the whole graph, including transitive: 39.** The gap between 12 and 39 is
+  almost entirely the zstd build chain (`zstd-sys`, `cc`, `jobserver`, `shlex`, `pkg-config`,
+  `find-msvc-tools`) plus RustCrypto internals (`digest`, `cipher`, `crypto-common`, …).
+- **`libc` is already in the graph**, pulled in transitively by the zstd build. It is a set of FFI
+  declarations, not C code compiled into our binary, and we do not currently use it.
+
+So the honest starting position is not "zero dependencies". It is: one C library, twelve direct
+crates, and a build chain that already drags a C toolchain onto the machine.
+
+## The frontier, stated plainly
+
+**Zero C dependency and full parity are mutually exclusive today.** Two things force it:
+
+- **zstd.** There is no pure-Rust zstd *encoder* at the levels pgBackRest exposes. `ruzstd` decodes
+  only. The choice is one C library or no `zst` repositories.
+- **TLS.** Every mature Rust TLS stack uses a C or assembly crypto backend. `rustls`' default
+  provider is **aws-lc-rs**, which is AWS-LC, which is C. `ring` is C and assembly too. Claiming
+  "rustls is pure Rust" is a common and consequential mistake.
+
+So the realistic long-term target is not zero C. It is:
+
+> **No C in code we own. Every C dependency isolated behind a safe Rust interface, auditable,
+> vendored where possible, and replaceable without touching the compatibility contract.**
+
+That is achievable and defensible. "Zero C" is a slogan that dies at the first https repository.
+
+## Open decisions
+
+### D1. POSIX syscall layer — needed next, blocks the storage round
+
+`std` cannot express: `flock`, `utimensat`, `fchmod`, `fchown`, `fgetxattr`/`fsetxattr`,
+`sync_file_range`, `posix_fadvise`, `O_DIRECT`, `statx`. pgBackRest uses most of these.
+
+**Option A — `rustix` (recommended).** Pure Rust syscalls with a safe API. Covers `flock`,
+`fchmod`, `fchown`, `utimensat`/`futimens`, the xattr family, `fadvise`, `O_DIRECT` flags, on the
+Linux raw-syscall backend. No C compiled. Costs roughly four to six transitive crates
+(`rustix`, `linux-raw-sys`, `errno`, `bitflags`, `libc` already present).
+
+- Parity: **full** for the file layer.
+- C: none added.
+- Crates: +4 to +6 direct and transitive.
+
+**Option B — `libc` in one designated crate with `unsafe`.** Minimal new crates (libc is already
+in the graph), maps one-to-one onto the C, and gives exact behaviour including the ugly corners.
+
+- Parity: **full**.
+- C: none added.
+- Crates: +0 (already present).
+- Cost: it breaks the workspace `unsafe_code = forbid` rule, requires a documented exception and
+  every call site carries a soundness argument. It also puts hand-written FFI in the code path that
+  handles untrusted paths.
+
+**Option C — `std` only, ship the gaps.** No new dependencies at all.
+
+- Parity: **broken**. No `flock` means concurrent backup safety differs. No `utimensat` means
+  restored mtimes drift, which matters for incremental correctness and for anything that compares
+  timestamps. No `O_DIRECT`, no xattr, no ownership.
+- C: none. Crates: none.
+- Verdict: **rejected**. This is the option that looks cleanest and quietly produces a backup tool
+  that cannot be trusted.
+
+**Recommendation: rustix**, in one crate (`crate-os` or inside `crate-system`) exposing a safe
+interface, so the rest of the workspace stays free of both `unsafe` and platform branching.
+
+### D2. TLS — needed at the protocol round, not before
+
+**Option A — `rustls` with the default `aws-lc-rs` provider (recommended).**
+
+- Parity: full (TLS 1.2/1.3, client and server).
+- C: **+1** (AWS-LC, C and assembly), plus its build chain.
+- Crates: roughly +15 transitive.
+- Note: aws-lc-rs is FIPS-capable, which is a selling point for the kind of user who buys backups.
+
+**Option B — `openssl` crate.** Matches upstream's TLS stack exactly, so behavioural quirks agree
+by construction.
+
+- Parity: full, and closest to upstream.
+- C: +1 (system OpenSSL), and a system-library dependency rather than a vendored one.
+- Crates: +2.
+- Downside: the C we would be linking is the thing the rewrite exists to avoid, and it brings
+  version drift across distributions.
+
+**Option C — `rustls` with a pure-Rust provider** (`rustls-rustcrypto` and friends).
+
+- Parity: probably full, but immature and not what production runs on.
+- C: none.
+- Crates: +20 or so.
+- Downside: a security-critical path on an experimental crypto provider. That is a worse trade than
+  one vendored C library.
+
+**Option D — no TLS.** Parity broken for https repositories, TLS protocol mode, S3, Azure.
+**Rejected.**
+
+**Recommendation: rustls + aws-lc-rs.** Accept that this is the second deliberate C dependency, and
+say so in public rather than pretending otherwise. It is isolated, well-audited, and the alternative
+is either immaturity or OpenSSL everywhere.
+
+### D3. XML — decided, wiring pending
+
+`quick-xml` (pure Rust, reader and writer), recorded in AGENTS.md section 3.
+
+- Parity: full for `info --output=xml` and the S3/Azure protocol bodies.
+- C: none.
+- Crates: +2 (`quick-xml`, `memchr`).
+- The alternative, hand-rolling a parser for untrusted remote XML with namespaces, trades one small
+  dependency for a security liability. libxml2 would add a third C library for the surface we
+  understand least. Neither is a good trade.
+
+### D4. SSH and SFTP — needed only for `sftp://` repositories
+
+**Option A — `russh` (pure Rust) plus a hand-written SFTP v3 client.** SFTP v3 is a small,
+well-specified protocol: open, read, write, stat, rename, remove, list. A few hundred lines.
+
+- Parity: full, including the operations storage needs.
+- C: none.
+- Crates: +10 or so for russh and its crypto deps.
+
+**Option B — `libssh2`.** Exactly what upstream uses.
+
+- Parity: full by construction.
+- C: +1.
+- Crates: +1.
+
+**Option C — shell out to `ssh` and `sftp` binaries.** Zero new crates, and the host almost certainly
+has them already, but error mapping, exit-code semantics and partial-transfer handling become
+string parsing. This is the option that works until it does not.
+
+**Recommendation: defer.** SFTP is an optional backend. Choose `russh` when the round arrives, and
+note that this is the one place where a pure-Rust stack is clearly available and worth the crate
+count.
+
+### D5. Local timezone rendering — low stakes, decide late
+
+Upstream renders log timestamps in local time via the C library. `std` has no timezone database.
+
+**Option A — read TZif files from `/usr/share/zoneinfo` ourselves.** Pure, no crates, a few hundred
+lines, matches the system's own data. **Option B — a `jiff` or `chrono`-style crate.** Pure Rust,
+correct, but a large dependency for one formatting concern. **Option C — UTC only.** Drift in
+operator-visible logs. Rejected.
+
+**Recommendation: TZif reader**, since a civil-calendar conversion already exists in `crate-log`.
+
+### D6. User and group names for `StorageInfo`
+
+Manifests and `info` output carry owner and group. Names come from the system user database, which
+may be NSS, LDAP or systemd-homed, not just `/etc/passwd`.
+
+**Option A — parse `/etc/passwd` and `/etc/group`.** Pure, no crates, correct on most machines and
+wrong on exactly the machines big enough to care. **Option B — `getpwuid_r` via rustix or libc.**
+Correct everywhere. rustix does not expose the user database, so this needs libc or a small
+dedicated crate.
+
+**Recommendation: numeric IDs first** (which is what the formats actually store), names resolved
+through `/etc/passwd` where available, and a documented gap for NSS-only users. Revisit if a user
+hits it.
+
+## Where each decision leaves us
+
+Reading the three axes together:
+
+- **D1 rustix**: parity full, C unchanged, +4 to +6 crates. This is the highest-value dependency in
+  the project, because it is what makes the storage layer a real replacement rather than a
+  lookalike.
+- **D2 rustls + aws-lc-rs**: parity full, C goes from one library to two, +15 crates. Unavoidable
+  for https and TLS protocol mode.
+- **D3 quick-xml**: parity full for XML surfaces, C unchanged, +2 crates.
+- **D4 russh**: parity full for sftp, C unchanged, +10 crates.
+- **D5 TZif reader**: parity full, no cost.
+- **D6 numeric IDs + passwd lookup**: parity full in practice, one documented edge case.
+
+If every recommendation is taken, the end state is roughly: **two C libraries (libzstd, AWS-LC),
+about 45 to 55 external crates in the graph, and complete one-for-one parity.** No C in code we
+own, no async runtime, no serde in the wire formats, and the compatibility surfaces still our own.
+
+The alternative end state, with zero C and near-zero crates, is a backup tool missing zst
+repositories, https repositories, TLS protocol mode, S3, Azure, sftp, `flock` safety and mtime
+preservation. That is not a drop-in replacement. It is a demonstration.
+
+## Sequencing
+
+Decisions are made when the round needs them, never in advance, and never silently:
+
+- **D1** — next storage round, this week. Blocks real posix parity.
+- **D3** — when xml output or the S3 backend is ported.
+- **D2** — protocol round. Requires a deliberate approval, because it is the second C dependency.
+- **D4** — sftp backend round.
+- **D5, D6** — whenever the affected output is first rendered.
