@@ -154,7 +154,7 @@ pub fn info_archive_id_history_match(
         for pg_idx in 0..info_pg.history.len() {
             let pg_data = &info_pg.history[pg_idx];
             if pg_system_id == pg_data.system_id && pg_version == pg_data.version {
-archive_id = Some(info_pg_archive_id(pg_data));
+                archive_id = Some(info_pg_archive_id(pg_data));
                 break;
             }
         }
