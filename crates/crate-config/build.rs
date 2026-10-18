@@ -490,15 +490,25 @@ fn extract_deprecations(opt_name: &str, hash: &Yaml) -> Vec<(String, String)> {
 // Main
 // ---------------------------------------------------------------------------
 
-fn upstream_path() -> std::path::PathBuf {
-    env::var("PGBACKRUST_UPSTREAM")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/root/pgbackrest"))
+/// Where the option declaration comes from.
+///
+/// The vendored copy in `spec/config.yaml` is the default so that a fresh clone builds with no
+/// upstream checkout present. `PGBACKRUST_UPSTREAM` points at a live upstream tree when the point
+/// is to compare against a newer release than the vendored snapshot.
+fn config_yaml_path() -> std::path::PathBuf {
+    println!("cargo:rerun-if-env-changed=PGBACKRUST_UPSTREAM");
+
+    if let Ok(dir) = env::var("PGBACKRUST_UPSTREAM") {
+        return std::path::PathBuf::from(dir).join("build/config.yaml");
+    }
+
+    let vendored = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/config.yaml");
+    println!("cargo:rerun-if-changed={}", vendored.display());
+    vendored
 }
 
 fn main() {
-    let upstream = upstream_path();
-    let yaml_path = upstream.join("build/config.yaml");
+    let yaml_path = config_yaml_path();
     let raw = fs::read_to_string(&yaml_path)
         .unwrap_or_else(|error| panic!("unable to read {}: {error}", yaml_path.display()));
 
