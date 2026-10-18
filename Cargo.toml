@@ -17,6 +17,7 @@ members = [
     "crates/crate-format",
     "crates/crate-system",
     "crates/crate-storage",
+    "crates/crate-info",
 ]
 
 [workspace.package]

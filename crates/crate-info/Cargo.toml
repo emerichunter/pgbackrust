@@ -1,0 +1,19 @@
+[package]
+name = "crate-info"
+description = "Rust port of pgBackRest src/info — info file handlers for backup.info, archive.info, and pgNN.version"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-config = { path = "../crate-config" }
+crate-format = { path = "../crate-format" }
+crate-crypto = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,301 @@
+//! PgBackRust port of pgBackRest `src/info/`.
+#![allow(missing_docs, missing_debug_implementations, clippy::needless_range_loop, clippy::manual_find, clippy::len_zero, clippy::unnecessary_unwrap, clippy::if_same_then_else)]
+//!
+//! Three modules handling the repository info files:
+//!
+//! - [`info_pg`] — PostgreSQL version, system id, and control data (`pgNN.version` files)
+//! - [`info_archive`] — `archive.info`: database history for WAL archiving
+//! - [`info_backup`] - `backup.info`: the list of backups with labels, types, sizes
+
+pub mod info_archive;
+pub mod info_backup;
+pub mod info_pg;
+
+use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
+use crate_error::{Error, Result, error_type};
+use crate_types::String;
+
+pub const INFO_SECTION_BACKREST: &[u8] = b"backrest";
+pub const INFO_KEY_FORMAT: &[u8] = b"backrest-format";
+pub const INFO_KEY_VERSION: &[u8] = b"backrest-version";
+pub const INFO_KEY_CHECKSUM: &[u8] = b"backrest-checksum";
+
+#[derive(Clone, Debug)]
+pub struct InfoSection {
+    pub name: String,
+    pub entries: Vec<(String, String)>,
+}
+
+/// Simple INI parser that allows duplicate sections. Needed because info files
+/// have `[backrest]` twice (header and checksum footer).
+fn parse_ini_allow_dup(bytes: &[u8]) -> Vec<InfoSection> {
+    let mut sections: Vec<InfoSection> = Vec::new();
+    let mut pos: usize = 0;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < bytes.len() {
+            pos += 1;
+        }
+
+        if line_start == line_end {
+            continue;
+        }
+
+        let mut end = line_end;
+        if end > line_start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let line = &bytes[line_start..end];
+        if line.len() == 0 {
+            continue;
+        }
+
+        if line[0] == b'[' && line[line.len() - 1] == b']' {
+            let sec_name = String::from_bytes(&line[1..line.len() - 1]);
+            sections.push(InfoSection {
+                name: sec_name,
+                entries: Vec::new(),
+            });
+        } else {
+            let eq = find_equal_sign(line, 0);
+            if eq.is_some() {
+                let key = String::from_bytes(&line[..eq.unwrap()]);
+                let value = String::from_bytes(&line[eq.unwrap() + 1..]);
+                if sections.len() > 0 {
+                    let idx = sections.len() - 1;
+                    sections[idx].entries.push((key, value));
+                }
+            }
+        }
+    }
+    sections
+}
+
+fn find_equal_sign(bytes: &[u8], start: usize) -> Option<usize> {
+    for idx in start..bytes.len() {
+        if bytes[idx] == b'=' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Compute the SHA-1 checksum over sections.
+pub fn compute_info_checksum(sections: &[InfoSection], skip_backrest_checksum: bool) -> Vec<u8> {
+    let mut hasher = CryptoHash::new(HASH_TYPE_SHA1).expect("sha1 should be available");
+    hasher.update(b"{");
+    let mut first_section = true;
+
+    for sec in sections {
+        let is_backrest = sec.name.bytes().eq(INFO_SECTION_BACKREST);
+
+        if !first_section {
+            hasher.update(b"},");
+        }
+        first_section = false;
+
+        hasher.update(b"\"");
+        hasher.update(sec.name.bytes());
+        hasher.update(b"\":{");
+
+        let mut first_key = true;
+        for (key, value) in &sec.entries {
+            if skip_backrest_checksum && is_backrest && key.bytes().eq(INFO_KEY_CHECKSUM) {
+                continue;
+            }
+            if !first_key {
+                hasher.update(b",");
+            }
+            first_key = false;
+            hasher.update(b"\"");
+            hasher.update(key.bytes());
+            hasher.update(b"\":");
+            hasher.update(value.bytes());
+        }
+    }
+    hasher.update(b"}}");
+    hasher.final_hash()
+}
+
+/// Encode bytes as lowercase hex string.
+pub fn encode_hex_sha1(digest: &[u8]) -> String {
+    let mut result = String::new();
+    for b in digest {
+        let hi = (b >> 4) & 0x0f;
+        let lo = b & 0x0f;
+        result.cat_chr(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+        result.cat_chr(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+    }
+    result
+}
+
+/// Quote a string as a JSON value.
+pub fn to_json_quoted(s: &String) -> String {
+    let mut r = String::new();
+    r.cat_chr(b'"');
+    let bytes = s.bytes();
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        let _ = match b {
+            b'"' => r.cat_z(b"\\\""),
+            b'\\' => r.cat_z(b"\\\\"),
+            b'\n' => r.cat_z(b"\\n"),
+            b'\r' => r.cat_z(b"\\r"),
+            b'\t' => r.cat_z(b"\\t"),
+            _ => r.cat_chr(b),
+        };
+    }
+    r.cat_chr(b'"');
+    r
+}
+
+/// Parse raw info file bytes, validate checksum, return sections (without backrest), format, version.
+pub fn parse_info_bytes(bytes: &[u8]) -> Result<(Vec<InfoSection>, u32, String)> {
+    let all_sections = parse_ini_allow_dup(bytes);
+    let mut format: u32 = 0;
+    let mut backrest_version = String::new();
+
+    // Extract backrest info
+    for sec in &all_sections {
+        if sec.name.bytes().eq(INFO_SECTION_BACKREST) {
+            for (key, value) in &sec.entries {
+                if key.bytes().eq(INFO_KEY_FORMAT) {
+                    let mut jr = crate_types::json::JsonRead::new(value);
+                    format = jr.read_uint();
+                } else if key.bytes().eq(INFO_KEY_VERSION) {
+                    let mut jr = crate_types::json::JsonRead::new(value);
+                    let vs = jr.read_str();
+                    if let Some(vs_val) = vs {
+                        backrest_version = vs_val;
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate checksum using only non-checksum sections
+    let mut expected_checksum: Option<String> = None;
+    let mut checksum_sections: Vec<InfoSection> = Vec::new();
+
+    for sec in &all_sections {
+        if sec.name.bytes().eq(INFO_SECTION_BACKREST) {
+            for (key, value) in &sec.entries {
+                if key.bytes().eq(INFO_KEY_CHECKSUM) {
+                    let mut jr = crate_types::json::JsonRead::new(value);
+                    let es = jr.read_str();
+                    if let Some(es_val) = es {
+                        expected_checksum = Some(es_val);
+                    }
+                    break;
+                }
+            }
+            // Only add backrest sections that DON'T have the checksum (i.e. the header)
+            let has_checksum = sec
+                .entries
+                .iter()
+                .any(|(k, _)| k.bytes().eq(INFO_KEY_CHECKSUM));
+            if !has_checksum {
+                checksum_sections.push(sec.clone());
+            }
+        } else {
+            checksum_sections.push(sec.clone());
+        }
+    }
+
+    if let Some(expected) = expected_checksum {
+        let computed = compute_info_checksum(&checksum_sections, false);
+        let computed_hex = encode_hex_sha1(&computed);
+        if !computed_hex.bytes().eq(expected.bytes()) {
+            return Err(Error::throw(
+                error_type("checksum"),
+                format!(
+                    "invalid checksum, actual '{}' but expected '{}'",
+                    computed_hex.log_text(),
+                    expected.log_text()
+                ),
+            ));
+        }
+    }
+
+    // Remove backrest sections
+    let mut content_sections: Vec<InfoSection> = Vec::new();
+    for sec in all_sections {
+        if !sec.name.bytes().eq(INFO_SECTION_BACKREST) {
+            content_sections.push(sec);
+        }
+    }
+
+    if format == 0 {
+        return Err(Error::throw(
+            error_type("format"),
+            "repository format not found\nHINT: is this a valid pgBackRest info file?",
+        ));
+    }
+
+    Ok((content_sections, format, backrest_version))
+}
+
+/// Build full info file bytes from content sections. Adds backrest header and checksum footer.
+pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String) -> String {
+    let backrest_name = String::from_bytes(INFO_SECTION_BACKREST);
+    let fmt_str =
+        crate_types::json::json_from_var(Some(&crate_types::variant::var_new_uint(format)));
+    let ver_str = to_json_quoted(version);
+
+    let backrest_entries: Vec<(String, String)> = vec![
+        (String::from_bytes(INFO_KEY_FORMAT), fmt_str),
+        (String::from_bytes(INFO_KEY_VERSION), ver_str),
+    ];
+
+    let mut all_for_checksum: Vec<InfoSection> = Vec::new();
+    all_for_checksum.push(InfoSection {
+        name: backrest_name.dup(),
+        entries: backrest_entries.clone(),
+    });
+    for sec in sections {
+        all_for_checksum.push(sec.clone());
+    }
+
+    let checksum_bytes = compute_info_checksum(&all_for_checksum, false);
+    let checksum_hex = encode_hex_sha1(&checksum_bytes);
+    let checksum_json = to_json_quoted(&checksum_hex);
+
+    let mut result = String::new();
+
+    // [backrest] header
+    result.cat_z(b"[backrest]\n");
+    for (key, value) in &backrest_entries {
+        result.cat(key);
+        result.cat_chr(b'=');
+        result.cat(value);
+        result.cat_chr(b'\n');
+    }
+
+    // Content sections
+    for sec in sections {
+        result.cat_chr(b'\n');
+        result.cat_chr(b'[');
+        result.cat(&sec.name);
+        result.cat_z(b"]\n");
+        for (key, value) in &sec.entries {
+            result.cat(key);
+            result.cat_chr(b'=');
+            result.cat(value);
+            result.cat_chr(b'\n');
+        }
+    }
+
+    // Checksum footer
+    result.cat_z(b"\n[backrest]\n");
+    result.cat_z(INFO_KEY_CHECKSUM);
+    result.cat_chr(b'=');
+    result.cat(&checksum_json);
+    result.cat_chr(b'\n');
+
+    result
+}
