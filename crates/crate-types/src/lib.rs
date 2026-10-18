@@ -3,6 +3,9 @@
 //! Rounds 1 + 7a: byte buffer and hex helpers, plus the core containers (String, StringId, List,
 //! StringList, KeyValue) that everything else is built on.
 //! Round 7b: Variant, Convert, Object, and the string.h gap functions.
+//! Round 7c: JSON parser/writer.
+//! Round 7d: full encode codec (base64, base64url, hex), cvtTimeToZ, strNewTime/strCatTime,
+//!   strNewEncode/strCatEncode.
 //!
 //! Parity notes (AGENTS.md R5):
 //!
@@ -52,14 +55,17 @@ pub use convert::{
     CVT_VARINT128_BUFFER_SIZE, cvt_bool_to_const_z, cvt_bool_to_z, cvt_char_to_z, cvt_div_to_z,
     cvt_int_to_z, cvt_int32_from_zig_zag, cvt_int32_to_zig_zag, cvt_int64_from_zig_zag,
     cvt_int64_to_z, cvt_int64_to_zig_zag, cvt_mode_to_z, cvt_pct_to_uint, cvt_pct_to_z,
-    cvt_size_to_z, cvt_uint_to_z, cvt_uint64_from_var_int128, cvt_uint64_to_var_int128,
-    cvt_uint64_to_z, cvt_z_sub_n_to_int, cvt_z_sub_n_to_int_base, cvt_z_sub_n_to_int64,
-    cvt_z_sub_n_to_int64_base, cvt_z_sub_n_to_uint, cvt_z_sub_n_to_uint_base,
+    cvt_size_to_z, cvt_time_to_z, cvt_uint_to_z, cvt_uint64_from_var_int128,
+    cvt_uint64_to_var_int128, cvt_uint64_to_z, cvt_z_sub_n_to_int, cvt_z_sub_n_to_int_base,
+    cvt_z_sub_n_to_int64, cvt_z_sub_n_to_int64_base, cvt_z_sub_n_to_uint, cvt_z_sub_n_to_uint_base,
     cvt_z_sub_n_to_uint64, cvt_z_sub_n_to_uint64_base, cvt_z_to_int, cvt_z_to_int_base,
     cvt_z_to_int64, cvt_z_to_int64_base, cvt_z_to_mode, cvt_z_to_uint, cvt_z_to_uint_base,
     cvt_z_to_uint64, cvt_z_to_uint64_base,
 };
-pub use encode::{EncodeError, decode_hex, encode_hex};
+pub use encode::{
+    EncodeError, EncodingType, decode_hex, decode_to_bin, decode_to_bin_size, encode_hex,
+    encode_to_str, encode_to_str_size,
+};
 pub use json::{
     JsonRead, JsonType, JsonWrite, NumberResult, json_from_var, json_to_var, json_validate,
 };

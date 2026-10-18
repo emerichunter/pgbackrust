@@ -1,0 +1,16 @@
+[package]
+name = "crate-system"
+description = "Rust port of pgBackRest src/common/{time,exec}. Sync-first, std-only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,10 @@
 //! Behavior tests for the type primitives, pinned against upstream buffer.c and encode.c.
 
-use crate_types::{Buffer, decode_hex, encode_hex};
+use crate_types::String;
+use crate_types::{
+    Buffer, EncodingType, decode_hex, decode_to_bin, decode_to_bin_size, encode_hex, encode_to_str,
+    encode_to_str_size,
+};
 
 #[test]
 fn buffer_new_reports_capacity_as_size() {
@@ -75,9 +79,9 @@ fn buffer_set_used_asserts_like_c() {
 
 #[test]
 fn hex_encode_is_lowercase_and_unseparated() {
-    assert_eq!(encode_hex(b""), "");
-    assert_eq!(encode_hex(b"abc"), "616263");
-    assert_eq!(encode_hex(&[0x00, 0xff, 0x10]), "00ff10");
+    assert_eq!(encode_hex(b"").bytes(), b"");
+    assert_eq!(encode_hex(b"abc").bytes(), b"616263");
+    assert_eq!(encode_hex(&[0x00, 0xff, 0x10]).bytes(), b"00ff10");
 }
 
 #[test]
@@ -102,4 +106,368 @@ fn hex_decode_reports_odd_length_first() {
 fn hex_decode_reports_first_invalid_position() {
     let error = decode_hex(b"0g").expect_err("invalid char must fail");
     assert_eq!(error.message(), "hex invalid character found at position 1");
+}
+
+// -------------------------------------------------------------------------------
+// Full encode API tests (encodeTest.c)
+// -------------------------------------------------------------------------------
+
+const TEST_ENCODE_STR: &[u8] = b"string_to_encode\r\n"; // 18 bytes
+const TEST_ENCODE_STR_WITH_NULL: &[u8] = b"string_to_encode\r\n\0"; // 19 bytes
+
+#[test]
+fn base64_encode_zero_size() {
+    assert_eq!(encode_to_str_size(EncodingType::Base64, 0), 0);
+}
+
+#[test]
+fn base64_encode_1_char() {
+    let e = encode_to_str(EncodingType::Base64, &TEST_ENCODE_STR[..1]);
+    assert_eq!(e.bytes(), b"cw==");
+    assert_eq!(encode_to_str_size(EncodingType::Base64, 1), e.size());
+}
+
+#[test]
+fn base64_encode_2_char() {
+    let e = encode_to_str(EncodingType::Base64, &TEST_ENCODE_STR[..2]);
+    assert_eq!(e.bytes(), b"c3Q=");
+    assert_eq!(encode_to_str_size(EncodingType::Base64, 2), e.size());
+}
+
+#[test]
+fn base64_encode_3_char() {
+    let e = encode_to_str(EncodingType::Base64, &TEST_ENCODE_STR[..3]);
+    assert_eq!(e.bytes(), b"c3Ry");
+    assert_eq!(encode_to_str_size(EncodingType::Base64, 3), e.size());
+}
+
+#[test]
+fn base64_encode_full_without_crlf() {
+    let e = encode_to_str(
+        EncodingType::Base64,
+        &TEST_ENCODE_STR[..TEST_ENCODE_STR.len() - 2],
+    );
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ==");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64, TEST_ENCODE_STR.len() - 2),
+        e.size(),
+    );
+}
+
+#[test]
+fn base64_encode_full_with_crlf() {
+    let e = encode_to_str(EncodingType::Base64, TEST_ENCODE_STR);
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ0K");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64, TEST_ENCODE_STR.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn base64_encode_full_with_crlf_and_null() {
+    let source = TEST_ENCODE_STR_WITH_NULL;
+    let e = encode_to_str(EncodingType::Base64, source);
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ0KAA==");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64, source.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn base64_decode_full() {
+    let decoded =
+        decode_to_bin(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ0KAA==").expect("decode ok");
+    assert_eq!(decoded, TEST_ENCODE_STR_WITH_NULL);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ0KAA==").expect("size"),
+        TEST_ENCODE_STR_WITH_NULL.len(),
+    );
+}
+
+#[test]
+fn base64_decode_full_no_null() {
+    let decoded =
+        decode_to_bin(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ0K").expect("decode ok");
+    assert_eq!(decoded, TEST_ENCODE_STR);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ0K").expect("size"),
+        TEST_ENCODE_STR.len(),
+    );
+}
+
+#[test]
+fn base64_decode_full_short() {
+    let decoded =
+        decode_to_bin(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ==").expect("decode ok");
+    assert_eq!(decoded.len(), TEST_ENCODE_STR.len() - 2);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"c3RyaW5nX3RvX2VuY29kZQ==").expect("size"),
+        TEST_ENCODE_STR.len() - 2,
+    );
+}
+
+#[test]
+fn base64_decode_3_char() {
+    let decoded = decode_to_bin(EncodingType::Base64, b"c3Ry").expect("decode ok");
+    assert_eq!(decoded[..3], TEST_ENCODE_STR[..3]);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"c3Ry").expect("size"),
+        3
+    );
+}
+
+#[test]
+fn base64_decode_2_char() {
+    let decoded = decode_to_bin(EncodingType::Base64, b"c3Q=").expect("decode ok");
+    assert_eq!(decoded[..2], TEST_ENCODE_STR[..2]);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"c3Q=").expect("size"),
+        2
+    );
+}
+
+#[test]
+fn base64_decode_1_char() {
+    let decoded = decode_to_bin(EncodingType::Base64, b"cw==").expect("decode ok");
+    assert_eq!(decoded[..1], TEST_ENCODE_STR[..1]);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"cw==").expect("size"),
+        1
+    );
+}
+
+#[test]
+fn base64_decode_empty() {
+    let decoded = decode_to_bin(EncodingType::Base64, b"").expect("decode ok");
+    assert!(decoded.is_empty());
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64, b"").expect("size"),
+        0
+    );
+}
+
+#[test]
+fn base64_decode_invalid_char() {
+    let err = decode_to_bin(EncodingType::Base64, b"cc$=").expect_err("invalid char");
+    assert_eq!(
+        err.message(),
+        "base64 invalid character found at position 2"
+    );
+}
+
+#[test]
+fn base64_decode_wrong_size() {
+    let err = decode_to_bin(EncodingType::Base64, b"c3").expect_err("wrong size");
+    assert_eq!(err.message(), "base64 size 2 is not evenly divisible by 4");
+}
+
+#[test]
+fn base64_decode_equals_in_wrong_position() {
+    let err = decode_to_bin(EncodingType::Base64, b"c===").expect_err("= in wrong position");
+    assert_eq!(
+        err.message(),
+        "base64 '=' character may only appear in last two positions",
+    );
+}
+
+#[test]
+fn base64_decode_last_char_not_equals() {
+    let err = decode_to_bin(EncodingType::Base64, b"cc=c").expect_err("last char not =");
+    assert_eq!(
+        err.message(),
+        "base64 last character must be '=' if second to last is",
+    );
+}
+
+// -------------------------------------------------------------------------------
+// Base64Url encode tests (encodeTest.c)
+// -------------------------------------------------------------------------------
+
+#[test]
+fn base64url_encode_zero_size() {
+    assert_eq!(encode_to_str_size(EncodingType::Base64Url, 0), 0);
+}
+
+#[test]
+fn base64url_encode_1_char() {
+    let e = encode_to_str(EncodingType::Base64Url, &TEST_ENCODE_STR[..1]);
+    assert_eq!(e.bytes(), b"cw");
+    assert_eq!(encode_to_str_size(EncodingType::Base64Url, 1), e.size());
+}
+
+#[test]
+fn base64url_encode_2_char() {
+    let e = encode_to_str(EncodingType::Base64Url, &TEST_ENCODE_STR[..2]);
+    assert_eq!(e.bytes(), b"c3Q");
+    assert_eq!(encode_to_str_size(EncodingType::Base64Url, 2), e.size());
+}
+
+#[test]
+fn base64url_encode_3_char() {
+    let e = encode_to_str(EncodingType::Base64Url, &TEST_ENCODE_STR[..3]);
+    assert_eq!(e.bytes(), b"c3Ry");
+    assert_eq!(encode_to_str_size(EncodingType::Base64Url, 3), e.size());
+}
+
+#[test]
+fn base64url_encode_full_without_crlf() {
+    let e = encode_to_str(
+        EncodingType::Base64Url,
+        &TEST_ENCODE_STR[..TEST_ENCODE_STR.len() - 2],
+    );
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64Url, TEST_ENCODE_STR.len() - 2),
+        e.size(),
+    );
+}
+
+#[test]
+fn base64url_encode_full_with_crlf() {
+    let e = encode_to_str(EncodingType::Base64Url, TEST_ENCODE_STR);
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ0K");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64Url, TEST_ENCODE_STR.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn base64url_encode_full_with_crlf_and_null() {
+    let source = TEST_ENCODE_STR_WITH_NULL;
+    let e = encode_to_str(EncodingType::Base64Url, source);
+    assert_eq!(e.bytes(), b"c3RyaW5nX3RvX2VuY29kZQ0KAA");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Base64Url, source.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn base64url_decode_unsupported() {
+    let err = decode_to_bin_size(EncodingType::Base64Url, b"c3").expect_err("unsupported");
+    assert_eq!(err.message(), "unsupported");
+    let err = decode_to_bin(EncodingType::Base64Url, b"c3").expect_err("unsupported");
+    assert_eq!(err.message(), "unsupported");
+}
+
+// -------------------------------------------------------------------------------
+// Hex encode/decode tests (encodeTest.c)
+// -------------------------------------------------------------------------------
+
+#[test]
+fn hex_encode_1_char() {
+    let e = encode_to_str(EncodingType::Hex, &TEST_ENCODE_STR[..1]);
+    assert_eq!(e.bytes(), b"73");
+    assert_eq!(encode_to_str_size(EncodingType::Hex, 1), e.size());
+}
+
+#[test]
+fn hex_encode_full_with_crlf() {
+    let e = encode_to_str(EncodingType::Hex, TEST_ENCODE_STR);
+    assert_eq!(e.bytes(), b"737472696e675f746f5f656e636f64650d0a");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Hex, TEST_ENCODE_STR.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn hex_encode_full_with_crlf_and_null() {
+    let source = TEST_ENCODE_STR_WITH_NULL;
+    let e = encode_to_str(EncodingType::Hex, source);
+    assert_eq!(e.bytes(), b"737472696e675f746f5f656e636f64650d0a00");
+    assert_eq!(
+        encode_to_str_size(EncodingType::Hex, source.len()),
+        e.size()
+    );
+}
+
+#[test]
+fn hex_decode_full() {
+    let decoded = decode_to_bin(EncodingType::Hex, b"737472696e675f746f5f656e636f64650d0a00")
+        .expect("decode ok");
+    assert_eq!(decoded, TEST_ENCODE_STR_WITH_NULL);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Hex, b"737472696e675f746f5f656e636f64650d0a00")
+            .expect("size"),
+        TEST_ENCODE_STR_WITH_NULL.len(),
+    );
+}
+
+#[test]
+fn hex_decode_mixed_case() {
+    let decoded = decode_to_bin(EncodingType::Hex, b"0123456789AaBbCcDdEeFf").expect("decode");
+    let encoded = encode_to_str(EncodingType::Hex, &decoded);
+    assert_eq!(encoded.bytes(), b"0123456789aabbccddeeff");
+}
+
+#[test]
+fn hex_decode_all_values() {
+    let mut all_values = Vec::with_capacity(256);
+    for i in 0..256 {
+        all_values.push(i as u8);
+    }
+    let encoded = encode_to_str(EncodingType::Hex, &all_values);
+    assert_eq!(encoded.size(), 512, "all values encoded size");
+    let decoded = decode_to_bin(EncodingType::Hex, encoded.bytes()).expect("decode");
+    assert_eq!(decoded, all_values, "all values decoded");
+}
+
+#[test]
+fn hex_decode_odd_length() {
+    let err = decode_to_bin(EncodingType::Hex, b"c").expect_err("odd length");
+    assert_eq!(err.message(), "hex size 1 is not evenly divisible by 2");
+}
+
+#[test]
+fn hex_decode_invalid_char() {
+    let err = decode_to_bin(EncodingType::Hex, b"hh").expect_err("invalid hex char");
+    assert_eq!(err.message(), "hex invalid character found at position 0");
+}
+
+// -------------------------------------------------------------------------------
+// String.from_time / cat_time / from_encode / cat_encode tests
+// -------------------------------------------------------------------------------
+
+#[test]
+fn string_from_time() {
+    // Epoch 0 = 1970-01-01 00:00:00 UTC
+    let s = String::from_time(b"%Y-%m-%d %H:%M:%S", 0, true);
+    assert_eq!(s.bytes(), b"1970-01-01 00:00:00");
+}
+
+#[test]
+fn string_cat_time() {
+    let mut s = String::from_bytes(b"prefix-");
+    s.cat_time(b"%Y%m%d-%H%M%S", 0, true);
+    assert_eq!(s.bytes(), b"prefix-19700101-000000");
+}
+
+#[test]
+fn string_from_encode_hex() {
+    let s = String::from_encode(EncodingType::Hex, b"abc");
+    assert_eq!(s.bytes(), b"616263");
+}
+
+#[test]
+fn string_cat_encode_base64() {
+    let mut s = String::from_bytes(b"b64:");
+    s.cat_encode(EncodingType::Base64, b"abc");
+    assert_eq!(s.bytes(), b"b64:YWJj");
+}
+
+#[test]
+fn string_from_encode_base64url() {
+    let s = String::from_encode(EncodingType::Base64Url, b"\0\x01\x02");
+    assert_eq!(s.bytes(), b"AAEC");
+}
+
+#[test]
+fn string_cat_time_epoch_seconds() {
+    let mut s = String::new();
+    s.cat_time(b"%s", 1578500295i64, true);
+    assert_eq!(s.bytes(), b"1578500295");
 }

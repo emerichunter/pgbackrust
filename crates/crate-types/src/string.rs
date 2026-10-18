@@ -19,12 +19,6 @@ fn check_size(size: usize) {
 /// Like the upstream object, the payload length (`used`) is tracked separately from any trailing
 /// terminator that [`String::z`] materializes, so requesting `z()` never changes [`String::size`].
 ///
-/// ## Known gaps (functions declared in `string.h` that need modules not yet ported)
-///
-/// - `strNewTime` / `strCatTime` — blocked until the time/date module is ported
-///   (`src/common/time.c`).
-/// - `strNewEncode` / `strCatEncode` — blocked until the full `src/common/encode` module is ported
-///   (only partial hex encoding exists in `encode.rs` today).
 #[derive(Debug)]
 pub struct String {
     /// Allocation; `data[..used]` is the payload, `data[used]` may hold a NUL terminator.
@@ -444,6 +438,38 @@ impl String {
         &self.data[end..self.used]
     }
 
+    /// Create a string from a timestamp, matching `strNewTimeP()` (`string.c:214-232`).
+    ///
+    /// Format uses `strftime`-style specifiers (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%%`).
+    /// Uses UTC only (see convert.rs docs for the rationale).
+    #[must_use]
+    pub fn from_time(format: &[u8], timestamp: i64, utc: bool) -> Self {
+        let mut buf = [0u8; 64];
+        let n = crate::cvt_time_to_z(format, timestamp, &mut buf, 64, utc);
+        Self::from_bytes(&buf[..n])
+    }
+
+    /// Append a timestamp, matching `strCatTimeP()` (`string.c:574-593`).
+    pub fn cat_time(&mut self, format: &[u8], timestamp: i64, utc: bool) -> &Self {
+        let mut buf = [0u8; 64];
+        let n = crate::cvt_time_to_z(format, timestamp, &mut buf, 64, utc);
+        self.cat_bytes(&buf[..n]);
+        self
+    }
+
+    /// Create a string from binary data encoded with the specified type, matching `strNewEncode()`.
+    #[must_use]
+    pub fn from_encode(_type: crate::EncodingType, source: &[u8]) -> Self {
+        crate::encode_to_str(_type, source)
+    }
+
+    /// Append encoded binary data, matching `strCatEncode()`.
+    pub fn cat_encode(&mut self, _type: crate::EncodingType, source: &[u8]) -> &Self {
+        let encoded = crate::encode_to_str(_type, source);
+        self.cat(&encoded);
+        self
+    }
+
     /// Return the path part of a string (everything before the last `/`, or empty).
     /// Mirrors `strPath()`.
     #[must_use]
@@ -591,6 +617,12 @@ impl Clone for String {
 impl std::cmp::PartialEq for String {
     fn eq(&self, other: &Self) -> bool {
         self.eq(other)
+    }
+}
+
+impl std::cmp::PartialEq<&[u8]> for String {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.eq_z(other)
     }
 }
 

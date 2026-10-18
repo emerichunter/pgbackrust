@@ -851,3 +851,137 @@ pub fn cvt_int64_to_zig_zag(value: i64) -> u64 {
 pub fn cvt_int64_from_zig_zag(value: u64) -> i64 {
     ((value >> 1) ^ (!(value & 1) + 1)) as i64
 }
+
+// ---------------------------------------------------------------------------
+// Time conversion (cvtTimeToZ)
+// ---------------------------------------------------------------------------
+
+/// Decompose epoch seconds into UTC date/time parts (pure arithmetic).
+fn epoch_to_parts_utc(epoch: i64) -> (i32, i32, i32, i32, i32, i32) {
+    let sec_per_day: i64 = 86400;
+    let mut days = epoch / sec_per_day;
+    let mut remaining = epoch % sec_per_day;
+
+    if remaining < 0 {
+        days -= 1;
+        remaining += sec_per_day;
+    }
+
+    let hour = (remaining / 3600) as i32;
+    let minute = ((remaining % 3600) / 60) as i32;
+    let second = (remaining % 60) as i32;
+
+    // Civil-from-days algorithm (Howard Hinnant)
+    let z = days + 719468i64;
+    let era = if z >= 0 {
+        z / 146097i64
+    } else {
+        (z - 146096i64) / 146097i64
+    };
+    let doe_usize = (z - (era * 146097i64)) as u64;
+    let yoe =
+        (doe_usize - doe_usize / 1460u64 + doe_usize / 36524u64 - doe_usize / 146096u64) / 365u64;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe_usize - (365u64 * yoe + yoe / 4u64 - yoe / 100u64);
+    let mp = (5u64 * doy + 2u64) / 153u64;
+    let day = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64) as i32;
+    let month_i = mp as i64 + if mp < 10u64 { 3i64 } else { -9i64 };
+    let month = month_i as i32;
+    let year = (if month <= 2 { y + 1 } else { y }) as i32;
+
+    (year, month, day, hour, minute, second)
+}
+
+/// Format a timestamp according to a strftime-style format string.
+///
+/// Supports `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%s` (epoch seconds), `%%`.
+/// Always uses UTC for now (local time not supported without FFI).
+/// Mirrors upstream `cvtTimeToZ()`.
+///
+/// Returns the number of bytes written to `buffer` (excluding the NUL terminator).
+///
+/// # Panics
+/// If the output would exceed `buffer_size` ("buffer overflow").
+pub fn cvt_time_to_z(
+    format: &[u8],
+    value: i64,
+    buffer: &mut [u8],
+    buffer_size: usize,
+    _utc: bool,
+) -> usize {
+    let (year, month, day, hour, minute, second) = epoch_to_parts_utc(value);
+
+    // Helper: format a zero-padded 2-digit number
+    fn fmt2(buf: &mut [u8], p: &mut usize, v: i32) {
+        buf[*p] = b'0' + (v / 10) as u8;
+        *p += 1;
+        buf[*p] = b'0' + (v % 10) as u8;
+        *p += 1;
+    }
+
+    let mut pos = 0;
+    let mut i = 0;
+
+    while i < format.len() {
+        if format[i] == b'%' && i + 1 < format.len() {
+            let spec = format[i + 1];
+            i += 2;
+
+            match spec {
+                b'Y' => {
+                    let year_str = format!("{}", year);
+                    let s = year_str.as_bytes();
+                    // Pad to 4 digits with leading zeros
+                    let ndigits = s.len();
+                    let padding = 4_usize.saturating_sub(ndigits);
+                    if pos + padding + ndigits >= buffer_size {
+                        panic!("buffer overflow");
+                    }
+                    for _ in 0..padding {
+                        buffer[pos] = b'0';
+                        pos += 1;
+                    }
+                    buffer[pos..pos + ndigits].copy_from_slice(s);
+                    pos += ndigits;
+                }
+                b'm' => fmt2(buffer, &mut pos, month),
+                b'd' => fmt2(buffer, &mut pos, day),
+                b'H' => fmt2(buffer, &mut pos, hour),
+                b'M' => fmt2(buffer, &mut pos, minute),
+                b'S' => fmt2(buffer, &mut pos, second),
+                b's' => {
+                    let val_str = format!("{}", value);
+                    let s = val_str.as_bytes();
+                    if pos + s.len() >= buffer_size {
+                        panic!("buffer overflow");
+                    }
+                    buffer[pos..pos + s.len()].copy_from_slice(s);
+                    pos += s.len();
+                }
+                b'%' => {
+                    buffer[pos] = b'%';
+                    pos += 1;
+                }
+                _ => {
+                    buffer[pos] = b'%';
+                    pos += 1;
+                    buffer[pos] = spec;
+                    pos += 1;
+                }
+            }
+        } else {
+            if pos >= buffer_size {
+                panic!("buffer overflow");
+            }
+            buffer[pos] = format[i];
+            pos += 1;
+            i += 1;
+        }
+    }
+
+    if pos >= buffer_size {
+        panic!("buffer overflow");
+    }
+    buffer[pos] = 0;
+    pos
+}
