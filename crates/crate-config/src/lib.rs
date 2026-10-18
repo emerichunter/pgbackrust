@@ -36,7 +36,8 @@
     clippy::enum_glob_use,
     clippy::module_name_repetitions,
     clippy::similar_names,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::large_const_arrays
 )]
 
 // Include generated code — this defines ConfigCommand, ConfigOption, ConfigOptionType,
@@ -45,6 +46,7 @@ include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
 pub mod ini;
 pub mod options;
+pub mod parse;
 
 // ---------------------------------------------------------------------------
 // Lookup function — cfg_parse_option_name

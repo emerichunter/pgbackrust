@@ -539,6 +539,70 @@ fn main() {
     )
     .unwrap();
 
+    // Command roles
+    writeln!(out, "/// Total number of command roles.").unwrap();
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "pub const CFG_COMMAND_ROLE_TOTAL: usize = 4;\n").unwrap();
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
+    writeln!(out, "pub enum ConfigCommandRole {{").unwrap();
+    writeln!(out, "    Main = 0,").unwrap();
+    writeln!(out, "    Async = 1,").unwrap();
+    writeln!(out, "    Local = 2,").unwrap();
+    writeln!(out, "    Remote = 3,").unwrap();
+    writeln!(out, "}}\n").unwrap();
+    writeln!(out, "impl std::fmt::Display for ConfigCommandRole {{").unwrap();
+    writeln!(
+        out,
+        "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{"
+    )
+    .unwrap();
+    writeln!(out, "        match self {{").unwrap();
+    writeln!(out, "            Self::Main => Ok(()),").unwrap();
+    writeln!(out, "            Self::Async => write!(f, \"async\"),").unwrap();
+    writeln!(out, "            Self::Local => write!(f, \"local\"),").unwrap();
+    writeln!(out, "            Self::Remote => write!(f, \"remote\"),").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}\n").unwrap();
+
+    // Option groups
+    writeln!(out, "/// Total number of option groups.").unwrap();
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "pub const CFG_OPTION_GROUP_TOTAL: usize = 2;\n").unwrap();
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
+    writeln!(out, "pub enum ConfigOptionGroup {{").unwrap();
+    writeln!(out, "    Pg = 0,").unwrap();
+    writeln!(out, "    Repo = 1,").unwrap();
+    writeln!(out, "}}\n").unwrap();
+
+    // Section enum
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
+    writeln!(out, "pub enum ConfigSection {{").unwrap();
+    writeln!(out, "    CommandLine = 0,").unwrap();
+    writeln!(out, "    Global = 1,").unwrap();
+    writeln!(out, "    Stanza = 2,").unwrap();
+    writeln!(out, "}}\n").unwrap();
+
+    // Option group names
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(
+        out,
+        "pub const OPTION_GROUP_NAMES: [&str; 2] = [\"pg\", \"repo\"];\n"
+    )
+    .unwrap();
+
+    // Max option key index
+    writeln!(
+        out,
+        "/// Maximum key index for indexed options (e.g. pg256-path)."
+    )
+    .unwrap();
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(out, "pub const CFG_OPTION_KEY_MAX: usize = 256;\n").unwrap();
+
     writeln!(out, "#[allow(missing_docs)]").unwrap();
     writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
     writeln!(out, "pub enum ConfigOptionType {{").unwrap();
@@ -629,6 +693,18 @@ fn main() {
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 
+    // Index → command variant lookup
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(
+        out,
+        "pub static COMMAND_BY_IDX: [ConfigCommand; CFG_COMMAND_TOTAL] = ["
+    )
+    .unwrap();
+    for name in &command_names {
+        writeln!(out, "    ConfigCommand::{},", to_enum_ident(name)).unwrap();
+    }
+    writeln!(out, "];\n").unwrap();
+
     writeln!(out, "#[allow(missing_docs)]").unwrap();
     writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]").unwrap();
     writeln!(out, "pub struct OptionMeta {{").unwrap();
@@ -642,6 +718,16 @@ fn main() {
     writeln!(out, "    pub deprecated: bool,").unwrap();
     writeln!(out, "    pub internal: bool,").unwrap();
     writeln!(out, "    pub secure: bool,").unwrap();
+    writeln!(
+        out,
+        "    /// Group name, if this option is in a group (e.g. \"pg\", \"repo\")."
+    )
+    .unwrap();
+    writeln!(out, "    pub group: Option<&'static str>,").unwrap();
+    writeln!(out, "    /// Section: command-line, global, or stanza.").unwrap();
+    writeln!(out, "    pub section: ConfigSection,").unwrap();
+    writeln!(out, "    /// Is the option in beta?").unwrap();
+    writeln!(out, "    pub beta: bool,").unwrap();
     writeln!(out, "}}\n").unwrap();
 
     writeln!(out, "#[allow(missing_docs)]").unwrap();
@@ -661,11 +747,34 @@ fn main() {
         let reset = hash_get_bool(opt_yaml, "reset").unwrap_or(false);
         let internal = hash_get_bool(opt_yaml, "internal").unwrap_or(false);
         let secure = hash_get_bool(opt_yaml, "secure").unwrap_or(false);
+        let group = hash_get_str(opt_yaml, "group");
+        let group_str = match group.as_deref() {
+            Some("pg") | Some("repo") => format!("Some(\"{}\")", group.unwrap()),
+            _ => "None".to_string(),
+        };
+        let section_str = match hash_get_str(opt_yaml, "section").as_deref() {
+            Some("global") => "ConfigSection::Global",
+            Some("stanza") => "ConfigSection::Stanza",
+            _ => "ConfigSection::CommandLine",
+        };
+        let beta = hash_get_bool(opt_yaml, "beta").unwrap_or(false);
         writeln!(
             out,
-            "    OptionMeta {{ name: \"{name}\", opt_type: {type_str}, default_value: {default_str}, min: {min_str}, max: {max_str}, negate: {negate}, reset: {reset}, deprecated: false, internal: {internal}, secure: {secure} }},"
+            "    OptionMeta {{ name: \"{name}\", opt_type: {type_str}, default_value: {default_str}, min: {min_str}, max: {max_str}, negate: {negate}, reset: {reset}, deprecated: false, internal: {internal}, secure: {secure}, group: {group_str}, section: {section_str}, beta: {beta} }},"
         )
         .unwrap();
+    }
+    writeln!(out, "];\n").unwrap();
+
+    // Index → variant lookup table: [ConfigOption; CFG_OPTION_TOTAL]
+    writeln!(out, "#[allow(missing_docs)]").unwrap();
+    writeln!(
+        out,
+        "pub static OPTION_BY_IDX: [ConfigOption; CFG_OPTION_TOTAL] = ["
+    )
+    .unwrap();
+    for name in &option_names {
+        writeln!(out, "    ConfigOption::{},", to_enum_ident(name)).unwrap();
     }
     writeln!(out, "];\n").unwrap();
 
