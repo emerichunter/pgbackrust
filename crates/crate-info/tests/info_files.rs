@@ -1,5 +1,11 @@
 //! Tests for crate-info.
-#![allow(clippy::bool_assert_comparison, clippy::len_zero, clippy::unnecessary_unwrap, clippy::needless_range_loop, clippy::manual_find)]
+#![allow(
+    clippy::bool_assert_comparison,
+    clippy::len_zero,
+    clippy::unnecessary_unwrap,
+    clippy::needless_range_loop,
+    clippy::manual_find
+)]
 
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};
 use crate_info::info_backup::{BackupType, InfoBackup};

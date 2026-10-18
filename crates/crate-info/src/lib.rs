@@ -1,5 +1,13 @@
 //! PgBackRust port of pgBackRest `src/info/`.
-#![allow(missing_docs, missing_debug_implementations, clippy::needless_range_loop, clippy::manual_find, clippy::len_zero, clippy::unnecessary_unwrap, clippy::if_same_then_else)]
+#![allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::needless_range_loop,
+    clippy::manual_find,
+    clippy::len_zero,
+    clippy::unnecessary_unwrap,
+    clippy::if_same_then_else
+)]
 //!
 //! Three modules handling the repository info files:
 //!

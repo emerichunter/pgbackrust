@@ -1,5 +1,12 @@
 //! InfoPg — PostgreSQL version, system id, and control data.
-#![allow(missing_docs, missing_debug_implementations, clippy::needless_range_loop, clippy::manual_find, clippy::len_zero, clippy::if_same_then_else)]
+#![allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::needless_range_loop,
+    clippy::manual_find,
+    clippy::len_zero,
+    clippy::if_same_then_else
+)]
 
 use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};

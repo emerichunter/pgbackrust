@@ -1,5 +1,12 @@
 //! InfoBackup — the `backup.info` file: the list of backups with labels, types, sizes.
-#![allow(missing_docs, missing_debug_implementations, clippy::needless_range_loop, clippy::manual_find, clippy::len_zero, clippy::if_same_then_else)]
+#![allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::needless_range_loop,
+    clippy::manual_find,
+    clippy::len_zero,
+    clippy::if_same_then_else
+)]
 
 use crate_error::{Error, Result, error_type};
 use crate_types::String;
