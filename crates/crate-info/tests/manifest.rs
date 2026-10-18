@@ -6,7 +6,7 @@
     clippy::needless_range_loop,
     clippy::manual_find,
     clippy::useless_format,
-    clippy::bool_comparison,
+    clippy::bool_comparison
 )]
 
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};

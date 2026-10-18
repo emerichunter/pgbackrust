@@ -11,7 +11,7 @@
     clippy::manual_range_contains,
     clippy::vec_init_then_push,
     clippy::unnecessary_cast,
-    clippy::needless_borrow,
+    clippy::needless_borrow
 )]
 
 use crate_error::Result;
