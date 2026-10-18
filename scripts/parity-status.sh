@@ -44,6 +44,13 @@ PYEOF
     esac
     path="$UPSTREAM/$src"
     [ -f "$path" ] || { echo "skip: $src not found"; continue; }
+    # A .c file declares its interface in the sibling header, and C signatures there are split
+    # across two lines (FN_EXTERN void\ncfgParse(...)), which the extractor below cannot see.
+    # Measure the header when there is one; fall back to the .c for header-less modules.
+    if [ "${src%%.c}" != "$src" ]; then
+        hdr="${path%%.c}.h"
+        [ -f "$hdr" ] && path="$hdr"
+    fi
     module="$(basename "$src" | sed -E 's/\.(c|h)$//')"
     total=0
     missing=()
