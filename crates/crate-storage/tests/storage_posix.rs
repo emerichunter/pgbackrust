@@ -7,16 +7,21 @@
 
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
-    FileType, InfoLevel, Storage, WriteOptions,
-    MODE_FILE_DEFAULT, MODE_PATH_DEFAULT,
+    FileType, InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, WriteOptions,
 };
 
 fn make_opts() -> WriteOptions {
     WriteOptions {
-        mode_file: MODE_FILE_DEFAULT, mode_path: MODE_PATH_DEFAULT,
-        create_path: true, sync_file: false, sync_path: false,
-        atomic: false, truncate: true,
-        user: None, group: None, time_modified: 0,
+        mode_file: MODE_FILE_DEFAULT,
+        mode_path: MODE_PATH_DEFAULT,
+        create_path: true,
+        sync_file: false,
+        sync_path: false,
+        atomic: false,
+        truncate: true,
+        user: None,
+        group: None,
+        time_modified: 0,
     }
 }
 
@@ -31,7 +36,10 @@ fn ok<T>(r: std::result::Result<T, crate_error::Error>) -> T {
 fn new_storage(prefix: &str) -> (PosixStorage, String) {
     let d = dir(prefix);
     let _ = std::fs::create_dir_all(&d);
-    (PosixStorage::new(&d, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true), d)
+    (
+        PosixStorage::new(&d, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true),
+        d,
+    )
 }
 
 fn cleanup(d: &str) {
