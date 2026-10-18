@@ -21,6 +21,27 @@ fi
 total_all=0
 missing_all=0
 for src in "$@"; do
+    # A YAML source is a declaration, not a header: the surface is the number of options it
+    # declares, compared against the generated Rust table. Same principle, different artefact.
+    case "$src" in
+      *.yaml)
+        declared="$(python3 - "$UPSTREAM/$src" <<'PYEOF'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+print(len(d.get("option", {})))
+PYEOF
+)"
+        built="$(grep -c 'OptionDef {' crates/crate-config/src/options.rs 2>/dev/null || echo 0)"
+        printf '%-52s %3d/%-3d options in table' "$src" "$built" "$declared"
+        if [ "${built:-0}" -lt "${declared:-0}" ]; then
+            printf '  MISSING: %d options\n' "$((declared - built))"
+            total_all=$((total_all + declared)); missing_all=$((missing_all + declared - built))
+        else
+            printf '  complete\n'
+            total_all=$((total_all + declared))
+        fi
+        continue ;;
+    esac
     path="$UPSTREAM/$src"
     [ -f "$path" ] || { echo "skip: $src not found"; continue; }
     module="$(basename "$src" | sed -E 's/\.(c|h)$//')"

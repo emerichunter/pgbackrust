@@ -15,6 +15,19 @@ set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO" || exit 2
 export PATH="/root/.cargo/bin:$PATH"
+
+# --fast: the between-steps check. Format, compile, surface. Seconds, not minutes. The full check
+# (clippy + the whole suite) is for the moment before committing, because running it after every
+# edit spends the step budget on verification instead of on code.
+FAST=0
+_args=()
+for a in "$@"; do
+  case "$a" in
+    --fast) FAST=1 ;;
+    *) _args+=("$a") ;;
+  esac
+done
+set -- ${_args[@]+"${_args[@]}"}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/.hermes/cache/scratch/pgbr-verify}"
 
 fail=0
@@ -28,15 +41,32 @@ else
     note "cargo fmt" "run: cargo fmt"
 fi
 
+# 1b. Compile (fast mode only; clippy below compiles anyway)
+if [ "$FAST" -eq 1 ]; then
+    if cargo check --workspace --all-targets >/dev/null 2>&1; then
+        ok "cargo check" "clean"
+    else
+        note "cargo check" "does not compile"
+    fi
+fi
+
 # 2. Lints
-clip="$(cargo clippy --workspace --all-targets 2>&1)"
-bad="$(printf '%s' "$clip" | grep -cE '^(error|warning)(\[|:)')"
-if [ "$bad" -eq 0 ]; then ok "clippy" "0 diagnostics"; else
-    note "clippy" "$bad diagnostics"
-    printf '%s\n' "$clip" | grep -E '^(error|warning)' -A3 | head -30
+if [ "$FAST" -eq 0 ]; then
+    clip="$(cargo clippy --workspace --all-targets 2>&1)"
+    bad="$(printf '%s' "$clip" | grep -cE '^(error|warning)(\[|:)')"
+    if [ "$bad" -eq 0 ]; then ok "clippy" "0 diagnostics"; else
+        note "clippy" "$bad diagnostics"
+        printf '%s\n' "$clip" | grep -E '^(error|warning)' -A3 | head -30
+    fi
+else
+    ok "clippy" "skipped (--fast)"
 fi
 
 # 3. Tests
+if [ "$FAST" -eq 1 ]; then
+    ok "tests" "skipped (--fast)"
+    t=""
+else
 t="$(cargo test --workspace 2>&1)"
 if printf '%s' "$t" | grep -q 'test result: FAILED'; then
     note "tests" "failures"
@@ -46,6 +76,7 @@ else
     ignored="$(printf '%s' "$t" | grep -oE '[0-9]+ ignored' | awk '{s+=$1} END {print s+0}')"
     if [ "${ignored:-0}" -gt 0 ]; then note "tests" "$ignored ignored; the gate rejects ignored tests"
     else ok "tests" "$passed passed"; fi
+fi
 fi
 
 # 4. Ported surface
