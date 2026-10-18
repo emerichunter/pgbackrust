@@ -211,6 +211,10 @@ and positive controls (`gate-parity-test.sh`) for the surface check itself.
 - **A green suite is not delivery.** Every false acceptance in this project's history had passing
   tests.
 - **Give the agent the measurement.** The difference between 7/33 and 31/33 was a list of names.
+- **Never run cargo against the gate's target directory while a round or gate is running.** Two
+  concurrent `cargo test --workspace` runs on `pgbr-verify` left the gate with no test output at
+  all, which it then reported as "the test count collapsed to 0". Use a separate
+  `CARGO_TARGET_DIR` for ad-hoc work, and let the gate hold its own `flock`.
 
 ## 11. What this harness does not do
 
