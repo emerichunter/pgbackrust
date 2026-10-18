@@ -7,18 +7,22 @@ and how to regenerate anything derived from it.
 ## Where it is
 
 ```
-/root/.hermes/cache/scratch/pgbackrest-build/bld/src/pgbackrest
+/root/.hermes/tools/oracle-build/src/pgbackrest
 /root/.hermes/tools/pgbackrest-oracle -> that path (symlink)
 ```
 
 Version: `pgBackRest 2.60.0dev`, built from the read-only mirror at `/root/pgbackrest`
 (commit `4c65010e7`). `/root/pgbackrest` itself is never built in place and never modified.
 
+**The build lives outside `~/.hermes/cache/scratch` on purpose.** It was there once, and the
+scratch pruner removed entries idle for 24 hours — which silently deleted the oracle and left a
+dangling symlink. Anything T0 or T1 depends on must not live in a directory that cleans itself.
+
 ## Why it is not installed system-wide
 
 It is a development snapshot taken to produce golden artifacts. Installing it would put a
 `pgbackrest` on `PATH` that could be mistaken for a release build, and the repo forbids modifying
-the upstream tree, so the build lives in a scratch copy.
+the upstream tree, so the build lives outside it.
 
 ## How it was built
 
@@ -27,11 +31,12 @@ The upstream tree uses meson, and it ships a source directory literally named `b
 ninja finds no `build.ninja`:
 
 ```bash
-cp -a /root/pgbackrest /root/.hermes/cache/scratch/pgbackrest-build
-cd /root/.hermes/cache/scratch/pgbackrest-build
-meson setup bld --buildtype=release
-ninja -C bld
+meson setup /root/.hermes/tools/oracle-build /root/pgbackrest -Dbuildtype=debugoptimized
+ninja -C /root/.hermes/tools/oracle-build
+ln -sfn /root/.hermes/tools/oracle-build/src/pgbackrest /root/.hermes/tools/pgbackrest-oracle
 ```
+
+Out-of-tree: meson writes nothing into `/root/pgbackrest`.
 
 Build dependencies that had to be installed: `libbz2-dev libssl-dev libxml2-dev zlib1g-dev
 liblz4-dev libzstd-dev libyaml-dev libpq-dev cmake` plus `meson`, `ninja` and PyYAML in the
