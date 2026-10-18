@@ -55,8 +55,8 @@ Upstream reference: /root/pgbackrest.
 ## Storage drivers
 
 | Driver | C source | Crate | Status |
-|---|---|---|---|
-| posix | src/storage/posix | crate-storage-posix | not-started |
+|---|---|---|---|---|
+| posix | src/storage/posix | crate-storage | ported (round 7e. Storage trait + PosixStorage over std::fs. 11 tests) |
 | remote (protocol proxy) | src/storage/remote | crate-storage-remote | not-started |
 | s3 | src/storage/s3 | crate-storage-s3 | not-started |
 | gcs | src/storage/gcs | crate-storage-gcs | not-started |
@@ -81,6 +81,7 @@ Upstream reference: /root/pgbackrest.
 | Manifest | src/info/manifest | crate-manifest | not-started |
 | Info files | src/info | crate-info | not-started |
 | Logging + stack traces | src/common/log.c src/common/stackTrace.c | crate-log | ported (round 1. byte-exact format. 12 tests) |
+| Storage interface + helpers | src/storage/storage.c src/storage/helper.c | crate-storage | ported (round 7e. Storage trait, helper wrappers, PosixStorage backend over std::fs. 11 tests) |
 | Protocol client/server | src/protocol | crate-protocol | not-started |
 | Parallel jobs | src/protocol/parallel* | crate-protocol | not-started |
 
@@ -88,7 +89,7 @@ Upstream reference: /root/pgbackrest.
 
 1. crate-error + crate-log + crate-types + pack (foundation)
 2. crate-config (codegen from upstream yaml)
-3. crate-storage-posix + crate-io + compression filters
+3. crate-storage + crate-io + compression filters
 4. crate-manifest + crate-info (read ALL versions first. write current)
 5. stanza lifecycle + check (first real commands)
 6. archive-push/get (async queue)
