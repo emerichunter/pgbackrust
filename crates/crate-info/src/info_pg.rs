@@ -225,6 +225,33 @@ impl InfoPg {
     }
 }
 
+/// Byte-oriented equivalent of C `infoPgNewLoad`.
+///
+/// The C signature takes an `IoRead` and a cipher spec, because it streams the file through the
+/// shared info loader in `info.c`. That loader is not ported yet, so this takes the bytes a reader
+/// would have produced and returns the format and version the C function keeps internally.
+///
+/// Behaviour is identical where it matters and is validated here rather than left to the caller:
+/// history must exist, a current id must be present, and that id must appear in the history. All
+/// three errors carry upstream's text, exactly.
+///
+/// # Errors
+///
+/// `FormatError` if the file is not valid INI, if `db:history` is missing, if `db.id` is missing,
+/// or if the current id does not appear in the history.
+pub fn info_pg_new_load(bytes: &[u8], pg_type: InfoPgType) -> Result<(InfoPg, u32, String)> {
+    let (sections, format, version) = parse_info_bytes(bytes)?;
+    let info_pg = InfoPg::new_load_to_sections(&sections, pg_type)?;
+    Ok((info_pg, format, version))
+}
+
+/// Byte-oriented equivalent of C `infoPgSave`, returning the file contents instead of writing them
+/// through an `IoWrite`. Same sections, same order, same checksum, same format and version fields.
+#[must_use]
+pub fn info_pg_save(info: &InfoPg, pg_type: InfoPgType, format: u32, version: &String) -> String {
+    info.save_to_bytes(pg_type, format, version)
+}
+
 fn find_byte(bytes: &[u8], needle: u8) -> i32 {
     for i in 0..bytes.len() {
         if bytes[i] == needle {
