@@ -1,0 +1,2 @@
+# Commit hashes whose dependency changes (Cargo.toml/lock) were explicitly approved by the user.
+# The gate reads this file; nothing else may. Add a hash only after the user says yes in writing.

@@ -1,0 +1,5 @@
+# FN_EXTERN functions from a round's upstream headers that are deliberately not ported 1:1.
+# Format:  CFunctionName | reason
+# Every line must carry a reason. An exception with an empty reason is a lie with a format.
+iniValid | C cursor API (drives iniValueNext to EOF). Replaced by Rust iteration in ini_parse; the INI bytes and every error text are reproduced (tests: loose_errors, strict_errors). No artifact depends on the internal API. Flagged for the compatibility contract.
+iniValueNext | C cursor API returning reused IniValue members. Replaced by Rust iteration over parsed entries; same parsed values and same error ordering. See iniValid.

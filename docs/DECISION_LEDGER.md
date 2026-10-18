@@ -51,10 +51,12 @@ That is achievable and defensible. "Zero C" is a slogan that dies at the first h
 `std` cannot express: `flock`, `utimensat`, `fchmod`, `fchown`, `fgetxattr`/`fsetxattr`,
 `sync_file_range`, `posix_fadvise`, `O_DIRECT`, `statx`. pgBackRest uses most of these.
 
-**Option A — `rustix` (recommended).** Pure Rust syscalls with a safe API. Covers `flock`,
-`fchmod`, `fchown`, `utimensat`/`futimens`, the xattr family, `fadvise`, `O_DIRECT` flags, on the
-Linux raw-syscall backend. No C compiled. Costs roughly four to six transitive crates
-(`rustix`, `linux-raw-sys`, `errno`, `bitflags`, `libc` already present).
+**Option A — `rustix` (APPROVED, user decision 2026-10-18).** Pure Rust syscalls with a safe API.
+Covers `flock`, `fchmod`, `fchown`, `utimensat`/`futimens`, the xattr family, `fadvise`,
+`O_DIRECT` flags, on the Linux raw-syscall backend. No C compiled. Costs roughly four to six
+transitive crates (`rustix`, `linux-raw-sys`, `errno`, `bitflags`, `libc` already present).
+Confined to `crate-system::os` behind a safe interface, so no other module carries `unsafe` or
+platform branches. Recorded in AGENTS.md section 3.
 
 - Parity: **full** for the file layer.
 - C: none added.
@@ -79,8 +81,8 @@ in the graph), maps one-to-one onto the C, and gives exact behaviour including t
 - Verdict: **rejected**. This is the option that looks cleanest and quietly produces a backup tool
   that cannot be trusted.
 
-**Recommendation: rustix**, in one crate (`crate-os` or inside `crate-system`) exposing a safe
-interface, so the rest of the workspace stays free of both `unsafe` and platform branching.
+**Decision: rustix**, in one module (`crate-system::os`) exposing a safe interface, so the rest of
+the workspace stays free of both `unsafe` and platform branching.
 
 ### D2. TLS — needed at the protocol round, not before
 

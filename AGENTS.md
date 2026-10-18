@@ -107,6 +107,18 @@ synchronous and this is a deliberate match).
   compatibility (EVP_BytesToKey, the `Salted__` framing, the cipher spec pack format, the
   hash type ids) stay our own code and are tested against the real `openssl` CLI. Every other
   crate keeps the zero-dependency rule.
+- **POSIX syscall layer.** `std` cannot express `flock`, `utimensat`, `fchmod`, `fchown`, `fgetxattr`,
+  `fadvise`, `O_DIRECT` or `statx`, all of which upstream uses and some of which are correctness
+  requirements, not performance niceties. Restored mtimes drift without `utimensat`, and concurrent
+  backup safety differs without `flock`.
+  **Approved dependency exception (user-approved 2026-10-18).** The layer is `rustix` (version
+  1.1.5 at approval, pure Rust, raw syscalls on Linux, no C compiled). It is confined to one module
+  (`crate-system::os`) exposing a safe interface, so the rest of the workspace keeps `unsafe_code =
+  forbid` and stays free of platform branching. Scope is strictly the syscalls `std` does not
+  provide. Anything expressible in `std` must use `std`. Rejected alternatives, for the record:
+  `libc` with `unsafe` at call sites (correct but breaks the unsafe rule and puts hand-written FFI
+  in the path that handles untrusted filenames), and `std`-only (silently drops `flock`, mtime
+  preservation, `O_DIRECT` and ownership, which is a parity break dressed as purity).
 - **No .c.inc emulation.** Upstream uses .c.inc include-twice files. Rust expresses this
   with generics and modules. Do not copy the pattern.
 - **No memContext emulation.** Upstream manual memory trees become scoped lifetimes and
