@@ -73,6 +73,15 @@ synchronous and this is a deliberate match).
 - **Types.** Rust std types everywhere. serde for JSON/XML serialization of info files.
   Custom pack codec crate for protocol wire format. The pack format must stay a faithful
   reimplementation (no serde shortcut that changes bytes).
+  **Approved dependency exception (user-approved 2026-10-18).** XML output *and* the S3/Azure
+  storage backends use `src/common/type/xml.c`, so XML is a wire protocol (parsing untrusted
+  remote responses, with namespaces), not just `info --output=xml`. The crate is `quick-xml`
+  (pure Rust, reader and writer). Rationale: hand-rolling a parser for untrusted input is a
+  security liability, libxml2 would add a C dependency for the surface we understand least, and
+  quick-xml is pure Rust with no unsafe of its own. The compatibility surfaces stay our own code:
+  the element and attribute names, ordering, and whitespace pgBackRest emits.
+  **This supersedes the earlier "serde for XML" note** — no serde in this crate; the bytes are
+  ours.
 - **Config.** Declarative schema ported from upstream build/config.yaml. Codegen at
   build time. Option names. defaults. dependencies. groups. validation. identical.
 - **Compression.** IO filter trait matching upstream filter chains. gz. bz2. lz4. zstd.
@@ -109,7 +118,8 @@ synchronous and this is a deliberate match).
 2. Unit tests in the crate (Rust-native. not C translations where avoidable)
 3. Golden parity test passes against real upstream binary output (both directions)
 4. Compatibility round-trip passes: old artifact -> PgBackRust and PgBackRust artifact -> upstream
-5. Baseline benchmark recorded and not regressed
+5. Baseline benchmark recorded and not regressed (see section 9 — the full matrix, not a
+   single number)
 6. FEATURE_PARITY.md status updated
 7. Commit message follows the convention (see section 6)
 
@@ -181,7 +191,69 @@ The user approves.
 - Sync state: .upstream/state.json. Sync reports: .upstream/reports/
 - Current upstream tip to match: read .upstream/state.json
 
-## 9. Anti-patterns (never)
+## 9. Performance and compression benchmark matrix (mandatory)
+
+Performance is a feature (R6), and "it feels fast" is not a measurement. Every command that
+becomes runnable end to end must be benchmarked against the real pgBackRest binary on the same
+machine, the same dataset and the same options, and the numbers are committed.
+
+Four measurement axes. Every one of them is required — a command with only the first is not
+measured, it is sampled.
+
+### 9.1 Out-of-the-box performance
+
+pgBackRest vs PgBackRust with **default options**, nothing tuned: wall clock, throughput (MB/s or
+WAL segments/min), peak RSS, CPU time, and for restore the wall clock to usable. This is the number
+users actually get on day one.
+
+### 9.2 Compression at default settings, per algorithm
+
+For **gz, bz2, lz4 and zst**, each at its upstream default level (6, 9, 1, 3): elapsed time, CPU
+time, repository size, and compression ratio (raw bytes ÷ stored bytes). Record all four
+algorithms even if one is obviously slower — the point is the shape of the trade-off, and a future
+default change must have data behind it.
+
+Also record the **uncompressed** run as the baseline every ratio is computed against.
+
+### 9.3 Maximum compression, per algorithm
+
+The same four algorithms at their maximum level (gz 9, bz2 9, lz4 12, zst 22): elapsed time,
+repository size and ratio, plus the **delta versus the default level** — the cost of the last few
+percent, stated explicitly.
+
+### 9.4 Per-artifact compression coverage
+
+Which artifacts are actually compressed, measured separately so the aggregate hides nothing:
+
+- full backup (block incremental on and off — they behave differently)
+- differential and incremental backups
+- WAL segments
+- backup manifests and info files
+- restore path (decompression cost on the way back out)
+
+For each: size with compression, size without, time with and without. An artifact that is
+compressed in pgBackRest but not in PgBackRust is a compatibility and space bug, and only a
+per-artifact measurement finds it.
+
+### 9.5 How to record a run
+
+Every recorded run states: pgBackRest version and commit, PgBackRust commit, CPU model and count,
+RAM, disk type and filesystem, dataset generator and size, the exact command line, and repetitions
+(at least 3 runs; report median and spread). Results live in `docs/BENCHMARKS.md` with the date and
+the commit they belong to. Comparing numbers taken on different machines or datasets is forbidden —
+regenerate rather than guess.
+
+### 9.6 When this must be run
+
+- Whenever a command becomes runnable end to end
+- Whenever compression, crypto or IO code changes
+- Before any release
+- On demand when an upstream sync touches a ported performance-sensitive module
+
+Regressions above 5% against the recorded baseline block the change unless the user approves them
+explicitly.
+
+## 10. Anti-patterns (never)
 
 - Copying C code into Rust line by line. Translate intent. not text.
 - Importing C files with bindgen as a shortcut. Clean reimplementation only.
