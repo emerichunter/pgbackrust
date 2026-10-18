@@ -44,7 +44,10 @@
 // OptionMeta, OPTION_META, OPTION_MAP, and constants inline.
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
+pub mod config;
+pub mod exec;
 pub mod ini;
+pub mod load;
 pub mod options;
 pub mod parse;
 
@@ -89,34 +92,6 @@ pub fn cfg_parse_option_name(name: &str) -> Option<CfgParseOptionResult> {
             reset,
             deprecated,
         })
-}
-
-// ---------------------------------------------------------------------------
-// Config struct (placeholder — not yet loaded)
-// ---------------------------------------------------------------------------
-
-/// A holder for a loaded pgBackRest configuration.
-///
-/// Currently this struct exists only as a type placeholder. Config parsing and
-/// loading are TASK B.
-#[derive(Debug, Clone)]
-pub struct Config {
-    /// The current command for this configuration.
-    command: ConfigCommand,
-}
-
-impl Config {
-    /// Create a new configuration placeholder.
-    #[must_use]
-    pub fn new(command: ConfigCommand) -> Self {
-        Self { command }
-    }
-
-    /// Return the current command.
-    #[must_use]
-    pub fn command(&self) -> ConfigCommand {
-        self.command
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -301,14 +276,6 @@ mod tests {
                 "lookup table should contain '{name}'"
             );
         }
-    }
-
-    /// The Config struct placeholder works.
-    #[test]
-    fn test_config_struct() {
-        let cfg = Config::new(ConfigCommand::Backup);
-        assert_eq!(cfg.command(), ConfigCommand::Backup);
-        assert_eq!(cfg.command().to_string(), "backup");
     }
 
     /// cfg_parse_option_name rejects prefix-only strings (exact match required).
