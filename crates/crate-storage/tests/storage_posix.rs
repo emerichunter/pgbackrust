@@ -1,8 +1,3 @@
-#![allow(clippy::ok_expect)]
-#![allow(clippy::manual_flatten)]
-#![allow(clippy::bool_compare)]
-#![allow(clippy::zero_comparison)]
-
 //! Tests for the POSIX storage backend.
 
 use crate_storage::posix::PosixStorage;
@@ -30,7 +25,7 @@ fn dir(prefix: &str) -> String {
 }
 
 fn ok<T>(r: std::result::Result<T, crate_error::Error>) -> T {
-    r.ok().expect("Ok")
+    r.expect("Ok")
 }
 
 fn new_storage(prefix: &str) -> (PosixStorage, String) {
@@ -46,13 +41,11 @@ fn cleanup(d: &str) {
     let p = std::path::Path::new(d);
     if p.exists() {
         if let Ok(dir) = std::fs::read_dir(p) {
-            for entry_result in dir {
-                if let Ok(entry) = entry_result {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name != "." && name != ".." {
-                        let child = format!("{}/{}", d, name);
-                        let _ = std::fs::remove_file(child);
-                    }
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name != "." && name != ".." {
+                    let child = format!("{}/{}", d, name);
+                    let _ = std::fs::remove_file(child);
                 }
             }
         }
