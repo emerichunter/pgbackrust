@@ -505,6 +505,12 @@ pub fn cfg_load(arg_list: &[String]) {
     // Initialize option storage
     init_default_options(&mut config);
 
+    // Publish the config before anything reads it. Upstream does this inside cfgParse (parse.c:2896);
+    // here parsing is pure and returns a value, so the initialisation belongs at the end of the load
+    // step. Without it every cfgOption* call panics with "cfg_init not called" — which is exactly
+    // what the first run of the binary did. Clone because the loader keeps mutating its own copy.
+    cfg_init(config.clone());
+
     // Init dry-run storage helper (stub)
     // storageHelperDryRunInit(cfgOptionValid(cfgOptDryRun) && cfgOptionBool(cfgOptDryRun));
 
