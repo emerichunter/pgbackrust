@@ -50,6 +50,7 @@ pub mod ini;
 pub mod load;
 pub mod options;
 pub mod parse;
+pub mod parse_config;
 
 // ---------------------------------------------------------------------------
 // Lookup function — cfg_parse_option_name

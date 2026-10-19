@@ -8,6 +8,7 @@
     clippy::similar_names,
     clippy::cast_possible_truncation,
     clippy::must_use_candidate,
+    clippy::needless_range_loop,
     missing_docs,
     dead_code
 )]
@@ -218,11 +219,27 @@ fn init_parse_data() -> ParseData {
         command_role_valid_bitmask[i] = mask;
     }
 
-    for (i, opt) in OPTIONS.iter().enumerate() {
-        if i >= n_opt {
-            break;
+    // Build the raw command string per option (indexed by ConfigOption discriminant). The
+    // upstream codegen expands `command:`/`+inherit:`/`+role:`/`-command:` at build time; the
+    // Rust tables keep the raw declaration, so resolve them here.
+    let mut option_cmd_strs: [&str; CFG_OPTION_TOTAL] = [""; CFG_OPTION_TOTAL];
+    for opt in OPTIONS.iter() {
+        if let Ok(pos) = name_to_idx.binary_search_by_key(&opt.name, |(n, _)| *n) {
+            let oidx = name_to_idx[pos].1;
+            option_cmd_strs[oidx] = opt.command.unwrap_or("");
         }
-        option_cmd_role_valid[i] = compute_role_masks(i, opt.command, &command_role_valid_bitmask);
+    }
+
+    let mut role_cache: Vec<Option<[u32; CFG_COMMAND_ROLE_TOTAL]>> = vec![None; CFG_OPTION_TOTAL];
+    for oidx in 0..CFG_OPTION_TOTAL {
+        option_cmd_role_valid[oidx] = resolve_option_cmd_mask(
+            oidx,
+            &name_to_idx,
+            &command_names,
+            &command_role_valid_bitmask,
+            &option_cmd_strs,
+            &mut role_cache,
+        );
     }
 
     ParseData {
@@ -248,16 +265,91 @@ fn init_parse_data() -> ParseData {
     }
 }
 
-fn compute_role_masks(
-    _opt_idx: usize,
-    opt_command: Option<&str>,
-    command_role_valid: &[u32; CFG_COMMAND_TOTAL],
-) -> [u32; CFG_COMMAND_ROLE_TOTAL] {
-    let mut masks = [0u32; CFG_COMMAND_ROLE_TOTAL];
+/// Role bit constants (must match `ConfigCommandRole` discriminants).
+const ROLE_MAIN: u32 = 0;
+const ROLE_ASYNC: u32 = 1;
+const ROLE_LOCAL: u32 = 2;
+const ROLE_REMOTE: u32 = 3;
 
-    let cmd_str = match opt_command {
-        None => return masks,
-        Some(s) => s,
+/// Resolve the command/role validity bitmask for one option.
+///
+/// The upstream codegen expands `command:`, `+inherit:`, `+role:`, `-command:` and the scalar
+/// `command: other-option` inheritance into flat `commandRoleValid` tables at build time
+/// (`build/lib/config/parse.py` `_option_command_list`). The Rust tables keep the raw declaration
+/// string, so the same resolution is done here with memoization (the reference graph is a DAG).
+#[allow(clippy::too_many_arguments)]
+fn resolve_option_cmd_mask(
+    oidx: usize,
+    name_to_idx: &[(&str, usize)],
+    command_names: &[&str; CFG_COMMAND_TOTAL],
+    command_role_valid: &[u32; CFG_COMMAND_TOTAL],
+    option_cmd_strs: &[&str; CFG_OPTION_TOTAL],
+    cache: &mut [Option<[u32; CFG_COMMAND_ROLE_TOTAL]>],
+) -> [u32; CFG_COMMAND_ROLE_TOTAL] {
+    if let Some(mask) = cache[oidx] {
+        return mask;
+    }
+
+    let cmd_str = option_cmd_strs[oidx];
+
+    // An option with no `command:` restriction (vendored as an empty string or `None`) is valid
+    // for every command, matching the upstream codegen which expands the absent key to all
+    // commands for the main role.
+    if cmd_str.is_empty() {
+        let mut mask = [0u32; CFG_COMMAND_ROLE_TOTAL];
+        for cidx in 0..CFG_COMMAND_TOTAL {
+            for role in 0..CFG_COMMAND_ROLE_TOTAL {
+                mask[role] |= 1u32 << cidx;
+            }
+        }
+        return mask;
+    }
+
+    // A scalar `command: other-option` is vendored as "ref: other-option": inherit the whole list.
+    let result = if let Some(rest) = cmd_str.strip_prefix("ref: ") {
+        let target = option_idx_by_name(rest, name_to_idx);
+        resolve_option_cmd_mask(
+            target,
+            name_to_idx,
+            command_names,
+            command_role_valid,
+            option_cmd_strs,
+            cache,
+        )
+    } else {
+        resolve_option_cmd_entries(
+            cmd_str,
+            name_to_idx,
+            command_names,
+            command_role_valid,
+            option_cmd_strs,
+            cache,
+        )
+    };
+
+    cache[oidx] = Some(result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_option_cmd_entries(
+    cmd_str: &str,
+    name_to_idx: &[(&str, usize)],
+    command_names: &[&str; CFG_COMMAND_TOTAL],
+    command_role_valid: &[u32; CFG_COMMAND_TOTAL],
+    option_cmd_strs: &[&str; CFG_OPTION_TOTAL],
+    cache: &mut [Option<[u32; CFG_COMMAND_ROLE_TOTAL]>],
+) -> [u32; CFG_COMMAND_ROLE_TOTAL] {
+    // Ordered list of (command index, role bitmask). Explicit declarations replace a prior
+    // +inherit/+role entry of the same command, matching upstream `_option_command_list`.
+    let mut entries: Vec<(usize, u32)> = Vec::new();
+
+    let add_command = |entries: &mut Vec<(usize, u32)>, cidx: usize, role_mask: u32| {
+        if let Some(e) = entries.iter_mut().find(|(c, _)| *c == cidx) {
+            *e = (cidx, role_mask);
+        } else {
+            entries.push((cidx, role_mask));
+        }
     };
 
     for part in cmd_str.split(',') {
@@ -266,41 +358,157 @@ fn compute_role_masks(
             continue;
         }
 
-        if let Some(colon_idx) = part.find(':') {
-            let key = part[..colon_idx].trim();
-            if key == "+role" || key == "+inherit" || key == "-command" || key == "ref" {
-                continue;
+        if let Some(target) = part.strip_prefix("+inherit: ") {
+            // Add every command of the target option as a plain (default-role) entry.
+            let target = option_idx_by_name(target, name_to_idx);
+            let _target_mask = resolve_option_cmd_mask(
+                target,
+                name_to_idx,
+                command_names,
+                command_role_valid,
+                option_cmd_strs,
+                cache,
+            );
+            let target_cmds = resolve_option_cmd_names(
+                target,
+                name_to_idx,
+                command_names,
+                command_role_valid,
+                option_cmd_strs,
+                cache,
+            );
+            for cidx in target_cmds {
+                add_command(&mut entries, cidx, command_role_valid[cidx]);
             }
-            if let Some(cidx) = COMMANDS.iter().position(|c| c.name == key) {
-                if cidx >= CFG_COMMAND_TOTAL {
+        } else if let Some(role) = part.strip_prefix("+role: ") {
+            let role = role.trim();
+            for cidx in 0..CFG_COMMAND_TOTAL {
+                // Help and version take no options of their own (parse.py `_option_command_list`).
+                if command_names[cidx] == "help" || command_names[cidx] == "version" {
                     continue;
                 }
-                let cmd_mask = command_role_valid[cidx];
-                for (role_idx, mask) in masks.iter_mut().enumerate() {
-                    if cmd_mask & (1u32 << role_idx) != 0 {
-                        *mask |= 1u32 << cidx;
-                    }
+                let valid = if role == "any" {
+                    command_role_valid[cidx] != 0
+                } else {
+                    command_role_valid[cidx] & (1u32 << role_bit(role)) != 0
+                };
+                if valid && !entries.iter().any(|(c, _)| *c == cidx) {
+                    entries.push((cidx, command_role_valid[cidx]));
                 }
+            }
+        } else if let Some(target) = part.strip_prefix("-command: ") {
+            let target = target.trim();
+            entries.retain(|(c, _)| command_names[*c] != target);
+        } else {
+            // Regular command entry: "name" or "name: {modifiers}".
+            let (name, role_mask) = parse_command_entry(part, command_names, command_role_valid);
+            if let Some(cidx) = command_idx_by_name(&name, command_names) {
+                add_command(&mut entries, cidx, role_mask);
             }
         }
     }
 
-    // "+role: any" → all commands with non-zero role mask, in supported roles
-    if cmd_str.contains("+role: any") {
-        masks = [0u32; CFG_COMMAND_ROLE_TOTAL];
-        for (cidx, &cmd_m) in command_role_valid.iter().enumerate() {
-            if cmd_m == 0 {
-                continue;
-            }
-            for (role, mask) in masks.iter_mut().enumerate() {
-                if cmd_m & (1u32 << role) != 0 {
-                    *mask |= 1u32 << cidx;
-                }
+    let mut masks = [0u32; CFG_COMMAND_ROLE_TOTAL];
+    for (cidx, role_mask) in entries {
+        for role in 0..CFG_COMMAND_ROLE_TOTAL {
+            if role_mask & (1u32 << role) != 0 {
+                masks[role] |= 1u32 << cidx;
             }
         }
     }
-
     masks
+}
+
+/// The command indexes an option is valid for (used by `+inherit:`).
+#[allow(clippy::too_many_arguments)]
+fn resolve_option_cmd_names(
+    oidx: usize,
+    name_to_idx: &[(&str, usize)],
+    command_names: &[&str; CFG_COMMAND_TOTAL],
+    command_role_valid: &[u32; CFG_COMMAND_TOTAL],
+    option_cmd_strs: &[&str; CFG_OPTION_TOTAL],
+    cache: &mut [Option<[u32; CFG_COMMAND_ROLE_TOTAL]>],
+) -> Vec<usize> {
+    // Reuse the mask computation, then collect every command that is valid in any role.
+    let mask = resolve_option_cmd_mask(
+        oidx,
+        name_to_idx,
+        command_names,
+        command_role_valid,
+        option_cmd_strs,
+        cache,
+    );
+    let mut names = Vec::new();
+    for cidx in 0..CFG_COMMAND_TOTAL {
+        if (0..CFG_COMMAND_ROLE_TOTAL).any(|r| mask[r] & (1u32 << cidx) != 0) {
+            names.push(cidx);
+        }
+    }
+    names
+}
+
+fn option_idx_by_name(name: &str, name_to_idx: &[(&str, usize)]) -> usize {
+    name_to_idx
+        .binary_search_by_key(&name, |(n, _)| *n)
+        .map(|pos| name_to_idx[pos].1)
+        .expect("option reference resolves to a known option")
+}
+
+fn command_idx_by_name(name: &str, command_names: &[&str; CFG_COMMAND_TOTAL]) -> Option<usize> {
+    command_names.iter().position(|n| *n == name)
+}
+
+fn role_bit(role: &str) -> u32 {
+    match role {
+        "main" => ROLE_MAIN,
+        "async" => ROLE_ASYNC,
+        "local" => ROLE_LOCAL,
+        "remote" => ROLE_REMOTE,
+        _ => ROLE_MAIN,
+    }
+}
+
+/// Parse a command entry (`"name"` or `"name: {modifiers}"`) into its command index and role mask.
+fn parse_command_entry(
+    part: &str,
+    command_names: &[&str; CFG_COMMAND_TOTAL],
+    command_role_valid: &[u32; CFG_COMMAND_TOTAL],
+) -> (String, u32) {
+    let part = part.trim();
+    match part.find(':') {
+        None => {
+            let cidx = command_idx_by_name(part, command_names);
+            (part.to_string(), cidx.map_or(0, |c| command_role_valid[c]))
+        }
+        Some(idx) => {
+            let name = part[..idx].trim();
+            let modifiers = &part[idx + 1..];
+            let cidx = command_idx_by_name(name, command_names);
+            let default_mask = cidx.map_or(0, |c| command_role_valid[c]);
+            // Only pg and repo declare an explicit command-role; extract the listed roles.
+            let mask = if modifiers.contains("command-role") {
+                extract_command_roles(modifiers)
+            } else {
+                default_mask
+            };
+            (name.to_string(), mask)
+        }
+    }
+}
+
+fn extract_command_roles(modifiers: &str) -> u32 {
+    let mut mask = 0;
+    for (name, bit) in [
+        ("main", ROLE_MAIN),
+        ("async", ROLE_ASYNC),
+        ("local", ROLE_LOCAL),
+        ("remote", ROLE_REMOTE),
+    ] {
+        if modifiers.contains(&format!("{name}: {{}}")) {
+            mask |= 1u32 << bit;
+        }
+    }
+    mask
 }
 
 // ──── Public functions (FN_EXTERN surface) ──────────────────────────
@@ -476,7 +684,10 @@ pub fn cfg_parse_option(
     cfg_parse_option_by_str(option_name.bytes(), param)
 }
 
-fn cfg_parse_option_impl(name: &[u8], param: CfgParseOptionParam) -> CfgParseOptionResult {
+pub(crate) fn cfg_parse_option_impl(
+    name: &[u8],
+    param: CfgParseOptionParam,
+) -> CfgParseOptionResult {
     let mut result = CfgParseOptionResult::default();
 
     if name.len() > OPTION_NAME_SIZE_MAX {
@@ -616,64 +827,33 @@ pub struct CfgParseResult {
     pub help_set: bool,
 }
 
+/// The configuration produced by the most recent [`cfg_parse`] call, for [`crate::load::cfg_load`]
+/// to publish. Stored here so the parse surface can stay pure (no `cfg_init` side effect) while
+/// `cfg_load` still gets the fully-populated value.
+static PARSED_CONFIG: std::sync::Mutex<Option<crate::config::Config>> = std::sync::Mutex::new(None);
+
+/// Take the configuration produced by [`cfg_parse`].
+pub(crate) fn cfg_take_config() -> crate::config::Config {
+    PARSED_CONFIG
+        .lock()
+        .unwrap()
+        .take()
+        .expect("cfg_parse must be called before cfg_take_config")
+}
+
 pub fn cfg_parse(
     _storage: Option<()>,
     arg_list: &[String],
-    _param: &CfgParseParam,
+    param: &CfgParseParam,
 ) -> Result<CfgParseResult, String> {
-    let mut command = ConfigCommand::Help;
-    let mut command_role = ConfigCommandRole::Main;
-    let mut command_set = false;
-    let mut help_set = false;
-
-    for arg in arg_list.iter().skip(1) {
-        if let Some(option_str) = arg.strip_prefix("--") {
-            let opt_name = if let Some(eq) = option_str.find('=') {
-                &option_str[..eq]
-            } else {
-                option_str
-            };
-            _ = cfg_parse_option_by_str(
-                opt_name.as_bytes(),
-                CfgParseOptionParam {
-                    prefix_match: true,
-                    ..Default::default()
-                },
-            );
-            continue;
-        }
-
-        if !command_set {
-            let cmd_name = if let Some(colon) = arg.find(':') {
-                &arg[..colon]
-            } else {
-                arg.as_str()
-            };
-
-            command = match COMMANDS.iter().position(|c| c.name == cmd_name) {
-                Some(idx) => command_from_idx(idx),
-                None => return Err(format!("invalid command '{}'", arg)),
-            };
-
-            if command == ConfigCommand::Help && !help_set {
-                help_set = true;
-            } else {
-                command_role = match arg.find(':').map(|p| &arg[p + 1..]) {
-                    Some("async") => ConfigCommandRole::Async,
-                    Some("local") => ConfigCommandRole::Local,
-                    Some("remote") => ConfigCommandRole::Remote,
-                    _ => ConfigCommandRole::Main,
-                };
-                command_set = true;
-            }
-        }
-    }
-
-    Ok(CfgParseResult {
-        command,
-        command_role,
-        help_set,
-    })
+    let config = crate::parse_config::build_config(arg_list, param)?;
+    let result = CfgParseResult {
+        command: config.command,
+        command_role: config.command_role,
+        help_set: config.help,
+    };
+    *PARSED_CONFIG.lock().unwrap() = Some(config);
+    Ok(result)
 }
 
 // ──── Tests ────────────────────────────────────────────────────

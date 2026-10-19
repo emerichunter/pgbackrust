@@ -15,14 +15,14 @@
 )]
 
 use crate::config::{
-    CfgValue, Config, ConfigSource, LockType, LogLevel, cfg_command, cfg_command_help,
-    cfg_command_name, cfg_command_role, cfg_init, cfg_log_file, cfg_option_bool,
-    cfg_option_display, cfg_option_group_idx_to_key, cfg_option_group_idx_total,
-    cfg_option_group_name, cfg_option_idx_bool, cfg_option_idx_display, cfg_option_idx_int64,
-    cfg_option_idx_name, cfg_option_idx_seq, cfg_option_idx_source, cfg_option_idx_str,
-    cfg_option_idx_str_id, cfg_option_idx_test, cfg_option_int, cfg_option_int64,
-    cfg_option_invalidate, cfg_option_seq, cfg_option_set, cfg_option_source, cfg_option_str,
-    cfg_option_str_null, cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
+    CfgValue, Config, ConfigSource, LogLevel, cfg_command, cfg_command_help, cfg_command_name,
+    cfg_command_role, cfg_init, cfg_log_file, cfg_option_bool, cfg_option_display,
+    cfg_option_group_idx_to_key, cfg_option_group_idx_total, cfg_option_group_name,
+    cfg_option_idx_bool, cfg_option_idx_display, cfg_option_idx_int64, cfg_option_idx_name,
+    cfg_option_idx_seq, cfg_option_idx_source, cfg_option_idx_str, cfg_option_idx_str_id,
+    cfg_option_idx_test, cfg_option_int, cfg_option_int64, cfg_option_invalidate, cfg_option_seq,
+    cfg_option_set, cfg_option_source, cfg_option_str, cfg_option_str_null, cfg_option_test,
+    cfg_option_uint, cfg_option_uint64, cfg_option_valid,
 };
 use crate::parse::{CfgParseParam, cfg_parse, cfg_parse_command_role_str};
 use crate::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
@@ -482,33 +482,16 @@ pub fn cfg_load(arg_list: &[String]) {
     // Store arguments for potential reuse by cfg_load_stanza
     // (in Rust idiom, the caller passes arguments again)
 
-    // Parse config from command line and config file
-    let parse_result = cfg_parse(None, arg_list, &CfgParseParam::default())
-        .expect("failed to parse configuration");
+    // Parse the command line and configuration file into the option table.
+    cfg_parse(None, arg_list, &CfgParseParam::default()).expect("failed to parse configuration");
 
-    // Build the Config struct with parsed data
-    let mut config = Config {
-        command: parse_result.command,
-        command_role: parse_result.command_role,
-        bin: String::new(), // filled in later
-        help: parse_result.help_set,
-        lock_required: true, // default, overridden by command-specific data
-        lock_remote_required: false,
-        lock_type: LockType::None,
-        log_file: false,
-        log_level_default: LogLevel::Info,
-        param_list: vec![],
-        option_groups: Vec::new(),
-        options: Vec::new(),
-    };
-
-    // Initialize option storage
-    init_default_options(&mut config);
+    // Take the fully-populated configuration produced by cfg_parse.
+    let config = crate::parse::cfg_take_config();
 
     // Publish the config before anything reads it. Upstream does this inside cfgParse (parse.c:2896);
     // here parsing is pure and returns a value, so the initialisation belongs at the end of the load
-    // step. Without it every cfgOption* call panics with "cfg_init not called" — which is exactly
-    // what the first run of the binary did. Clone because the loader keeps mutating its own copy.
+    // step. Without it every cfgOption* call panics with "cfg_init not called". Clone because the
+    // loader keeps mutating its own copy.
     cfg_init(config.clone());
 
     // Init dry-run storage helper (stub)
@@ -701,9 +684,12 @@ pub fn cfg_load_stanza(stanza: &str, arg_list: &[String]) {
 mod tests {
     use super::*;
     use crate::config::{
-        self, CfgValue, ConfigSource, cfg_command_set, cfg_option_set, cfg_option_test,
+        self, CfgValue, ConfigSource, LockType, cfg_command_set, cfg_option_set, cfg_option_test,
     };
     use crate::parse::ConfigOptionDataType;
+
+    /// Serialise access to the global config via the shared lock in crate::config.
+    use crate::config::TEST_LOCK;
 
     fn setup_test_config() {
         let mut config = Config {
@@ -767,6 +753,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_log_file_name_main_backup() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         // Make options valid first
@@ -797,6 +784,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_log_file_name_local_archive_get() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::LogPath, ConfigOptionDataType::String);
@@ -830,6 +818,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_log_file_name_with_async() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::LogPath, ConfigOptionDataType::String);
@@ -867,6 +856,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_log_file_name_no_stanza() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::LogPath, ConfigOptionDataType::String);
@@ -889,6 +879,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_update_option_protocol_timeout_default() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::DbTimeout, ConfigOptionDataType::Integer);
@@ -920,6 +911,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_update_option_compress_none() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::Compress, ConfigOptionDataType::Boolean);
@@ -948,6 +940,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_log_file_no_help() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::LogPath, ConfigOptionDataType::String);
@@ -971,6 +964,7 @@ mod tests {
 
     #[test]
     fn test_cfg_load_stanza_preserves_exec_id() {
+        let _guard = TEST_LOCK.lock().unwrap();
         setup_test_config();
 
         make_option_valid(ConfigOption::ExecId, ConfigOptionDataType::String);

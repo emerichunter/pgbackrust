@@ -148,6 +148,12 @@ pub struct Config {
 /// Thread-safe global configuration. Initialised once by `cfg_init()`.
 static CONFIG: std::sync::OnceLock<Mutex<Config>> = std::sync::OnceLock::new();
 
+/// Serialises test access to the shared global configuration. Every test that calls [`cfg_init`]
+/// (in this module and in [`crate::load`]) holds this lock for its whole body so parallel test
+/// threads do not overwrite each other's published config.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 // ──── Helpers ────────────────────────────────────────────────────────
 
 /// Lock the global config (pub(crate) for test helpers).
@@ -787,6 +793,7 @@ mod tests {
 
     #[test]
     fn test_cfg_init_and_inited() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let cfg = make_test_config();
         cfg_init(cfg);
         assert!(cfg_inited());
@@ -794,6 +801,7 @@ mod tests {
 
     #[test]
     fn test_cfg_command_accessors() {
+        let _guard = TEST_LOCK.lock().unwrap();
         cfg_init(make_test_config());
         assert_eq!(cfg_command(), ConfigCommand::Backup);
         assert_eq!(cfg_command_role(), ConfigCommandRole::Main);
@@ -805,6 +813,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_bool() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[DryRun as usize].valid = true;
         cfg.options[DryRun as usize].data_type = ConfigOptionDataType::Boolean;
@@ -820,6 +829,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_str() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[Stanza as usize].valid = true;
         cfg.options[Stanza as usize].data_type = ConfigOptionDataType::String;
@@ -835,6 +845,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_test_and_valid() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[Online as usize].valid = true;
         cfg.options[Online as usize].data_type = ConfigOptionDataType::Boolean;
@@ -850,6 +861,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_source() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[DryRun as usize].valid = true;
         cfg.options[DryRun as usize].data_type = ConfigOptionDataType::Boolean;
@@ -864,6 +876,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_negate_reset() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[Online as usize].valid = true;
         cfg.options[Online as usize].index[0].negate = true;
@@ -878,6 +891,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_invalidate() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[Online as usize].valid = true;
         cfg_init(cfg);
@@ -889,6 +903,7 @@ mod tests {
 
     #[test]
     fn test_cfg_option_display() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.options[DryRun as usize].valid = true;
         cfg.options[DryRun as usize].data_type = ConfigOptionDataType::Boolean;
@@ -903,6 +918,7 @@ mod tests {
 
     #[test]
     fn test_group_functions() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.option_groups[1].valid = true;
         cfg.option_groups[1].index_total = 2;
@@ -920,6 +936,7 @@ mod tests {
 
     #[test]
     fn test_cfg_log_file() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.log_file = true;
         cfg_init(cfg);
@@ -928,6 +945,7 @@ mod tests {
 
     #[test]
     fn test_cfg_lock_required() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut cfg = make_test_config();
         cfg.lock_required = true;
         cfg.command_role = ConfigCommandRole::Main;
