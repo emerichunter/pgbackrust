@@ -1,0 +1,23 @@
+[package]
+name = "pgbackrust"
+description = "PgBackRust — the Rust rewrite of pgBackRest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pgbackrust"
+path = "src/main.rs"
+
+[dependencies]
+crate-command = { path = "../crate-command" }
+crate-config = { path = "../crate-config" }
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-log = { workspace = true }
+
+[lints]
+workspace = true

@@ -18,6 +18,8 @@ members = [
     "crates/crate-system",
     "crates/crate-storage",
     "crates/crate-info",
+    "crates/crate-command",
+    "crates/pgbackrust",
 ]
 
 [workspace.package]

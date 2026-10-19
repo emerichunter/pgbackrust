@@ -18,7 +18,7 @@ Upstream reference: /root/pgbackrest.
 | archive-push | src/command/archive/push/ | crate-archive | not-started |
 | archive-get | src/command/archive/get/ | crate-archive | not-started |
 | expire | src/command/expire/expire.c | crate-expire | not-started |
-| info | src/command/info/info.c | crate-info | not-started |
+| info | src/command/info/info.c | crate-command | ported (round 9a: command lifecycle + info output to stdout. 8 tests) |
 | verify | src/command/verify/ | crate-verify | not-started |
 | check | src/command/check/check.c | crate-check | not-started |
 | annotate | src/command/annotate/annotate.c | crate-annotate | not-started |
@@ -78,6 +78,7 @@ Upstream reference: /root/pgbackrest.
 | IO + filters + compression | src/common/io, src/common/compress | crate-io | ported (round 4: read/write/io/bufferRead/bufferWrite/limitRead/fdRead/fdWrite/fd, 25 tests. round 5a: filter framework, 9 tests. round 5b: gz/bz2/lz4/zst compress+decompress filters, 11 tests. lz4 level is a no-op with lz4_flex, lz4 decompress buffers - both documented). NOTE: `read_line` uses `String::from_utf8_lossy`, which corrupts non-UTF-8 bytes; crate-io must migrate `read_line`'s return to `crate_types::String` now that the byte-string landed (round 7a). |
 | Crypto (hash. cipher) | src/common/crypto | crate-crypto | ported (round 3. ciphertext byte-identical to openssl across 2 digests x 10 lengths. 18 tests) |
 | Lock/wait/stat/time | src/common (lock.c etc) | crate-common | not-started |
+| Command layer + binary | src/command/command.c | crate-command + pgbackrust | ported (round 9a: cmdInit, cmdBegin, cmdOption, cmdEnd, cmdAsyncExec, cmdInfo. First runnable binary. 8 tests) |
 | Postgres interface | src/postgres/interface | crate-postgres | not-started |
 | Manifest | src/info/manifest | crate-info (manifest module) | ported (round 7h: ManifestData types, JSON+INI save/load, lookup helpers, 23 tests) |
 | Info files | src/info | crate-info | ported (round 7g: InfoBackup, InfoArchive, InfoPg data types. INI-based backup.info/archive.info load/save with checksum. JSON-based pgNN.version. 15 tests) |
