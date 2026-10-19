@@ -85,6 +85,7 @@ Upstream reference: /root/pgbackrest.
 | Storage interface + helpers | src/storage/storage.c src/storage/helper.c | crate-storage | ported (round 7e. Storage trait, helper wrappers, PosixStorage backend over std::fs. 11 tests) |
 | Protocol client/server | src/protocol | crate-protocol | not-started |
 | Parallel jobs | src/protocol/parallel* | crate-protocol | not-started |
+| Test harness (upstream test suite) | test/src test/fuzz | crate-tests | not-started |
 
 ## Port order (recommended. adjust with user approval)
 
@@ -104,3 +105,23 @@ Upstream reference: /root/pgbackrest.
 
 Each step ends with: all DoD items true. golden files committed. parity vs upstream
 binary. mixed-version round-trip. benchmark recorded.
+
+## Upstream sync log (appended by the sync agent. one line per commit on a not-yet-ported crate. no code action)
+
+The port absorbs these when the crate is started. See .upstream/reports/ for the full
+classification runs.
+
+### crate-postgres (row: Core subsystems)
+
+- 2026-10-19 · 3ae42b9080df · comment only: version.vendor.h now references `src/include/port/pg_crc32c.h` instead of `pg_crc32.h`. No behavior change. Fetch the header from the new path when porting the CRC32C interface.
+
+### crate-tests (row: Core subsystems. added 2026-10-19 because upstream now maps doc/CI tooling here)
+
+- 2026-10-19 · a8c1a58116f7 · generate `doc/resource/git-history.cache` from git at build time instead of committing it (removes a 27k-line tracked file).
+- 2026-10-19 · bd8f99be00cd · add release-note detail sections for v2.33 through v2.60 plus `release.py` rendering support.
+- 2026-10-19 · 050ca9e35442 · add expandable `<details>` blocks to release notes (`release.py`, `render.py`, CSS/JS).
+- 2026-10-19 · 1911f5f1744f · end release-note history at the upstream integration commit in CI, so forked/CI builds render a bounded history.
+
+### Release context carried forward (INFRA, no action today)
+
+- 2e1c4f2ba727 · v2.60.0 "Page Checksum Errors and Object Store Prefetch". Release notes state that `restore` now errors (not warns) on invalid page checksums and `expire` refuses to expire when the oldest retained backup would contain checksum errors. Option `checksum-page-error` is per-command: backup=false, restore=true, expire=true. Our vendored `crates/crate-config/spec/config.yaml` already matches upstream at 202. options, so no config drift. The three defaults must be reproduced when crate-restore and crate-expire are ported (ledger row "Page checksums").
