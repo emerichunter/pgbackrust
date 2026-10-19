@@ -372,9 +372,14 @@ fn render(error_list: &[BldErrError], path: &Path) -> String {
 
     for entry in error_list {
         let mut line = String::new();
+        let parent = if entry.name == "runtime" {
+            "None"
+        } else {
+            "Some(\"runtime\")"
+        };
         writeln!(
             &mut line,
-            "    crate::ErrorTypeDef {{ code: {}, name: \"{}\", ident: \"{}\", fatal: {} }},",
+            "    crate::ErrorTypeDef {{ code: {}, name: \"{}\", ident: \"{}\", fatal: {}, parent_name: {parent} }},",
             entry.code,
             entry.name,
             err_name(&entry.name),

@@ -3,3 +3,15 @@
 # Every line must carry a reason. An exception with an empty reason is a lie with a format.
 iniValid | C cursor API (drives iniValueNext to EOF). Replaced by Rust iteration in ini_parse; the INI bytes and every error text are reproduced (tests: loose_errors, strict_errors). No artifact depends on the internal API. Flagged for the compatibility contract.
 iniValueNext | C cursor API returning reused IniValue members. Replaced by Rust iteration over parsed entries; same parsed values and same error ordering. See iniValid.
+errorInternalTryBegin | C TRY_BEGIN setjmp preamble; Rust propagates errors via Result/? operator (no setjmp/longjmp in std)
+errorInternalJump | C jmp_buf accessor; Rust has no longjmp equivalent, errors are returned as values
+errorInternalCatch | C catch-handler dispatch (error.c:304-327); Rust matches Err variants with native pattern matching
+errorInternalPropagate | C error re-throw via longjmp (error.c:330-348); Rust uses ? operator to propagate
+errorInternalTryEnd | C TRY_END cleanup (error.c:351-364); Rust drops stack frames with Drop
+errorInternalThrow | C error throw via longjmp (error.c:367-400); Rust returns Err with track_caller
+errorInternalThrowFmt | C formatted throw via longjmp; Rust uses Error::throw with format!()
+errorInternalThrowSys | C system error via longjmp (error.c:417-429); Rust uses Error::throw_sys
+errorInternalThrowSysFmt | C formatted system error via longjmp (error.c:444-464); Rust uses Error::throw_sys with format!()
+errorInternalThrowOnSys | C conditional sys error longjmp(DEBUG_COVERAGE); Rust uses if + Error::throw_sys
+errorInternalThrowOnSysFmt | C conditional formatted sys error longjmp(DEBUG_COVERAGE); Rust uses if + Error::throw_sys
+FN_PRINTF | C variadic-macro annotation; not a function, captured by the perl regex by accident (precedes the real function name in multi-line declarations)
