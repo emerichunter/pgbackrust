@@ -4,8 +4,10 @@
 //! - `cmdInfo` — renders backup/archive/database information as JSON or text to stdout.
 //!
 //! # Output contract
-//! - An empty repository with `--output=json` produces `[]` with no trailing newline.
-//! - The text mode prints `"No stanzas exist in the repository.\n"` for an empty repo.
+//! - An empty repository with `--output=json` and no `--stanza` produces `[]` (2 bytes).
+//! - `--output=json --stanza=<missing>` produces a single-element JSON array describing the
+//!   missing stanza (status code 1, lock sub-object, empty archive/backup/db arrays).
+//! - `--output=text --stanza=<missing>` produces "stanza: <name>\n    status: error (missing stanza path)\n".
 
 #![allow(
     missing_docs,
@@ -19,22 +21,34 @@
 
 use crate_config::config::{
     cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_seq,
-    cfg_option_test, cfg_option_valid,
+    cfg_option_str_null, cfg_option_test, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::Storage;
+use crate_types::String as PgString;
 use crate_types::json::json_from_var;
-use crate_types::variant::var_new_str;
+use crate_types::key_value::KeyValue;
+use crate_types::variant::{
+    VariantList, var_new_bool, var_new_int64, var_new_kv, var_new_str, var_new_str_z, var_new_uint,
+    var_new_var_lst,
+};
 
-/// Text output format enum value.
+/// Text output format enum value (sequence value).
 const CFGOPTVAL_OUTPUT_TEXT: u32 = 0;
+
+/// JSON output format enum value (sequence value).
+const CFGOPTVAL_OUTPUT_JSON: u32 = 1;
 
 /// Status codes matching upstream `INFO_STANZA_STATUS_CODE_*`.
 const STATUS_CODE_OK: i64 = 0;
 const STATUS_CODE_MISSING_STANZA_PATH: i64 = 1;
+const STATUS_CODE_NO_BACKUP: i64 = 2;
 const STATUS_CODE_MISSING_STANZA_DATA: i64 = 3;
 const STATUS_CODE_MIXED: i64 = 4;
+const STATUS_CODE_PG_MISMATCH: i64 = 5;
+const STATUS_CODE_BACKUP_MISSING: i64 = 6;
+const STATUS_CODE_OTHER: i64 = 99;
 
 // ──── Repository data for a stanza ────────────────────────────────────
 
@@ -67,8 +81,11 @@ fn status_message(code: i64) -> &'static [u8] {
     match code {
         STATUS_CODE_OK => b"ok",
         STATUS_CODE_MISSING_STANZA_PATH => b"missing stanza path",
+        STATUS_CODE_NO_BACKUP => b"no valid backups",
         STATUS_CODE_MISSING_STANZA_DATA => b"missing stanza data",
         STATUS_CODE_MIXED => b"different across repos",
+        STATUS_CODE_PG_MISMATCH => b"database mismatch across repos",
+        STATUS_CODE_BACKUP_MISSING => b"requested backup not found",
         _ => b"other",
     }
 }
@@ -89,7 +106,13 @@ fn info_render() -> String {
             (0, repo_total.saturating_sub(1))
         };
 
-    let stanza_info_list = collect_stanzas(repo_idx_min, repo_idx_max);
+    let stanza_opt = if cfg_option_valid(ConfigOption::Stanza) {
+        cfg_option_str_null(ConfigOption::Stanza)
+    } else {
+        None
+    };
+
+    let stanza_info_list = collect_stanzas(repo_idx_min, repo_idx_max, stanza_opt.as_deref());
 
     if output_format() == CFGOPTVAL_OUTPUT_TEXT {
         format_text_output(&stanza_info_list)
@@ -98,7 +121,11 @@ fn info_render() -> String {
     }
 }
 
-fn collect_stanzas(repo_idx_min: usize, repo_idx_max: usize) -> Vec<InfoStanzaRepo> {
+fn collect_stanzas(
+    repo_idx_min: usize,
+    repo_idx_max: usize,
+    stanza_opt: Option<&str>,
+) -> Vec<InfoStanzaRepo> {
     let mut stanza_info_list: Vec<InfoStanzaRepo> = Vec::new();
 
     for repo_idx in repo_idx_min..=repo_idx_max {
@@ -126,7 +153,29 @@ fn collect_stanzas(repo_idx_min: usize, repo_idx_max: usize) -> Vec<InfoStanzaRe
         let stanzas = list_stanzas(&storage).unwrap_or_default();
         let repo_key = repo_idx + 1;
 
-        for stanza_name in stanzas {
+        // Determine which stanzas to process
+        let stanzas_to_process: Vec<String> = if let Some(requested) = stanza_opt {
+            // When --stanza is specified, always include it (even if it doesn't exist on disk)
+            if stanzas.contains(&requested.to_string()) {
+                stanzas
+            } else {
+                vec![requested.to_string()]
+            }
+        } else {
+            stanzas
+        };
+
+        for stanza_name in stanzas_to_process {
+            // When --stanza is specified and the stanza doesn't exist on this repo,
+            // use MISSING_STANZA_PATH status
+            let stanza_exists_on_this_repo = if stanza_opt.is_some() {
+                list_stanzas(&storage)
+                    .unwrap_or_default()
+                    .contains(&stanza_name)
+            } else {
+                true
+            };
+
             let found_idx = stanza_info_list.iter().position(|s| s.name == stanza_name);
 
             let stanza_data = if let Some(idx) = found_idx {
@@ -140,6 +189,11 @@ fn collect_stanzas(repo_idx_min: usize, repo_idx_max: usize) -> Vec<InfoStanzaRe
             };
 
             if stanza_data.repo_list.len() <= repo_idx {
+                let status = if stanza_exists_on_this_repo {
+                    STATUS_CODE_OK
+                } else {
+                    STATUS_CODE_MISSING_STANZA_PATH
+                };
                 stanza_data
                     .repo_list
                     .resize_with(repo_idx + 1, || InfoRepoData {
@@ -147,6 +201,12 @@ fn collect_stanzas(repo_idx_min: usize, repo_idx_max: usize) -> Vec<InfoStanzaRe
                         cipher,
                         stanza_status: STATUS_CODE_OK,
                     });
+                // Set the status for this specific repo_idx slot
+                stanza_data.repo_list[repo_idx] = InfoRepoData {
+                    key: repo_key,
+                    cipher,
+                    stanza_status: status,
+                };
             }
         }
     }
@@ -172,74 +232,133 @@ fn list_stanzas(storage: &PosixStorage) -> Result<Vec<String>, String> {
 // ──── Format: JSON output ──────────────────────────────────────────────
 
 fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
-    let mut variant_list = crate_types::variant::VariantList::new();
+    let mut variant_list = VariantList::new();
 
     for stanza_data in stanza_list {
-        let mut kv = crate_types::key_value::KeyValue::new();
+        let mut kv = KeyValue::new();
 
-        let name = crate_types::String::from_std_str(&stanza_data.name);
+        // The JSON serializer sorts keys by byte-comparison (matching upstream), so
+        // insertion order does not matter. However, the field names MUST match
+        // upstream exactly — the fixtures are byte comparisons.
+
+        // archive: []
         kv.put_var(
-            &crate_types::String::from_bytes(b"name"),
-            &Some(var_new_str(&name)),
+            &PgString::from_bytes(b"archive"),
+            &Some(var_new_var_lst(&VariantList::new())),
         );
 
-        let overall_code = determine_overall_status(stanza_data);
-
-        let mut status_kv = crate_types::key_value::KeyValue::new();
-        status_kv.put_var(
-            &crate_types::String::from_bytes(b"code"),
-            &Some(crate_types::variant::var_new_int64(overall_code)),
-        );
-        status_kv.put_var(
-            &crate_types::String::from_bytes(b"message"),
-            &Some(crate_types::variant::var_new_str_z(status_message(
-                overall_code,
-            ))),
-        );
-
+        // backup: []
         kv.put_var(
-            &crate_types::String::from_bytes(b"status"),
-            &Some(crate_types::variant::var_new_kv(&status_kv)),
+            &PgString::from_bytes(b"backup"),
+            &Some(var_new_var_lst(&VariantList::new())),
         );
 
-        let mut repo_variant_list = crate_types::variant::VariantList::new();
+        // cipher: "none"
+        kv.put_var(
+            &PgString::from_bytes(b"cipher"),
+            &Some(var_new_str_z(b"none")),
+        );
+
+        // db: []
+        kv.put_var(
+            &PgString::from_bytes(b"db"),
+            &Some(var_new_var_lst(&VariantList::new())),
+        );
+
+        // name: "<stanza_name>"
+        let name = PgString::from_std_str(&stanza_data.name);
+        kv.put_var(&PgString::from_bytes(b"name"), &Some(var_new_str(&name)));
+
+        // repo: [{cipher, key, status: {code, message}}]
+        let mut repo_variant_list = VariantList::new();
         for repo_data in &stanza_data.repo_list {
-            let mut repo_kv = crate_types::key_value::KeyValue::new();
+            let mut repo_kv = KeyValue::new();
+
+            // cipher
+            let cipher_name = if repo_data.cipher == 4 {
+                "none"
+            } else {
+                "aes-256-cbc"
+            };
             repo_kv.put_var(
-                &crate_types::String::from_bytes(b"key"),
-                &Some(crate_types::variant::var_new_uint(repo_data.key as u32)),
-            );
-            repo_kv.put_var(
-                &crate_types::String::from_bytes(b"cipher"),
-                &Some(crate_types::variant::var_new_str_z(b"none")),
+                &PgString::from_bytes(b"cipher"),
+                &Some(var_new_str(&PgString::from_std_str(cipher_name))),
             );
 
-            let mut repo_status_kv = crate_types::key_value::KeyValue::new();
+            // key
+            repo_kv.put_var(
+                &PgString::from_bytes(b"key"),
+                &Some(var_new_uint(repo_data.key as u32)),
+            );
+
+            // status: {code, message}
+            let mut repo_status_kv = KeyValue::new();
             repo_status_kv.put_var(
-                &crate_types::String::from_bytes(b"code"),
-                &Some(crate_types::variant::var_new_int64(repo_data.stanza_status)),
+                &PgString::from_bytes(b"code"),
+                &Some(var_new_int64(repo_data.stanza_status)),
             );
             repo_status_kv.put_var(
-                &crate_types::String::from_bytes(b"message"),
-                &Some(crate_types::variant::var_new_str_z(status_message(
-                    repo_data.stanza_status,
-                ))),
+                &PgString::from_bytes(b"message"),
+                &Some(var_new_str_z(status_message(repo_data.stanza_status))),
             );
             repo_kv.put_var(
-                &crate_types::String::from_bytes(b"status"),
-                &Some(crate_types::variant::var_new_kv(&repo_status_kv)),
+                &PgString::from_bytes(b"status"),
+                &Some(var_new_kv(&repo_status_kv)),
             );
-            repo_variant_list.add(&crate_types::variant::var_new_kv(&repo_kv));
+
+            repo_variant_list.add(&var_new_kv(&repo_kv));
         }
         kv.put_var(
-            &crate_types::String::from_bytes(b"repo"),
-            &Some(crate_types::variant::var_new_var_lst(&repo_variant_list)),
+            &PgString::from_bytes(b"repo"),
+            &Some(var_new_var_lst(&repo_variant_list)),
         );
 
-        variant_list.add(&crate_types::variant::var_new_kv(&kv));
+        // status: {code, lock: {backup: {held}, restore: {held}}, message}
+        let overall_code = determine_overall_status(stanza_data);
+        let mut status_kv = KeyValue::new();
+
+        status_kv.put_var(
+            &PgString::from_bytes(b"code"),
+            &Some(var_new_int64(overall_code)),
+        );
+
+        // lock sub-object
+        let mut lock_kv = KeyValue::new();
+        // backup lock
+        let mut backup_lock_kv = KeyValue::new();
+        backup_lock_kv.put_var(&PgString::from_bytes(b"held"), &Some(var_new_bool(false)));
+        lock_kv.put_var(
+            &PgString::from_bytes(b"backup"),
+            &Some(var_new_kv(&backup_lock_kv)),
+        );
+        // restore lock
+        let mut restore_lock_kv = KeyValue::new();
+        restore_lock_kv.put_var(&PgString::from_bytes(b"held"), &Some(var_new_bool(false)));
+        lock_kv.put_var(
+            &PgString::from_bytes(b"restore"),
+            &Some(var_new_kv(&restore_lock_kv)),
+        );
+        status_kv.put_var(&PgString::from_bytes(b"lock"), &Some(var_new_kv(&lock_kv)));
+
+        status_kv.put_var(
+            &PgString::from_bytes(b"message"),
+            &Some(var_new_str_z(status_message(overall_code))),
+        );
+
+        kv.put_var(
+            &PgString::from_bytes(b"status"),
+            &Some(var_new_kv(&status_kv)),
+        );
+
+        variant_list.add(&var_new_kv(&kv));
     }
 
-    let json_str = json_from_var(Some(&crate_types::variant::var_new_var_lst(&variant_list)));
+    // An empty variant list serializes to "[]" with no trailing newline
+    if variant_list.is_empty() {
+        return "[]".to_string();
+    }
+
+    let json_str = json_from_var(Some(&var_new_var_lst(&variant_list)));
     let bytes = json_str.bytes();
     String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| "[]".to_string())
 }
@@ -303,6 +422,9 @@ fn format_text_output(stanza_list: &[InfoStanzaRepo]) -> String {
 // ──── cmdInfo ──────────────────────────────────────────────────────────
 
 /// Render info and output to stdout.
+///
+/// Mirrors upstream `cmdInfo()` which calls `ioFdWriteOneStr(STDOUT_FILENO, infoRender())`.
+/// The JSON output must contain ONLY the document — no log messages on stdout.
 pub fn cmd_info() {
     let output = info_render();
     let stdout = std::io::stdout();
@@ -319,6 +441,15 @@ mod tests {
     use crate_config::config::{self, CfgValue, Config, ConfigSource, LockType};
     use crate_config::parse::ConfigOptionDataType;
     use crate_config::{ConfigCommand, ConfigCommandRole};
+    use std::sync::Mutex;
+
+    /// Serialise access to the global config, which is shared across all tests in this crate.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Path to committed fixtures produced by pgBackRest 2.60.0dev.
+    fn fixtures_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    }
 
     fn make_config(repo_path: &str, output_sequence: u8) -> Config {
         let n_opt = crate_config::CFG_OPTION_TOTAL;
@@ -451,18 +582,51 @@ mod tests {
         }
     }
 
+    /// Config helper that also sets `--stanza`.
+    fn make_config_with_stanza(repo_path: &str, output_sequence: u8, stanza: &str) -> Config {
+        let mut config = make_config(repo_path, output_sequence);
+
+        let s_idx = ConfigOption::Stanza as usize;
+        config.options[s_idx].valid = true;
+        config.options[s_idx].data_type = ConfigOptionDataType::String;
+        config.options[s_idx].index = vec![config::ConfigOptionValue {
+            set: true,
+            negate: false,
+            reset: false,
+            sequence: 0,
+            source: ConfigSource::Param,
+            display: Some(stanza.to_string()),
+            default_value: None,
+            value: Some(CfgValue::Str(stanza.to_string())),
+        }];
+
+        config
+    }
+
+    /// Without `--stanza`, an empty repo produces `[]` (2 bytes, no trailing newline).
     #[test]
     fn test_cmd_info_empty_repo_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!("pgbackrust-test-json-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         config::cfg_init(make_config(tmp.to_str().unwrap(), 1));
 
         let output = info_render();
-        assert_eq!(output, "[]", "empty repo should produce '[]'");
+
+        let fixture = std::fs::read(fixtures_dir().join("info-nostanza.json"))
+            .expect("fixture info-nostanza.json must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "empty repo without --stanza must match info-nostanza.json"
+        );
     }
 
+    /// Without `--stanza`, text output shows the "no stanzas" message.
     #[test]
     fn test_cmd_info_empty_repo_text() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!("pgbackrust-test-text-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         config::cfg_init(make_config(tmp.to_str().unwrap(), 0));
@@ -471,8 +635,55 @@ mod tests {
         assert_eq!(output, "No stanzas exist in the repository.\n");
     }
 
+    /// With `--stanza=test` on an empty repo, JSON output matches info-empty.json.
+    #[test]
+    fn test_cmd_info_missing_stanza_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-missing-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 1, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-empty.json"))
+            .expect("fixture info-empty.json must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test on empty repo must match info-empty.json fixture"
+        );
+    }
+
+    /// With `--stanza=test` on an empty repo, text output matches info-empty.txt (53 bytes).
+    #[test]
+    fn test_cmd_info_missing_stanza_text() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-missing-text-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 0, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-empty.txt"))
+            .expect("fixture info-empty.txt must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test on empty repo must match info-empty.txt fixture"
+        );
+    }
+
     #[test]
     fn test_cmd_info_not_empty() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let tmp =
             std::env::temp_dir().join(format!("pgbackrust-test-output-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);

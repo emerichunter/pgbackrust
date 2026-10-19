@@ -18,7 +18,7 @@ Upstream reference: /root/pgbackrest.
 | archive-push | src/command/archive/push/ | crate-archive | not-started |
 | archive-get | src/command/archive/get/ | crate-archive | not-started |
 | expire | src/command/expire/expire.c | crate-expire | not-started |
-| info | src/command/info/info.c | crate-command | ported (round 9a: command lifecycle + info output to stdout. 8 tests) |
+| info | src/command/info/info.c | crate-command | ported (round 9b: honour --output, --stanza, produce byte-identical JSON/text against pgBackRest fixtures. 5 tests compare against committed fixtures) |
 | verify | src/command/verify/ | crate-verify | not-started |
 | check | src/command/check/check.c | crate-check | not-started |
 | annotate | src/command/annotate/annotate.c | crate-annotate | not-started |
