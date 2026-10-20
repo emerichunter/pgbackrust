@@ -26,14 +26,18 @@ use crate_config::config::{
     cfg_option_str_null, cfg_option_test, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_error::{error_instance_of, error_type};
+use crate_info::info_archive::{info_archive_id_history_match, info_archive_load_file};
+use crate_info::info_backup::info_backup_load_file;
+use crate_info::info_pg::{InfoPgData, pg_version_to_str};
 use crate_storage::posix::PosixStorage;
-use crate_storage::storage::Storage;
+use crate_storage::storage::{FileType, InfoLevel, Storage};
 use crate_types::String as PgString;
 use crate_types::json::json_from_var;
 use crate_types::key_value::KeyValue;
 use crate_types::variant::{
-    VariantList, var_new_bool, var_new_int64, var_new_kv, var_new_str, var_new_str_z, var_new_uint,
-    var_new_var_lst,
+    VariantList, var_new_bool, var_new_int64, var_new_kv, var_new_str_z, var_new_uint,
+    var_new_uint64, var_new_var_lst,
 };
 
 /// Text output format enum value (sequence value).
@@ -59,8 +63,11 @@ struct InfoRepoData {
     key: usize,
     cipher: u64,
     stanza_status: i64,
+    /// Formatted error (`[type] message`) when the repo could not be read.
+    error: Option<String>,
 }
-/// One entry in the db[] array, sourced from archive.info's InfoPg history.
+
+/// One entry in the db[] array, sourced from backup.info's InfoPg history.
 #[derive(Debug, Clone)]
 struct InfoDbEntry {
     id: u32,
@@ -83,6 +90,20 @@ struct InfoArchiveEntry {
 struct InfoStanzaRepo {
     name: String,
     repo_list: Vec<InfoRepoData>,
+    db_section: Vec<InfoDbEntry>,
+    archive_section: Vec<InfoArchiveEntry>,
+    current_pg_version: u32,
+    current_pg_system_id: u64,
+}
+
+/// A group of databases sharing a system-id and version (upstream `DbGroup`).
+#[derive(Debug, Clone)]
+struct DbGroup {
+    system_id: u64,
+    version: String,
+    current: bool,
+    archive_min: Option<String>,
+    archive_max: Option<String>,
 }
 
 // ──── Helper: get output format ──────────────────────────────────────
@@ -97,16 +118,215 @@ fn output_format() -> u32 {
 
 // ──── Helper: status message ──────────────────────────────────────
 
-fn status_message(code: i64) -> &'static [u8] {
+fn status_message(code: i64) -> &'static str {
     match code {
-        STATUS_CODE_OK => b"ok",
-        STATUS_CODE_MISSING_STANZA_PATH => b"missing stanza path",
-        STATUS_CODE_NO_BACKUP => b"no valid backups",
-        STATUS_CODE_MISSING_STANZA_DATA => b"missing stanza data",
-        STATUS_CODE_MIXED => b"different across repos",
-        STATUS_CODE_PG_MISMATCH => b"database mismatch across repos",
-        STATUS_CODE_BACKUP_MISSING => b"requested backup not found",
-        _ => b"other",
+        STATUS_CODE_OK => "ok",
+        STATUS_CODE_MISSING_STANZA_PATH => "missing stanza path",
+        STATUS_CODE_NO_BACKUP => "no valid backups",
+        STATUS_CODE_MISSING_STANZA_DATA => "missing stanza data",
+        STATUS_CODE_MIXED => "different across repos",
+        STATUS_CODE_PG_MISMATCH => "database mismatch across repos",
+        STATUS_CODE_BACKUP_MISSING => "requested backup not found",
+        _ => "other",
+    }
+}
+
+// ──── Helper: cipher name ──────────────────────────────────────────
+
+fn cipher_name(cipher: u64) -> &'static str {
+    // 4 is the StringId value for cipher "none" as produced by the config layer.
+    if cipher == 4 { "none" } else { "aes-256-cbc" }
+}
+
+// ──── Helpers: absolute paths and WAL ranges ────────────────────────
+
+/// Resolve a storage-relative path to an absolute filesystem path.
+fn storage_abs(storage: &PosixStorage, path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else if storage.base_path() == "/" {
+        format!("/{}", path)
+    } else {
+        format!("{}/{}", storage.base_path(), path)
+    }
+}
+
+/// True when `s` is exactly `len` uppercase hex digits (matches `[0-F]{len}`).
+fn is_hex_upper(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
+/// List WAL segment file names in a WAL directory, sorted ascending.
+fn list_wal_files(storage: &PosixStorage, path: &str) -> Vec<String> {
+    match storage.info_list(path, InfoLevel::Type) {
+        Ok(entries) => entries
+            .into_iter()
+            .filter(|e| e.file_type == FileType::File)
+            .filter_map(|e| e.name)
+            .filter(|n| n.len() >= 24 && is_hex_upper(&n[..24], 24))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Determine the oldest and newest WAL segment archived for a stanza/db archive path.
+fn find_archive_range(
+    storage: &PosixStorage,
+    archive_path: &str,
+) -> (Option<String>, Option<String>) {
+    let dirs = match storage.info_list(archive_path, InfoLevel::Type) {
+        Ok(entries) => entries,
+        Err(_) => return (None, None),
+    };
+
+    let mut wal_dirs: Vec<String> = dirs
+        .into_iter()
+        .filter(|e| e.file_type == FileType::Path)
+        .filter_map(|e| e.name)
+        .filter(|n| is_hex_upper(n, 16))
+        .collect();
+    wal_dirs.sort();
+
+    // Oldest WAL across all non-empty directories.
+    let mut start: Option<String> = None;
+    for dir in &wal_dirs {
+        let path = format!("{}/{}", archive_path, dir);
+        let mut files = list_wal_files(storage, &path);
+        files.sort();
+        if let Some(first) = files.first() {
+            start = Some(first[..24].to_string());
+            break;
+        }
+    }
+
+    // Newest WAL across all non-empty directories.
+    let mut stop: Option<String> = None;
+    for dir in wal_dirs.iter().rev() {
+        let path = format!("{}/{}", archive_path, dir);
+        let mut files = list_wal_files(storage, &path);
+        files.sort();
+        if let Some(last) = files.last() {
+            stop = Some(last[..24].to_string());
+            break;
+        }
+    }
+
+    (start, stop)
+}
+
+// ──── archiveDbList: build an archive[] entry for one database ───────
+
+fn archive_db_list(
+    archive_info: &crate_info::info_archive::InfoArchive,
+    pg_data: &InfoPgData,
+    archive_section: &mut Vec<InfoArchiveEntry>,
+    current_db: bool,
+    stanza: &str,
+    storage: &PosixStorage,
+    repo_key: u32,
+) {
+    let archive_id =
+        info_archive_id_history_match(archive_info, pg_data.id, pg_data.version, pg_data.system_id)
+            .unwrap_or_else(|_| PgString::from_std_str(""));
+
+    let archive_path = format!("archive/{}/{}", stanza, archive_id.log_text());
+    let (archive_start, archive_stop) = find_archive_range(storage, &archive_path);
+
+    // Store the archive entry when it is the current database or WAL is present.
+    if current_db || archive_start.is_some() {
+        archive_section.push(InfoArchiveEntry {
+            id: archive_id.log_text(),
+            database_id: pg_data.id,
+            database_repo_key: repo_key,
+            min: archive_start,
+            max: archive_stop,
+        });
+    }
+}
+
+// ──── infoUpdateStanza: load info files and compute status ──────────
+
+#[allow(clippy::too_many_arguments)]
+fn info_update_stanza(
+    storage: &PosixStorage,
+    stanza_data: &mut InfoStanzaRepo,
+    repo_idx: usize,
+    stanza_name: &str,
+    stanza_exists: bool,
+    repo_key: usize,
+) {
+    if !stanza_exists {
+        stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_MISSING_STANZA_PATH;
+        return;
+    }
+
+    let backup_abs = storage_abs(storage, &format!("backup/{}/backup.info", stanza_name));
+    let archive_abs = storage_abs(storage, &format!("archive/{}/archive.info", stanza_name));
+
+    // Load backup.info; a missing file means the stanza has no data yet.
+    let backup_info = match info_backup_load_file(&backup_abs) {
+        Ok(info) => info,
+        Err(err) => {
+            if error_instance_of(&err, error_type("file-missing")) {
+                stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_MISSING_STANZA_DATA;
+            } else {
+                stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OTHER;
+                stanza_data.repo_list[repo_idx].error =
+                    Some(format!("[{}] {}", err.name(), err.message()));
+            }
+            return;
+        }
+    };
+
+    // archive.info must exist when backup.info exists.
+    let archive_info = match info_archive_load_file(&archive_abs) {
+        Ok(info) => info,
+        Err(err) => {
+            stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OTHER;
+            stanza_data.repo_list[repo_idx].error =
+                Some(format!("[{}] {}", err.name(), err.message()));
+            return;
+        }
+    };
+
+    // The current PG version/system-id identifies which db group is "current" in the output.
+    if stanza_data.current_pg_version == 0 {
+        let current = backup_info.current_pg_data();
+        stanza_data.current_pg_version = current.version;
+        stanza_data.current_pg_system_id = current.system_id;
+    }
+
+    // Build db[] and archive[] from oldest to newest history entry (upstream iterates in reverse).
+    let pg_total = backup_info.pg_data_total();
+    for pg_idx in (0..pg_total).rev() {
+        let pg_data = backup_info.pg_data(pg_idx as u32);
+        let current_db = pg_idx == 0;
+
+        stanza_data.db_section.push(InfoDbEntry {
+            id: pg_data.id,
+            repo_key: repo_key as u32,
+            system_id: pg_data.system_id,
+            version: pg_version_to_str(pg_data.version).log_text(),
+        });
+
+        archive_db_list(
+            &archive_info,
+            pg_data,
+            &mut stanza_data.archive_section,
+            current_db,
+            stanza_name,
+            storage,
+            repo_key as u32,
+        );
+    }
+
+    // A stanza that exists but has never been backed up reports "no valid backups" (code 2).
+    if backup_info.backup_data_total() == 0 {
+        stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_NO_BACKUP;
+    } else {
+        stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OK;
     }
 }
 
@@ -173,61 +393,60 @@ fn collect_stanzas(
         let stanzas = list_stanzas(&storage).unwrap_or_default();
         let repo_key = repo_idx + 1;
 
-        // Determine which stanzas to process
+        // Determine which stanzas to process. When --stanza is specified, always include it
+        // (even if it doesn't exist on disk) so the missing-stanza status is reported.
         let stanzas_to_process: Vec<String> = if let Some(requested) = stanza_opt {
-            // When --stanza is specified, always include it (even if it doesn't exist on disk)
-            if stanzas.contains(&requested.to_string()) {
-                stanzas
+            if stanzas.iter().any(|s| s.as_str() == requested) {
+                stanzas.clone()
             } else {
                 vec![requested.to_string()]
             }
         } else {
-            stanzas
+            stanzas.clone()
         };
 
-        for stanza_name in stanzas_to_process {
-            // When --stanza is specified and the stanza doesn't exist on this repo,
-            // use MISSING_STANZA_PATH status
-            let stanza_exists_on_this_repo = if stanza_opt.is_some() {
-                list_stanzas(&storage)
-                    .unwrap_or_default()
-                    .contains(&stanza_name)
-            } else {
-                true
-            };
+        for stanza_name in &stanzas_to_process {
+            let stanza_exists_on_this_repo = stanzas.iter().any(|s| s.as_str() == stanza_name);
 
-            let found_idx = stanza_info_list.iter().position(|s| s.name == stanza_name);
+            let found_idx = stanza_info_list
+                .iter()
+                .position(|s| s.name.as_str() == stanza_name.as_str());
 
             let stanza_data = if let Some(idx) = found_idx {
                 &mut stanza_info_list[idx]
             } else {
                 stanza_info_list.push(InfoStanzaRepo {
-                    name: stanza_name,
+                    name: stanza_name.clone(),
                     repo_list: Vec::new(),
+                    db_section: Vec::new(),
+                    archive_section: Vec::new(),
+                    current_pg_version: 0,
+                    current_pg_system_id: 0,
                 });
                 stanza_info_list.last_mut().unwrap()
             };
 
+            // Ensure a repo slot exists for this repo index.
             if stanza_data.repo_list.len() <= repo_idx {
-                let status = if stanza_exists_on_this_repo {
-                    STATUS_CODE_OK
-                } else {
-                    STATUS_CODE_MISSING_STANZA_PATH
-                };
                 stanza_data
                     .repo_list
                     .resize_with(repo_idx + 1, || InfoRepoData {
                         key: repo_key,
                         cipher,
                         stanza_status: STATUS_CODE_OK,
+                        error: None,
                     });
-                // Set the status for this specific repo_idx slot
-                stanza_data.repo_list[repo_idx] = InfoRepoData {
-                    key: repo_key,
-                    cipher,
-                    stanza_status: status,
-                };
             }
+
+            let stanza_name_owned = stanza_data.name.clone();
+            info_update_stanza(
+                &storage,
+                stanza_data,
+                repo_idx,
+                &stanza_name_owned,
+                stanza_exists_on_this_repo,
+                repo_key,
+            );
         }
     }
 
@@ -251,20 +470,81 @@ fn list_stanzas(storage: &PosixStorage) -> Result<Vec<String>, String> {
 
 // ──── Format: JSON output ──────────────────────────────────────────────
 
+fn overall_status_code(stanza_data: &InfoStanzaRepo) -> i64 {
+    if stanza_data.repo_list.is_empty() {
+        return STATUS_CODE_MISSING_STANZA_PATH;
+    }
+    let first = stanza_data.repo_list[0].stanza_status;
+    if stanza_data
+        .repo_list
+        .iter()
+        .all(|r| r.stanza_status == first)
+    {
+        first
+    } else {
+        STATUS_CODE_MIXED
+    }
+}
+
+fn stanza_cipher_name(stanza_data: &InfoStanzaRepo) -> &'static str {
+    if stanza_data.repo_list.is_empty() {
+        return "none";
+    }
+    let first = stanza_data.repo_list[0].cipher;
+    if stanza_data.repo_list.iter().all(|r| r.cipher == first) {
+        cipher_name(first)
+    } else {
+        "mixed"
+    }
+}
+
 fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
     let mut variant_list = VariantList::new();
 
     for stanza_data in stanza_list {
         let mut kv = KeyValue::new();
 
-        // The JSON serializer sorts keys by byte-comparison (matching upstream), so
-        // insertion order does not matter. However, the field names MUST match
-        // upstream exactly — the fixtures are byte comparisons.
+        // archive: [ ... ]
+        let mut archive_variant_list = VariantList::new();
+        for archive in &stanza_data.archive_section {
+            let mut archive_kv = KeyValue::new();
 
-        // archive: []
+            // database: {id, repo-key}
+            let mut database_kv = KeyValue::new();
+            database_kv.put_var(
+                &PgString::from_bytes(b"id"),
+                &Some(var_new_uint(archive.database_id)),
+            );
+            database_kv.put_var(
+                &PgString::from_bytes(b"repo-key"),
+                &Some(var_new_uint(archive.database_repo_key)),
+            );
+            archive_kv.put_var(
+                &PgString::from_bytes(b"database"),
+                &Some(var_new_kv(&database_kv)),
+            );
+
+            // id
+            archive_kv.put_var(
+                &PgString::from_bytes(b"id"),
+                &Some(var_new_str_z(archive.id.as_bytes())),
+            );
+
+            // min / max (null when no WAL is archived)
+            archive_kv.put_var(
+                &PgString::from_bytes(b"min"),
+                &archive.min.as_ref().map(|s| var_new_str_z(s.as_bytes())),
+            );
+            archive_kv.put_var(
+                &PgString::from_bytes(b"max"),
+                &archive.max.as_ref().map(|s| var_new_str_z(s.as_bytes())),
+            );
+
+            archive_variant_list.add(&var_new_kv(&archive_kv));
+        }
         kv.put_var(
             &PgString::from_bytes(b"archive"),
-            &Some(var_new_var_lst(&VariantList::new())),
+            &Some(var_new_var_lst(&archive_variant_list)),
         );
 
         // backup: []
@@ -273,53 +553,73 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
             &Some(var_new_var_lst(&VariantList::new())),
         );
 
-        // cipher: "none"
+        // cipher: "none" | "aes-256-cbc" | "mixed"
         kv.put_var(
             &PgString::from_bytes(b"cipher"),
-            &Some(var_new_str_z(b"none")),
+            &Some(var_new_str_z(stanza_cipher_name(stanza_data).as_bytes())),
         );
 
-        // db: []
+        // db: [ ... ]
+        let mut db_variant_list = VariantList::new();
+        for db in &stanza_data.db_section {
+            let mut db_kv = KeyValue::new();
+            db_kv.put_var(&PgString::from_bytes(b"id"), &Some(var_new_uint(db.id)));
+            db_kv.put_var(
+                &PgString::from_bytes(b"repo-key"),
+                &Some(var_new_uint(db.repo_key)),
+            );
+            db_kv.put_var(
+                &PgString::from_bytes(b"system-id"),
+                &Some(var_new_uint64(db.system_id)),
+            );
+            db_kv.put_var(
+                &PgString::from_bytes(b"version"),
+                &Some(var_new_str_z(db.version.as_bytes())),
+            );
+            db_variant_list.add(&var_new_kv(&db_kv));
+        }
         kv.put_var(
             &PgString::from_bytes(b"db"),
-            &Some(var_new_var_lst(&VariantList::new())),
+            &Some(var_new_var_lst(&db_variant_list)),
         );
 
         // name: "<stanza_name>"
         let name = PgString::from_std_str(&stanza_data.name);
-        kv.put_var(&PgString::from_bytes(b"name"), &Some(var_new_str(&name)));
+        kv.put_var(
+            &PgString::from_bytes(b"name"),
+            &Some(var_new_str_z(name.bytes())),
+        );
 
         // repo: [{cipher, key, status: {code, message}}]
         let mut repo_variant_list = VariantList::new();
         for repo_data in &stanza_data.repo_list {
             let mut repo_kv = KeyValue::new();
 
-            // cipher
-            let cipher_name = if repo_data.cipher == 4 {
-                "none"
-            } else {
-                "aes-256-cbc"
-            };
             repo_kv.put_var(
                 &PgString::from_bytes(b"cipher"),
-                &Some(var_new_str(&PgString::from_std_str(cipher_name))),
+                &Some(var_new_str_z(cipher_name(repo_data.cipher).as_bytes())),
             );
-
-            // key
             repo_kv.put_var(
                 &PgString::from_bytes(b"key"),
                 &Some(var_new_uint(repo_data.key as u32)),
             );
 
-            // status: {code, message}
             let mut repo_status_kv = KeyValue::new();
             repo_status_kv.put_var(
                 &PgString::from_bytes(b"code"),
                 &Some(var_new_int64(repo_data.stanza_status)),
             );
+            let repo_message = if repo_data.stanza_status == STATUS_CODE_OTHER {
+                repo_data
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "other".to_string())
+            } else {
+                status_message(repo_data.stanza_status).to_string()
+            };
             repo_status_kv.put_var(
                 &PgString::from_bytes(b"message"),
-                &Some(var_new_str_z(status_message(repo_data.stanza_status))),
+                &Some(var_new_str_z(repo_message.as_bytes())),
             );
             repo_kv.put_var(
                 &PgString::from_bytes(b"status"),
@@ -334,7 +634,7 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
         );
 
         // status: {code, lock: {backup: {held}, restore: {held}}, message}
-        let overall_code = determine_overall_status(stanza_data);
+        let overall_code = overall_status_code(stanza_data);
         let mut status_kv = KeyValue::new();
 
         status_kv.put_var(
@@ -342,16 +642,13 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
             &Some(var_new_int64(overall_code)),
         );
 
-        // lock sub-object
         let mut lock_kv = KeyValue::new();
-        // backup lock
         let mut backup_lock_kv = KeyValue::new();
         backup_lock_kv.put_var(&PgString::from_bytes(b"held"), &Some(var_new_bool(false)));
         lock_kv.put_var(
             &PgString::from_bytes(b"backup"),
             &Some(var_new_kv(&backup_lock_kv)),
         );
-        // restore lock
         let mut restore_lock_kv = KeyValue::new();
         restore_lock_kv.put_var(&PgString::from_bytes(b"held"), &Some(var_new_bool(false)));
         lock_kv.put_var(
@@ -362,7 +659,7 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
 
         status_kv.put_var(
             &PgString::from_bytes(b"message"),
-            &Some(var_new_str_z(status_message(overall_code))),
+            &Some(var_new_str_z(status_message(overall_code).as_bytes())),
         );
 
         kv.put_var(
@@ -373,7 +670,7 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
         variant_list.add(&var_new_kv(&kv));
     }
 
-    // An empty variant list serializes to "[]" with no trailing newline
+    // An empty variant list serializes to "[]" with no trailing newline.
     if variant_list.is_empty() {
         return "[]".to_string();
     }
@@ -381,23 +678,6 @@ fn format_json_output(stanza_list: &[InfoStanzaRepo]) -> String {
     let json_str = json_from_var(Some(&var_new_var_lst(&variant_list)));
     let bytes = json_str.bytes();
     String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| "[]".to_string())
-}
-
-fn determine_overall_status(stanza_data: &InfoStanzaRepo) -> i64 {
-    if stanza_data.repo_list.is_empty() {
-        return STATUS_CODE_MISSING_STANZA_PATH;
-    }
-    let codes: Vec<i64> = stanza_data
-        .repo_list
-        .iter()
-        .map(|r| r.stanza_status)
-        .collect();
-    let first = codes[0];
-    if codes.iter().all(|&c| c == first) {
-        first
-    } else {
-        STATUS_CODE_MIXED
-    }
 }
 
 // ──── Format: Text output ──────────────────────────────────────────────
@@ -415,28 +695,113 @@ fn format_text_output(stanza_list: &[InfoStanzaRepo]) -> String {
         result.push_str(&format!("stanza: {}\n", stanza_data.name));
         result.push_str("    status: ");
 
-        let code = if stanza_data.repo_list.is_empty() {
-            STATUS_CODE_MISSING_STANZA_PATH
-        } else {
-            stanza_data.repo_list[0].stanza_status
-        };
-
-        let code_label = if code == STATUS_CODE_OK {
+        let code = overall_status_code(stanza_data);
+        let label = if code == STATUS_CODE_OK {
             "ok"
+        } else if code == STATUS_CODE_MIXED {
+            "mixed"
         } else {
             "error"
         };
-        let msg = std::str::from_utf8(status_message(code)).unwrap_or("other");
-
-        if code == STATUS_CODE_OK {
-            result.push_str(code_label);
-            result.push('\n');
+        let error_status = code != STATUS_CODE_OK && code != STATUS_CODE_MIXED;
+        if error_status {
+            result.push_str(&format!("{} ({})\n", label, status_message(code)));
         } else {
-            result.push_str(&format!("{} ({})\n", code_label, msg));
+            result.push_str(&format!("{}\n", label));
+        }
+
+        // cipher line (omitted for a missing stanza path, like upstream)
+        if code != STATUS_CODE_MISSING_STANZA_PATH {
+            result.push_str(&format!(
+                "    cipher: {}\n",
+                stanza_cipher_name(stanza_data)
+            ));
+        }
+
+        // database blocks
+        if !stanza_data.db_section.is_empty() {
+            format_text_db(stanza_data, &mut result);
         }
     }
 
     result
+}
+
+fn format_text_db(stanza_data: &InfoStanzaRepo, result: &mut String) {
+    let current_version = pg_version_to_str(stanza_data.current_pg_version).log_text();
+
+    let mut groups: Vec<DbGroup> = Vec::new();
+
+    for db in &stanza_data.db_section {
+        let group_idx = groups
+            .iter()
+            .position(|g| g.system_id == db.system_id && g.version == db.version);
+
+        let group = match group_idx {
+            Some(i) => &mut groups[i],
+            None => {
+                groups.push(DbGroup {
+                    system_id: db.system_id,
+                    version: db.version.clone(),
+                    current: false,
+                    archive_min: None,
+                    archive_max: None,
+                });
+                groups.last_mut().expect("just pushed a group")
+            }
+        };
+
+        // The current database is identified by the current PG system-id and version.
+        if db.system_id == stanza_data.current_pg_system_id && db.version == current_version {
+            group.current = true;
+        }
+
+        // Aggregate archive min/max for this database across matching archive entries.
+        for archive in &stanza_data.archive_section {
+            if archive.database_id == db.id && archive.database_repo_key == db.repo_key {
+                if let Some(min) = &archive.min {
+                    if group.archive_min.as_ref().is_none_or(|cur| cur > min) {
+                        group.archive_min = Some(min.clone());
+                    }
+                    if let Some(max) = &archive.max {
+                        if group.archive_max.as_ref().is_none_or(|cur| cur < max) {
+                            group.archive_max = Some(max.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result_current = String::from("\n    db (current)");
+    let mut display_current = false;
+
+    for group in &groups {
+        if group.current {
+            format_text_backup(group, &mut result_current);
+            display_current = true;
+        } else if group.archive_min.is_some() {
+            result.push_str("\n    db (prior)");
+            format_text_backup(group, result);
+        }
+    }
+
+    if display_current {
+        result.push_str(&result_current);
+    }
+}
+
+fn format_text_backup(group: &DbGroup, result: &mut String) {
+    result.push_str(&format!(
+        "\n        wal archive min/max ({}): ",
+        group.version
+    ));
+
+    if let (Some(min), Some(max)) = (&group.archive_min, &group.archive_max) {
+        result.push_str(&format!("{}/{}\n", min, max));
+    } else {
+        result.push_str("none present\n");
+    }
 }
 
 // ──── cmdInfo ──────────────────────────────────────────────────────────
@@ -623,6 +988,33 @@ mod tests {
         config
     }
 
+    /// Write a repository matching the pgBackRest 2.60.0dev "stanza created, no backup" fixture:
+    /// a `test` stanza with PostgreSQL 16 and system-id 7696811664993587904.
+    fn setup_stanza_repo(repo_dir: &std::path::Path) {
+        use crate_info::info_archive::{InfoArchive, info_archive_save_file};
+        use crate_info::info_backup::{InfoBackup, info_backup_save_file};
+        use crate_info::info_pg::PG_VERSION_16;
+
+        let backup_dir = repo_dir.join("backup/test");
+        let archive_dir = repo_dir.join("archive/test");
+        std::fs::create_dir_all(&backup_dir).expect("create backup dir");
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+
+        let system_id: u64 = 7696811664993587904;
+        let format = crate_format::format::REPOSITORY_FORMAT_5;
+
+        let archive = InfoArchive::new(PG_VERSION_16, system_id, format);
+        info_archive_save_file(&archive, archive_dir.join("archive.info").to_str().unwrap())
+            .expect("save archive.info");
+
+        let mut backup = InfoBackup::new(PG_VERSION_16, system_id, 202309051, format);
+        info_backup_save_file(
+            &mut backup,
+            backup_dir.join("backup.info").to_str().unwrap(),
+        )
+        .expect("save backup.info");
+    }
+
     /// Without `--stanza`, an empty repo produces `[]` (2 bytes, no trailing newline).
     #[test]
     fn test_cmd_info_empty_repo_json() {
@@ -698,6 +1090,56 @@ mod tests {
         assert_eq!(
             output, expected,
             "output for --stanza=test on empty repo must match info-empty.txt fixture"
+        );
+    }
+
+    /// With `--stanza=test` on a stanza that exists but has no backup, JSON output matches
+    /// info-stanza.json (393 bytes): status code 2, db[] and archive[] populated.
+    #[test]
+    fn test_cmd_info_stanza_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-stanza-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_stanza_repo(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 1, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-stanza.json"))
+            .expect("fixture info-stanza.json must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test on a stanza with no backup must match info-stanza.json"
+        );
+    }
+
+    /// With `--stanza=test` on a stanza that exists but has no backup, text output matches
+    /// info-stanza.txt (132 bytes).
+    #[test]
+    fn test_cmd_info_stanza_text() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-stanza-text-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_stanza_repo(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 0, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-stanza.txt"))
+            .expect("fixture info-stanza.txt must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test on a stanza with no backup must match info-stanza.txt"
         );
     }
 

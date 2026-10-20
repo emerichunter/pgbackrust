@@ -16,5 +16,8 @@ crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-log = { workspace = true }
 
+[dev-dependencies]
+crate-format = { path = "../crate-format" }
+
 [lints]
 workspace = true
