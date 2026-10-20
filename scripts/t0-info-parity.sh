@@ -43,6 +43,7 @@ compare() {
     cat > "$conf" <<EOF
 [global]
 repo1-path=$repopath
+log-path=$WORK/log
 
 [test]
 pg1-path=$PG_PATH
@@ -91,6 +92,7 @@ if pg_isready -q -p "$PG_PORT" 2>/dev/null; then
     cat > "$stanza_conf" <<EOF
 [global]
 repo1-path=$WORK/stanza/repo
+log-path=$WORK/log
 
 [test]
 pg1-path=$PG_PATH
