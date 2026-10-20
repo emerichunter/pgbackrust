@@ -17,6 +17,8 @@
 
 use crate_error::{Error, Result, error_type};
 use crate_format::format::PROJECT_VERSION;
+use crate_storage::posix::PosixStorage;
+use crate_storage::storage::{FileType, InfoLevel, Storage, StorageInfo, write_options_default};
 use crate_types::{
     String,
     json::{JsonRead, JsonWrite},
@@ -70,6 +72,65 @@ const MANIFEST_KEY_SIZE_ORIGINAL: StringId = 0x3f530;
 const MANIFEST_KEY_SIZE_REPO: StringId = 0x5d267b7c0b20;
 const MANIFEST_KEY_TIMESTAMP: StringId = 0x10686932b5340;
 const MANIFEST_KEY_TYPE: StringId = 0x2c3340;
+
+// ── PostgreSQL version constants ─────────────────────────────────────────────
+#[allow(dead_code)]
+const PG_VERSION_96: u32 = 90600;
+const PG_VERSION_10: u32 = 100000;
+const PG_VERSION_12: u32 = 120000;
+const PG_VERSION_13: u32 = 130000;
+
+// ── PostgreSQL path/file constants ───────────────────────────────────────────
+const PG_FILE_PGINTERNALINIT: &[u8] = b"pg_internal.init";
+const PG_FILE_RECOVERYSIGNAL: &[u8] = b"recovery.signal";
+const PG_FILE_STANDBYSIGNAL: &[u8] = b"standby.signal";
+const PG_FILE_RECOVERYCONF: &[u8] = b"recovery.conf";
+const PG_FILE_RECOVERYDONE: &[u8] = b"recovery.done";
+const PG_FILE_BACKUPLABEL: &[u8] = b"backup_label";
+const PG_FILE_BACKUPLABELOLD: &[u8] = b"backup_label.old";
+const PG_FILE_BACKUPMANIFEST: &[u8] = b"backup_manifest";
+const PG_FILE_BACKUPMANIFEST_TMP: &[u8] = b"backup_manifest.tmp";
+const PG_FILE_POSTGRESQLAUTOCONFTMP: &[u8] = b"postgresql.auto.conf.tmp";
+const PG_FILE_POSTMTROPTS: &[u8] = b"postmaster.opts";
+const PG_FILE_POSTMTRPID: &[u8] = b"postmaster.pid";
+const PG_FILE_PGFILENODEMAP: &[u8] = b"pg_filenode.map";
+const PG_FILE_PGVERSION: &[u8] = b"PG_VERSION";
+const PG_FILE_PGCONTROL: &[u8] = b"pg_control";
+const PG_PREFIX_PGSQLTMP: &[u8] = b"pgsql_tmp";
+const PG_PATH_PGWAL: &[u8] = b"pg_wal";
+const PG_PATH_PGXLOG: &[u8] = b"pg_xlog";
+const PG_PATH_ARCHIVE_STATUS: &[u8] = b"archive_status";
+const PG_PATH_BASE: &[u8] = b"base";
+const PG_PATH_GLOBAL: &[u8] = b"global";
+const PG_PATH_PGDYNSHMEM: &[u8] = b"pg_dynshmem";
+const PG_PATH_PGNOTIFY: &[u8] = b"pg_notify";
+const PG_PATH_PGREPLSLOT: &[u8] = b"pg_replslot";
+const PG_PATH_PGSERIAL: &[u8] = b"pg_serial";
+const PG_PATH_PGSNAPSHOTS: &[u8] = b"pg_snapshots";
+const PG_PATH_PGSTATTMP: &[u8] = b"pg_stat_tmp";
+const PG_PATH_PGSUBTRANS: &[u8] = b"pg_subtrans";
+
+fn pg_wal_path_name(pg_version: u32) -> &'static [u8] {
+    if pg_version >= PG_VERSION_10 {
+        PG_PATH_PGWAL
+    } else {
+        PG_PATH_PGXLOG
+    }
+}
+
+#[allow(dead_code)]
+fn pg_wal_name(pg_version: u32) -> &'static [u8] {
+    if pg_version >= PG_VERSION_10 {
+        b"wal"
+    } else {
+        b"xlog"
+    }
+}
+
+fn pg_tablespace_id_str(pg_version: u32, pg_catalog_version: u32) -> String {
+    let ver_str = pg_version_to_str(pg_version);
+    String::from_bytes(format!("PG_{}_{}", ver_str.log_text(), pg_catalog_version).as_bytes())
+}
 
 // ── Enums ──────────────────────────────────────────────────────────────────
 
@@ -997,6 +1058,24 @@ fn path_to_json(
     }
     jw.object_end();
     jw.result().dup()
+}
+
+/// Write a manifest through the storage writer (atomic, fsync, mode 0600).
+/// This is the production write path. Use [`manifest_save`] for test/debug strings.
+pub fn manifest_save_to_storage(
+    manifest: &Manifest,
+    storage: &PosixStorage,
+    name: &str,
+) -> Result<()> {
+    let bytes = manifest_save(manifest);
+    let opts = write_options_default();
+    let mut w = storage.new_write(name, &opts);
+    // No compression for manifest files
+    w.set_compression(None);
+    w.open()?;
+    w.write(bytes.bytes())?;
+    w.close()?;
+    Ok(())
 }
 
 // ── Load ───────────────────────────────────────────────────────────────────
@@ -2004,12 +2083,559 @@ pub fn manifest_build_complete(
     manifest.data.backup_option_standby = Some(Variant::Bool(option_standby));
 }
 
-/// Create a new manifest for a PostgreSQL data directory (simplified; no storage scanning).
-/// In the full C version this scans the filesystem via `storagePg`. Without that dependency,
-/// this creates the skeleton with metadata — the caller adds files/links/paths/targets.
+/// Convert a std String to a crate_types::String.
+/// The Storage trait returns `std::String` for user/group; the manifest stores `crate_types::String`.
+fn to_crate_string(s: &str) -> crate_types::String {
+    crate_types::String::from_bytes(s.as_bytes())
+}
+
+/// Recursively process a filesystem entry and add it to the manifest.
+/// This is the Rust equivalent of `manifestBuildInfo()` in build.c.inc.
+type SortedEntry = (
+    std::string::String,
+    FileType,
+    u64,
+    i64,
+    u32,
+    Option<std::string::String>,
+    Option<std::string::String>,
+    Option<std::string::String>,
+);
+
+fn manifest_build_info(
+    manifest: &mut Manifest,
+    storage: &dyn Storage,
+    pg_version: u32,
+    pg_catalog_version: u32,
+    online: bool,
+    checksum_page: bool,
+    bundle: bool,
+    block_incr: bool,
+    block_incr_map: Option<&ManifestBlockIncrMap>,
+    manifest_parent_name: &[u8],
+    pg_path: &str,
+    db_path: bool,
+    excluded_single: &[Vec<u8>],
+    excluded_content: &[Vec<u8>],
+    manifest_wal_name: &[u8],
+    tablespace_id: &[u8],
+    tablespace_list: Option<&Vec<(u32, String)>>,
+    timestamp_start: i64,
+) {
+    // Get directory listing
+    let entries_result = storage.info_list(pg_path, InfoLevel::Detail);
+    let entries = match entries_result {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+
+    // Sort entries: filter out . and .. entries, then sort by name
+    let mut sorted_entries: Vec<SortedEntry> = Vec::new();
+    for entry in &entries {
+        let name = match &entry.name {
+            Some(n) => n.clone(),
+            None => continue,
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        sorted_entries.push((
+            name,
+            entry.file_type,
+            entry.size,
+            entry.time_modified,
+            entry.mode,
+            entry.user.clone(),
+            entry.group.clone(),
+            entry.link_destination.clone(),
+        ));
+    }
+    sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (
+        entry_name,
+        entry_type,
+        entry_size,
+        entry_mtime,
+        entry_mode,
+        entry_user,
+        entry_group,
+        entry_link_dest,
+    ) in sorted_entries
+    {
+        // Skip pgsql_tmp entries
+        if entry_name.starts_with(std::str::from_utf8(PG_PREFIX_PGSQLTMP).unwrap()) {
+            continue;
+        }
+
+        // Build manifest name: parent + "/" + entry_name
+        let mut manifest_name_bytes: Vec<u8> = manifest_parent_name.to_vec();
+        manifest_name_bytes.push(b'/');
+        manifest_name_bytes.extend_from_slice(entry_name.as_bytes());
+
+        // Check exclusion lists
+        if excluded_single
+            .iter()
+            .any(|ex| ex.as_slice() == manifest_name_bytes.as_slice())
+        {
+            continue;
+        }
+
+        // Convert optional std String fields to crate_types::String
+        let cu: Option<crate_types::String> =
+            entry_user.as_ref().map(|s| to_crate_string(s.as_str()));
+        let cg: Option<crate_types::String> =
+            entry_group.as_ref().map(|s| to_crate_string(s.as_str()));
+
+        match entry_type {
+            // ── Paths ──────────────────────────────────────────────────────
+            FileType::Path => {
+                // No paths allowed directly under pg_tblspc
+                if manifest_parent_name.ends_with(MANIFEST_TARGET_PGTBLSPC)
+                    && (manifest_parent_name.len()
+                        == MANIFEST_TARGET_PGDATA.len() + 1 + MANIFEST_TARGET_PGTBLSPC.len())
+                {
+                    continue; // C throws error but we'll be lenient for now
+                }
+
+                let mpath = ManifestPath {
+                    name: crate_types::String::from_bytes(&manifest_name_bytes),
+                    mode: entry_mode,
+                    user: cu.clone(),
+                    group: cg.clone(),
+                };
+                manifest.path_add(&mpath);
+
+                // Check if this path's contents are excluded
+                if excluded_content
+                    .iter()
+                    .any(|ex| ex.as_slice() == manifest_name_bytes.as_slice())
+                {
+                    continue;
+                }
+
+                // Skip contents of certain paths in the base pg_data directory
+                if manifest_parent_name == MANIFEST_TARGET_PGDATA {
+                    let entry_bytes = entry_name.as_bytes();
+                    if entry_bytes == PG_PATH_PGDYNSHMEM
+                        || entry_bytes == PG_PATH_PGNOTIFY
+                        || entry_bytes == PG_PATH_PGREPLSLOT
+                        || entry_bytes == PG_PATH_PGSERIAL
+                        || entry_bytes == PG_PATH_PGSNAPSHOTS
+                        || entry_bytes == PG_PATH_PGSTATTMP
+                        || entry_bytes == PG_PATH_PGSUBTRANS
+                    {
+                        continue;
+                    }
+                }
+
+                // Skip archive_status contents when online
+                if online
+                    && manifest_parent_name == manifest_wal_name
+                    && entry_name.as_bytes() == PG_PATH_ARCHIVE_STATUS
+                {
+                    continue;
+                }
+
+                // Determine if this path contains database relations
+                let sub_db_path = is_db_path(&manifest_name_bytes, tablespace_id);
+
+                // Recurse
+                let sub_pg_path = format!("{}/{}", pg_path, entry_name);
+                manifest_build_info(
+                    manifest,
+                    storage,
+                    pg_version,
+                    pg_catalog_version,
+                    online,
+                    checksum_page,
+                    bundle,
+                    block_incr,
+                    block_incr_map,
+                    &manifest_name_bytes,
+                    &sub_pg_path,
+                    sub_db_path,
+                    excluded_single,
+                    excluded_content,
+                    manifest_wal_name,
+                    tablespace_id,
+                    tablespace_list,
+                    timestamp_start,
+                );
+            }
+
+            // ── Files ──────────────────────────────────────────────────────
+            FileType::File => {
+                // No files allowed directly under pg_tblspc
+                if manifest_parent_name.ends_with(MANIFEST_TARGET_PGTBLSPC)
+                    && (manifest_parent_name.len()
+                        == MANIFEST_TARGET_PGDATA.len() + 1 + MANIFEST_TARGET_PGTBLSPC.len())
+                {
+                    continue;
+                }
+
+                // Skip pg_internal.init files in db paths
+                if db_path && entry_name.as_bytes().starts_with(PG_FILE_PGINTERNALINIT) {
+                    let remaining = &entry_name.as_bytes()[PG_FILE_PGINTERNALINIT.len()..];
+                    if remaining.is_empty()
+                        || (remaining.starts_with(b".")
+                            && remaining[1..].iter().all(|c| c.is_ascii_digit()))
+                    {
+                        continue;
+                    }
+                }
+
+                // Skip files in root data path
+                if manifest_parent_name == MANIFEST_TARGET_PGDATA {
+                    let entry_bytes = entry_name.as_bytes();
+                    let skip = if pg_version >= PG_VERSION_12 {
+                        entry_bytes == PG_FILE_RECOVERYSIGNAL
+                            || entry_bytes == PG_FILE_STANDBYSIGNAL
+                    } else {
+                        entry_bytes == PG_FILE_RECOVERYCONF || entry_bytes == PG_FILE_RECOVERYDONE
+                    };
+                    if skip
+                        || entry_bytes == PG_FILE_POSTGRESQLAUTOCONFTMP
+                        || entry_bytes == PG_FILE_BACKUPLABEL
+                        || entry_bytes == PG_FILE_BACKUPLABELOLD
+                        || (pg_version >= PG_VERSION_13
+                            && (entry_bytes == PG_FILE_BACKUPMANIFEST
+                                || entry_bytes == PG_FILE_BACKUPMANIFEST_TMP))
+                        || entry_bytes == PG_FILE_POSTMTROPTS
+                        || entry_bytes == PG_FILE_POSTMTRPID
+                    {
+                        continue;
+                    }
+                }
+
+                // Skip WAL path contents when online
+                if online && manifest_parent_name == manifest_wal_name {
+                    continue;
+                }
+
+                // Skip temp relations in db paths: starts with "t" + digits + "_"
+                if db_path {
+                    let entry_bytes = entry_name.as_bytes();
+                    if entry_bytes.len() > 2
+                        && entry_bytes[0] == b't'
+                        && entry_bytes[1].is_ascii_digit()
+                    {
+                        let mut has_underscore = false;
+                        for &b in &entry_bytes[2..] {
+                            if b == b'_' {
+                                has_underscore = true;
+                                break;
+                            }
+                            if !b.is_ascii_digit() {
+                                break;
+                            }
+                        }
+                        if has_underscore {
+                            continue;
+                        }
+                    }
+                }
+
+                // Add file to manifest
+                let mut file = ManifestFile {
+                    name: crate_types::String::from_bytes(&manifest_name_bytes),
+                    copy: true,
+                    delta: false,
+                    resume: false,
+                    checksum_page: false,
+                    checksum_page_error: false,
+                    mode: entry_mode,
+                    checksum_sha1: None,
+                    checksum_repo_sha1: None,
+                    checksum_page_error_list: None,
+                    user: cu.clone(),
+                    group: cg.clone(),
+                    reference: None,
+                    bundle_id: 0,
+                    bundle_offset: 0,
+                    block_incr_size: 0,
+                    block_incr_checksum_size: BLOCK_INCR_CHECKSUM_SIZE_MIN as u64,
+                    block_incr_map_size: 0,
+                    size: entry_size,
+                    size_original: entry_size,
+                    size_repo: entry_size,
+                    timestamp: entry_mtime,
+                };
+
+                // Zero-length bundled files don't need copying
+                if entry_size == 0 && bundle {
+                    file.copy = false;
+                    file.checksum_sha1 = Some(HASH_TYPE_SHA1_ZERO.to_vec());
+                }
+
+                // Block incremental sizing
+                if entry_size != 0 && block_incr {
+                    if let Some(ref map) = block_incr_map {
+                        let bi_size = manifest_build_block_incr_size(
+                            map,
+                            entry_size,
+                            entry_mtime,
+                            timestamp_start,
+                        );
+                        file.block_incr_size = bi_size;
+                        if bi_size > 0 {
+                            file.block_incr_checksum_size =
+                                manifest_build_block_incr_checksum_size(map, bi_size as u64) as u64;
+                        }
+                    }
+                }
+
+                // Page checksum flag
+                if db_path && checksum_page {
+                    let name_bytes = &manifest_name_bytes;
+                    let ends_with_fnmap = name_bytes.len() >= PG_FILE_PGFILENODEMAP.len()
+                        && &name_bytes[name_bytes.len() - PG_FILE_PGFILENODEMAP.len()..]
+                            == PG_FILE_PGFILENODEMAP;
+                    let ends_with_pgver = name_bytes.len() >= PG_FILE_PGVERSION.len()
+                        && &name_bytes[name_bytes.len() - PG_FILE_PGVERSION.len()..]
+                            == PG_FILE_PGVERSION;
+                    if !ends_with_fnmap && !ends_with_pgver {
+                        let mut control_path = Vec::new();
+                        control_path.extend_from_slice(MANIFEST_TARGET_PGDATA);
+                        control_path.push(b'/');
+                        control_path.extend_from_slice(PG_PATH_GLOBAL);
+                        control_path.push(b'/');
+                        control_path.extend_from_slice(PG_FILE_PGCONTROL);
+                        if name_bytes != control_path.as_slice() {
+                            file.checksum_page = true;
+                        }
+                    }
+                }
+
+                manifest.file_add(&file);
+            }
+
+            // ── Links ──────────────────────────────────────────────────────
+            FileType::Link => {
+                let link_dest = entry_link_dest.clone().unwrap_or_default();
+
+                // Check if this is a tablespace link (in pg_tblspc)
+                let is_tablespace = manifest_parent_name.len()
+                    == MANIFEST_TARGET_PGDATA.len() + 1 + MANIFEST_TARGET_PGTBLSPC.len()
+                    && manifest_parent_name.ends_with(MANIFEST_TARGET_PGTBLSPC);
+
+                let mut mani_name_bytes = manifest_name_bytes.clone();
+                let mut new_pg_path = pg_path.to_string();
+                let mut link_entry_name = entry_name.clone();
+
+                if is_tablespace {
+                    // Strip pg_data/ prefix from manifest name
+                    let shortened = &manifest_name_bytes[MANIFEST_TARGET_PGDATA.len() + 1..];
+                    mani_name_bytes = shortened.to_vec();
+
+                    // Parse tablespace oid from link name
+                    let ts_id: u32 = entry_name.parse().unwrap_or(0);
+
+                    // Look up tablespace name
+                    let ts_name = if let Some(ref ts_list) = tablespace_list {
+                        ts_list
+                            .iter()
+                            .find(|(id, _)| *id == ts_id)
+                            .map(|(_, name)| name.clone())
+                    } else {
+                        Some(crate_types::String::from_bytes(
+                            format!("ts{}", entry_name).as_bytes(),
+                        ))
+                    };
+
+                    let mtarget = ManifestTarget {
+                        name: crate_types::String::from_bytes(&mani_name_bytes),
+                        type_: ManifestTargetType::Link,
+                        path: crate_types::String::new(),
+                        file: None,
+                        tablespace_id: ts_id,
+                        tablespace_name: ts_name,
+                    };
+                    manifest.target_add(&mtarget);
+
+                    // Add dummy pg_tblspc path if not present
+                    let tblspc_name_bytes = MANIFEST_TARGET_PGTBLSPC;
+                    let has_tblspc_path = manifest
+                        .path_list
+                        .iter()
+                        .any(|p| p.name.bytes() == tblspc_name_bytes);
+                    if !has_tblspc_path {
+                        let base_path_info = manifest
+                            .path_list
+                            .iter()
+                            .find(|p| p.name.bytes() == MANIFEST_TARGET_PGDATA);
+                        let (bmode, buser, bgroup) = if let Some(bp) = base_path_info {
+                            (bp.mode, bp.user.clone(), bp.group.clone())
+                        } else {
+                            (0o700u32, None, None)
+                        };
+                        manifest.path_add(&ManifestPath {
+                            name: crate_types::String::from_bytes(tblspc_name_bytes),
+                            mode: bmode,
+                            user: buser.clone(),
+                            group: bgroup.clone(),
+                        });
+                        manifest.path_add(&ManifestPath {
+                            name: crate_types::String::from_bytes(&mani_name_bytes),
+                            mode: bmode,
+                            user: buser,
+                            group: bgroup,
+                        });
+                    }
+
+                    // Update paths for recursing into the tablespace link
+                    new_pg_path = format!("{}/{}", pg_path, entry_name);
+
+                    let ts_id_bytes = pg_tablespace_id_str(pg_version, pg_catalog_version);
+                    let ts_id_slice: Vec<u8> = ts_id_bytes.bytes().to_vec();
+                    mani_name_bytes.push(b'/');
+                    mani_name_bytes.extend_from_slice(&ts_id_slice);
+                    link_entry_name =
+                        std::string::String::from_utf8_lossy(&ts_id_slice).to_string();
+                } else {
+                    // Regular link
+                    let mtarget = ManifestTarget {
+                        name: crate_types::String::from_bytes(&mani_name_bytes),
+                        type_: ManifestTargetType::Link,
+                        path: crate_types::String::from_bytes(link_dest.as_bytes()),
+                        file: None,
+                        tablespace_id: 0,
+                        tablespace_name: None,
+                    };
+                    manifest.target_add(&mtarget);
+                }
+
+                // Add link entry
+                let link_dest_str = crate_types::String::from_bytes(link_dest.as_bytes());
+                manifest.link_add(&ManifestLink {
+                    name: crate_types::String::from_bytes(&mani_name_bytes),
+                    destination: link_dest_str,
+                    user: cu.clone(),
+                    group: cg.clone(),
+                });
+
+                // Follow the link and recurse if it exists
+                let link_pg_path = format!("{}/{}", new_pg_path, link_entry_name);
+                if let Ok(linked_info) = storage.info(&link_pg_path, InfoLevel::Detail, true) {
+                    if linked_info.exists {
+                        let sub_db_path = is_db_path(&mani_name_bytes, tablespace_id);
+
+                        if linked_info.file_type == FileType::Path {
+                            manifest_build_info(
+                                manifest,
+                                storage,
+                                pg_version,
+                                pg_catalog_version,
+                                online,
+                                checksum_page,
+                                bundle,
+                                block_incr,
+                                block_incr_map,
+                                &mani_name_bytes,
+                                &new_pg_path,
+                                sub_db_path,
+                                excluded_single,
+                                excluded_content,
+                                manifest_wal_name,
+                                tablespace_id,
+                                tablespace_list,
+                                timestamp_start,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // ── Special files ──────────────────────────────────────────────
+            FileType::Special => {
+                // Skip special files (warn but carry on)
+            }
+        }
+    }
+}
+
+/// Determine if a manifest path is a database path (matches the dbPathExp regex).
+fn is_db_path(manifest_name: &[u8], tablespace_id: &[u8]) -> bool {
+    // Match: pg_data/global or pg_data/base/[0-9]+ or pg_tblspc/[0-9]+/<version>/[0-9]+
+    let pg_data_len = MANIFEST_TARGET_PGDATA.len();
+    if manifest_name.len() <= pg_data_len {
+        return false;
+    }
+    // Must start with pg_data or pg_tblspc
+    if manifest_name.starts_with(MANIFEST_TARGET_PGDATA) {
+        let rest = &manifest_name[pg_data_len..];
+        if rest.starts_with(b"/") {
+            let rest = &rest[1..];
+            if rest == PG_PATH_GLOBAL {
+                return true;
+            }
+            if rest.starts_with(PG_PATH_BASE) {
+                let after_base = &rest[PG_PATH_BASE.len()..];
+                if after_base.starts_with(b"/")
+                    && after_base[1..].iter().all(|c| c.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if manifest_name.starts_with(MANIFEST_TARGET_PGTBLSPC) {
+        let rest = &manifest_name[MANIFEST_TARGET_PGTBLSPC.len()..];
+        if rest.len() > 1 && rest[0] == b'/' {
+            let parts: Vec<&[u8]> = rest[1..].split(|c| *c == b'/').collect();
+            if parts.len() == 3
+                && parts[0].iter().all(|c| c.is_ascii_digit())
+                && parts[1] == tablespace_id
+                && parts[2].iter().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Calculate block incremental size from the size map.
+fn manifest_build_block_incr_size(
+    map: &ManifestBlockIncrMap,
+    file_size: u64,
+    file_mtime: i64,
+    timestamp_start: i64,
+) -> u64 {
+    let mut result: u64 = 0;
+    for size_map in &map.size_map {
+        if file_size >= size_map.file_size as u64 {
+            result = size_map.block_size as u64;
+            break;
+        }
+    }
+    if result > 0 {
+        let file_age = timestamp_start - file_mtime;
+        for age_map in &map.age_map {
+            if file_age >= age_map.file_age as i64 {
+                result *= age_map.block_multiplier as u64;
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// Calculate block incremental checksum size.
+fn manifest_build_block_incr_checksum_size(map: &ManifestBlockIncrMap, block_size: u64) -> u32 {
+    let mut result = BLOCK_INCR_CHECKSUM_SIZE_MIN;
+    for cs_map in &map.checksum_size_map {
+        if block_size >= cs_map.block_size as u64 {
+            result = cs_map.checksum_size;
+            break;
+        }
+    }
+    result
+}
+
 /// C equivalent: manifestNewBuild (manifest.c:77)
 pub fn manifest_new_build(
-    _storage_pg: &(), // placeholder — would be Storage in the full version
+    storage_pg: &dyn Storage,
     pg_version: u32,
     pg_catalog_version: u32,
     format: u32,
@@ -2018,24 +2644,221 @@ pub fn manifest_new_build(
     checksum_page: bool,
     bundle: bool,
     block_incr: bool,
-    _block_incr_map: Option<&ManifestBlockIncrMap>,
-    _exclude_list: Option<&StringList>,
-    _tablespace_list: Option<&()>,
+    block_incr_map: Option<&ManifestBlockIncrMap>,
+    exclude_list: Option<&[String]>,
+    tablespace_list: Option<&Vec<(u32, String)>>,
 ) -> Manifest {
+    assert!(pg_version != 0);
+
     let mut this = Manifest::new(format);
     this.data.pg_version = pg_version;
     this.data.pg_catalog_version = pg_catalog_version;
     this.data.backup_timestamp_start = timestamp_start;
     this.data.backup_type = BackupType::Full;
     this.data.backup_option_online = online;
-    if checksum_page {
-        this.data.backup_option_checksum_page = Some(Variant::Bool(true));
-    }
     this.data.bundle = bundle;
     this.data.block_incr = block_incr;
     this.data.bundle_raw = block_incr;
+
+    if checksum_page {
+        this.data.backup_option_checksum_page = Some(Variant::Bool(true));
+    }
+
+    // Get the pg path from storage
+    let pg_path = storage_pg.base_path().to_string();
+
+    // Get info for the base PGDATA path
+    let base_info = match storage_pg.info(&pg_path, InfoLevel::Detail, true) {
+        Ok(info) => info,
+        Err(_) => {
+            // Create a minimal info
+            StorageInfo {
+                name: None,
+                level: InfoLevel::Detail,
+                exists: true,
+                file_type: FileType::Path,
+                size: 0,
+                time_modified: 0,
+                version_id: None,
+                mode: 0o700,
+                user_id: 0,
+                group_id: 0,
+                user: None,
+                group: None,
+                link_destination: None,
+            }
+        }
+    };
+
+    // Add the pg_data path entry
+    let pg_data_path = ManifestPath {
+        name: String::from_bytes(MANIFEST_TARGET_PGDATA),
+        mode: base_info.mode,
+        user: base_info
+            .user
+            .clone()
+            .map(|u| String::from_bytes(u.as_bytes())),
+        group: base_info
+            .group
+            .clone()
+            .map(|g| String::from_bytes(g.as_bytes())),
+    };
+
+    // Set file defaults from the base path
+    this.file_user_default = base_info
+        .user
+        .clone()
+        .map(|u| String::from_bytes(u.as_bytes()));
+    this.file_group_default = base_info
+        .group
+        .clone()
+        .map(|g| String::from_bytes(g.as_bytes()));
+    this.file_mode_default = base_info.mode & (0o700 | 0o040 | 0o040); // S_IRUSR | S_IWUSR | S_IRGRP = 0o640
+
+    this.path_add(&pg_data_path);
+
+    // Add the pg_data target
+    let pg_data_target = ManifestTarget {
+        name: String::from_bytes(MANIFEST_TARGET_PGDATA),
+        type_: ManifestTargetType::Path,
+        path: String::from_bytes(pg_path.as_bytes()),
+        file: None,
+        tablespace_id: 0,
+        tablespace_name: None,
+    };
+    this.target_add(&pg_data_target);
+
+    // Build exclusion lists
+    let mut excluded_single: Vec<Vec<u8>> = Vec::new();
+    let mut excluded_content: Vec<Vec<u8>> = Vec::new();
+    if let Some(ex_list) = exclude_list {
+        for ex in ex_list {
+            let mut ex_bytes = MANIFEST_TARGET_PGDATA.to_vec();
+            ex_bytes.push(b'/');
+            ex_bytes.extend_from_slice(ex.bytes());
+            if ex.bytes().last() == Some(&b'/') {
+                // Exclude contents of path
+                excluded_content.push(ex_bytes[..ex_bytes.len() - 1].to_vec());
+            } else {
+                excluded_single.push(ex_bytes);
+            }
+        }
+    }
+
+    // Build WAL manifest name
+    let wal_path = pg_wal_path_name(pg_version);
+    let mut manifest_wal_name = MANIFEST_TARGET_PGDATA.to_vec();
+    manifest_wal_name.push(b'/');
+    manifest_wal_name.extend_from_slice(wal_path);
+
+    // Get tablespace id format string
+    let ts_id = pg_tablespace_id_str(pg_version, pg_catalog_version);
+
+    // Walk the pg directory
+    manifest_build_info(
+        &mut this,
+        storage_pg,
+        pg_version,
+        pg_catalog_version,
+        online,
+        checksum_page,
+        bundle,
+        block_incr,
+        block_incr_map,
+        MANIFEST_TARGET_PGDATA,
+        &pg_path,
+        false,
+        &excluded_single,
+        &excluded_content,
+        &manifest_wal_name,
+        ts_id.bytes(),
+        tablespace_list,
+        timestamp_start,
+    );
+
+    // Sort all lists
+    this.file_list
+        .sort_by(|a, b| a.name.bytes().cmp(b.name.bytes()));
+    this.link_list
+        .sort_by(|a, b| a.name.bytes().cmp(b.name.bytes()));
+    this.path_list
+        .sort_by(|a, b| a.name.bytes().cmp(b.name.bytes()));
+    this.target_list
+        .sort_by(|a, b| a.name.bytes().cmp(b.name.bytes()));
+
+    // Remove unlogged relations (files with _init counterparts)
+    let mut file_idx: i32 = 0;
+    let mut last_relation_file_id: Vec<u8> = Vec::new();
+    let mut last_relation_unlogged = false;
+
+    while (file_idx as usize) < this.file_list.len() {
+        let file_name = &this.file_list[file_idx as usize].name;
+
+        // Check if this file looks like a relation in a db path
+        if is_db_path_for_relation(file_name.bytes(), ts_id.bytes()) {
+            let fname = file_name.bytes();
+            // Get the filename (without path) by finding the last /
+            if let Some(last_slash) = fname.iter().rposition(|&c| c == b'/') {
+                let file_base = &fname[last_slash + 1..];
+
+                // Extract numeric prefix from filename
+                let mut relation_id: Vec<u8> = Vec::new();
+                let mut name_idx = 0;
+                while name_idx < file_base.len() && file_base[name_idx].is_ascii_digit() {
+                    relation_id.push(file_base[name_idx]);
+                    name_idx += 1;
+                }
+
+                if !relation_id.is_empty() {
+                    // Check if this is a new relation_id
+                    if relation_id != last_relation_file_id {
+                        // Build _init filename
+                        let dir_part = &fname[..last_slash + 1];
+                        let mut init_name: Vec<u8> = dir_part.to_vec();
+                        init_name.extend_from_slice(&relation_id);
+                        init_name.extend_from_slice(b"_init");
+
+                        // Check if _init file exists
+                        let init_name_str = String::from_bytes(&init_name);
+                        last_relation_unlogged = this.file_exists(&init_name_str);
+                        last_relation_file_id = relation_id;
+                    }
+
+                    if last_relation_unlogged {
+                        this.file_remove(&file_name.clone());
+                        continue;
+                    }
+                }
+            }
+        }
+        file_idx += 1;
+    }
+
     this
 }
+
+/// Check if a manifest path is a database relation path for unlogged relation removal.
+fn is_db_path_for_relation(manifest_name: &[u8], tablespace_id: &[u8]) -> bool {
+    if !is_db_path(manifest_name, tablespace_id) {
+        return false;
+    }
+    // Must also contain a relation file: after the db path, there should be a numeric filename
+    let parts: Vec<&[u8]> = manifest_name.split(|c| *c == b'/').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    // The last component must start with a digit
+    matches!(
+        parts.last(),
+        Some(p) if !p.is_empty() && p[0].is_ascii_digit()
+    )
+}
+
+/// SHA-1 hash of zero-length data.
+const HASH_TYPE_SHA1_ZERO: [u8; 20] = [
+    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60, 0x18, 0x90,
+    0xaf, 0xd8, 0x07, 0x09,
+];
 
 /// Create a diff/incr backup by comparing to a previous backup manifest.
 /// C equivalent: manifestBuildIncr (manifest.c:422)

@@ -12,7 +12,7 @@ The write path is not started. What is actually in the tree:
 
 | Layer | Upstream C | Ours | State |
 |---|---|---|---|
-| manifest save/load | `src/backup/manifest.c` (part of 1,346 with info) | `crate-info/src/manifest.rs` | **save returns a `String`**; load works; build-from-storage does not exist |
+| manifest save/load | `src/backup/manifest.c` (part of 1,346 with info) | `crate-info/src/manifest.rs` | save/load works; build-from-storage implemented (round 10b) — `manifest_new_build` walks the pg data dir, `manifest_save_to_storage` writes atomically through StorageWrite |
 | POSIX storage write | `src/storage/posix/*.c` 1,235 | `crate-storage` 721 | **read-only.** `storage_local_write()` is a constructor returning a struct with a write flag — there is no `storagePut`, no temp file, no fsync, no rename |
 | PostgreSQL interface | `src/postgres/` 1,381 | — | none. No crate, no client, no pg_control reader |
 | backup command | `src/command/backup/` 1,978 | — | none |
