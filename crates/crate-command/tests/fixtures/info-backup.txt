@@ -1,0 +1,12 @@
+stanza: test
+    status: ok
+    cipher: none
+
+    db (current)
+        wal archive min/max (16): none present
+
+        full backup: 20261020-183843F
+            timestamp start/stop: 2026-10-20 18:38:43+00 / 2026-10-20 18:38:45+00
+            wal start/stop: 000000010000000000000009 / 000000010000000000000009
+            database size: 22.2MB, database backup size: 22.2MB
+            repo1: backup set size: 2.9MB, backup size: 2.9MB

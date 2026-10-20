@@ -44,6 +44,7 @@ compare() {
 [global]
 repo1-path=$repopath
 log-path=$WORK/log
+lock-path=$WORK/lock
 
 [test]
 pg1-path=$PG_PATH
@@ -93,6 +94,7 @@ if pg_isready -q -p "$PG_PORT" 2>/dev/null; then
 [global]
 repo1-path=$WORK/stanza/repo
 log-path=$WORK/log
+lock-path=$WORK/lock
 
 [test]
 pg1-path=$PG_PATH
@@ -106,7 +108,11 @@ EOF
 
     # ── Fixture 3: one full backup. Slow but it is the only fixture where the manifest matters.
     if [ "${T0_WITH_BACKUP:-0}" = "1" ]; then
-        if "$ORACLE" --config="$stanza_conf" --stanza=test --allow-root backup --type=full >"$WORK/backup.log" 2>&1; then
+        # --no-archive-check because the cluster is shared: its archive_command points at the
+        # fixture repository, which this script deletes and recreates on every run, so WAL pushes
+        # fail between runs and a plain backup would time out waiting for a segment. The backup
+        # itself is genuine — manifest, checksums and all — only the archive check is skipped.
+        if "$ORACLE" --config="$stanza_conf" --stanza=test --allow-root backup --type=full --no-archive-check >"$WORK/backup.log" 2>&1; then
             compare with-backup "$WORK/stanza/repo"
         else
             skip_on "with-backup: backup failed: $(tail -1 "$WORK/backup.log")"
