@@ -216,7 +216,32 @@ and positive controls (`gate-parity-test.sh`) for the surface check itself.
   all, which it then reported as "the test count collapsed to 0". Use a separate
   `CARGO_TARGET_DIR` for ad-hoc work, and let the gate hold its own `flock`.
 
-## 11. What this harness does not do
+## 11. Executor head-to-head: Cline's second chance (round 9a-d)
+
+Cline was demoted after round 8c (237 iterations, 0/5 symbols, self-revert, no commit). Round 9a-d
+was the deliberate retest on the smallest ticket in the project: one document, two committed byte
+fixtures, no generated tables, no file over 400 lines. Both runners now carry identical pressure
+caps (`nice -n 10`, `CARGO_BUILD_JOBS=2`) so the comparison measures the executor, not the
+scheduler.
+
+| | Cline 3.0.73 | opencode |
+|---|---|---|
+| iterations | 46 (38 then abort, 8 repair) | — |
+| input tokens | 1.93M, 1.80M of them cache reads | — |
+| cost | $0.057 | — |
+| lines produced | **20**, all type scaffolding and doc comments | — |
+| behaviour change | **none**: `info` output unchanged, T0 still 2/6 | — |
+| tests added | **0** (466 before, 466 after) | — |
+
+Verdict: **retired from the rotation.** Two rounds, two nulls, on opposite ends of the size
+spectrum — 8c was the largest ticket ever written and produced a self-revert; 9a-d is the smallest
+and produced unused structs. The common factor is not difficulty, it is that Cline answers
+"compile clean" instead of "behaviour correct", and our gate now measures behaviour.
+
+Keep it installed. It remains the cheapest thing to run a probe on, and the CPU/RSS advantage it
+showed earlier is real. It is not an executor for byte-compatibility work.
+
+## 12. What this harness does not do
 
 - No OS-level isolation. Denies are enforced by the tool's permission layer, not the kernel.
 - No guarantee that a single run is complete. The surface check catches missing symbols, not
