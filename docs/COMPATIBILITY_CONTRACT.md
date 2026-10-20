@@ -112,9 +112,9 @@ latency. peak RSS during manifest-write on large backups. startup time.
 None. This list stays empty unless the user explicitly approves a deviation. Approved
 deviations are documented with: date. reason. exact scope. affected artifact.
 
-## 10a. Proposed deviations, awaiting the user
+## 10a. Known gaps, accepted by the user
 
-### P1 — wrong passphrase on an encrypted repository (proposed 2026-10-20)
+### G1 — wrong passphrase on an encrypted repository (decided 2026-10-20)
 
 Upstream behaviour, measured against pgBackRest 2.60.0dev: with an incorrect
 `repo1-cipher-pass`, `info` decrypts the info file into garbage, fails while parsing it, and emits
@@ -130,17 +130,15 @@ status: error (other)
 Those bytes are arbitrary and routinely invalid UTF-8. The oracle's own `--output=json` is then not
 valid UTF-8: `json.load` fails with `UnicodeDecodeError` at byte 347 of a 1093-byte document.
 
-PgBackRust currently reports `code 3 / "missing stanza data"`, which is a different code and hides
-the real failure.
+**Decision: leave PgBackRust reporting `code 3 / "missing stanza data"`.** User's choice, 2026-10-20,
+from three options (clean code 99 with a documented deviation, byte-for-byte including garbage, leave
+it). Rationale for leaving it: the wrong-passphrase case is an operator error with a different remedy
+(fix the passphrase) from a genuinely missing stanza, both return a non-zero status code so monitoring
+still alarms, and reproducing invalid UTF-8 in our output would break every consumer of it.
 
-Options, with the recommended one first:
+Scope: `info` on an encrypted repository whose passphrase is wrong. Encrypted repositories with the
+correct passphrase are byte-identical (813 bytes, round 9a-g).
 
-1. **Code 99 and the FormatError/HINT structure, clean message.** No raw bytes. Documented here as
-   an approved deviation. Rationale: reproducing invalid UTF-8 inside JSON would break every
-   consumer of our output, which is a defect worth deviating from, and the code (99) plus the HINT
-   text still tells an operator exactly what went wrong.
-2. **Byte-for-byte, including the garbage.** Maximum fidelity, invalid UTF-8 output included.
-   Requires a byte-oriented message path rather than `String`.
-3. **Leave it.** Code 3 remains, documented as a known gap.
+Revisit if: `backup` or `restore` need to distinguish a bad passphrase from missing data, or a user
+reports the ambiguity as a problem. The same loaders serve all three commands.
 
-Not implemented pending the decision.
