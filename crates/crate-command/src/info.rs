@@ -116,6 +116,8 @@ struct RenderedBackup {
     label: String,
     backup_type: BackupType,
     prior: Option<String>,
+    /// List of backup labels this backup depends on (null for full backups).
+    backup_reference: Option<Vec<String>>,
     archive_start: Option<String>,
     archive_stop: Option<String>,
     backrest_format: u32,
@@ -135,10 +137,20 @@ struct RenderedBackup {
 
 impl RenderedBackup {
     fn from_data(data: &InfoBackupData, repo_key: u32) -> Self {
+        // Convert StringList reference to Vec<String>
+        let backup_reference = data.backup_reference.as_ref().map(|sl| {
+            let mut labels = Vec::with_capacity(sl.size() as usize);
+            for i in 0..sl.size() {
+                labels.push(sl.get(i).log_text());
+            }
+            labels
+        });
+
         Self {
             label: data.backup_label.log_text(),
             backup_type: data.backup_type,
             prior: data.backup_prior.as_ref().map(|s| s.log_text()),
+            backup_reference,
             archive_start: data.backup_archive_start.as_ref().map(|s| s.log_text()),
             archive_stop: data.backup_archive_stop.as_ref().map(|s| s.log_text()),
             backrest_format: data.backrest_format,
@@ -887,11 +899,16 @@ fn build_json_backup_entry(entry: &RenderedBackup) -> Variant {
         &entry.prior.as_ref().map(|s| var_new_str_z(s.as_bytes())),
     );
 
-    // reference (always emitted, may be null)
-    kv.put_var(
-        &PgString::from_bytes(b"reference"),
-        &None::<Variant>, // null for now; upstream emits null when None
-    );
+    // reference: array of labels for diff/incr, null for full
+    // Mirrors upstream backupListAdd() lines 537-539.
+    let reference_variant = entry.backup_reference.as_ref().map(|labels| {
+        let mut lst = VariantList::new();
+        for label in labels {
+            lst.add(&var_new_str_z(label.as_bytes()));
+        }
+        var_new_var_lst(&lst)
+    });
+    kv.put_var(&PgString::from_bytes(b"reference"), &reference_variant);
 
     // timestamp
     let mut timestamp_kv = KeyValue::new();
@@ -1260,13 +1277,10 @@ fn format_text_backup_with_list(group: &DbGroup, result: &mut String, backups: &
         result.push_str("none present\n");
     }
 
-    // Render each backup in the group.
-    // Upstream iterates dbGroup->backupList which is ordered oldest to newest (from backupList).
-    // For display, they appear in the order they were added (oldest first in the list).
-    // The fixture has entries newest-first, but since we only have one backup here, order
-    // between ascending and descending is identical. When a second backup exists, verify
-    // the sort direction matches upstream.
-    for backup in backups.iter().rev() {
+    // Render each backup in the group in the same order as the JSON array.
+    // Upstream iterates dbGroup->backupList which is ordered oldest to newest
+    // (ascending timestamp), matching the JSON backup[] array order.
+    for backup in backups.iter() {
         let type_str = match backup.backup_type {
             BackupType::Full => "full",
             BackupType::Diff => "diff",
@@ -1302,7 +1316,58 @@ fn format_text_backup_with_list(group: &DbGroup, result: &mut String, backups: &
             str_size_format(backup.info_repo_size),
             str_size_format(backup.info_repo_size_delta)
         ));
+
+        // backup reference total line (defect 3).
+        // Mirrors upstream formatTextBackup() lines 1110-1131.
+        feature_backup_reference_total(result, backup);
     }
+}
+
+/// Render the "backup reference total" line for backups that reference others.
+///
+/// Upstream `formatTextBackup()` splits the reference list into full/diff/incr counts
+/// by matching each label against the backup regex patterns. We determine the type
+/// from the label suffix: 'F' → full, 'D' → diff, 'I' → incr.
+fn feature_backup_reference_total(result: &mut String, backup: &RenderedBackup) {
+    let refs = match &backup.backup_reference {
+        Some(r) => r,
+        None => return,
+    };
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut full_count = 0u32;
+    let mut diff_count = 0u32;
+    let mut incr_count = 0u32;
+
+    for label in refs {
+        // Determine type from last character, matching upstream backupRegExp patterns.
+        if let Some(last) = label.as_bytes().last() {
+            match last {
+                b'F' => full_count += 1,
+                b'D' => diff_count += 1,
+                b'I' => incr_count += 1,
+                _ => full_count += 1, // unreachable for valid labels
+            }
+        }
+    }
+
+    let diff_text = if diff_count > 0 {
+        format!(", {} diff", diff_count)
+    } else {
+        String::new()
+    };
+    let incr_text = if incr_count > 0 {
+        format!(", {} incr", incr_count)
+    } else {
+        String::new()
+    };
+
+    result.push_str(&format!(
+        "            backup reference total: {} full{}{}\n",
+        full_count, diff_text, incr_text
+    ));
 }
 
 // ──── cmdInfo ──────────────────────────────────────────────────────────
@@ -1776,6 +1841,171 @@ mod tests {
         assert_eq!(
             output, expected,
             "output for --stanza=test with a backup must match info-backup.txt fixture"
+        );
+    }
+
+    /// Create a `backup.info` in the repo with one full and one diff backup
+    /// matching the committed `info-multibackup.json` / `info-multibackup.txt` fixtures.
+    fn setup_stanza_with_multibackup_repo(repo_dir: &std::path::Path) {
+        use crate_info::info_backup::{BackupType, info_backup_save_file};
+        use crate_info::info_pg::PG_VERSION_16;
+
+        let backup_dir = repo_dir.join("backup/test");
+        let archive_dir = repo_dir.join("archive/test");
+        std::fs::create_dir_all(&backup_dir).expect("create backup dir");
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+
+        let system_id: u64 = 7696811664993587904;
+        let format = crate_format::format::REPOSITORY_FORMAT_5;
+        let pg_catalog_version: u32 = 202309051;
+
+        // Write archive.info.
+        let archive = crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format);
+        crate_info::info_archive::info_archive_save_file(
+            &archive,
+            archive_dir.join("archive.info").to_str().unwrap(),
+        )
+        .expect("save archive.info");
+
+        // Build backup.info with two entries: full then diff.
+        let mut backup = crate_info::info_backup::InfoBackup::new(
+            PG_VERSION_16,
+            system_id,
+            pg_catalog_version,
+            format,
+        );
+
+        // Full backup: 20261020-191955F
+        let full_data = crate_info::info_backup::InfoBackupData {
+            backup_label: crate_types::String::from_std_str("20261020-191955F"),
+            backrest_format: format,
+            backrest_version: crate_types::String::from_bytes(b"2.60.0dev"),
+            backup_annotation: None,
+            backup_archive_start: Some(crate_types::String::from_std_str(
+                "000000010000000000000011",
+            )),
+            backup_archive_stop: Some(crate_types::String::from_std_str(
+                "000000010000000000000011",
+            )),
+            backup_info_repo_size: 3066719,
+            backup_info_repo_size_delta: 3066719,
+            backup_info_repo_size_map: None,
+            backup_info_repo_size_map_delta: None,
+            backup_info_size: 23251497,
+            backup_info_size_delta: 23251497,
+            backup_lsn_start: Some(crate_types::String::from_std_str("0/11000028")),
+            backup_lsn_stop: Some(crate_types::String::from_std_str("0/11000100")),
+            backup_pg_id: 1,
+            backup_prior: None,
+            backup_reference: None,
+            backup_timestamp_start: 1792523995,
+            backup_timestamp_stop: 1792523998,
+            backup_type: BackupType::Full,
+            backup_error: Some(false),
+            option_archive_check: false,
+            option_archive_copy: false,
+            option_backup_standby: false,
+            option_checksum_page: false,
+            option_compress: false,
+            option_hardlink: false,
+            option_online: false,
+        };
+        backup.data_add(&full_data);
+
+        // Diff backup: 20261020-191955F_20261020-191958D
+        let mut ref_list = crate_types::string_list::StringList::new();
+        ref_list.add_z(b"20261020-191955F");
+
+        let diff_data = crate_info::info_backup::InfoBackupData {
+            backup_label: crate_types::String::from_std_str("20261020-191955F_20261020-191958D"),
+            backrest_format: format,
+            backrest_version: crate_types::String::from_bytes(b"2.60.0dev"),
+            backup_annotation: None,
+            backup_archive_start: Some(crate_types::String::from_std_str(
+                "000000010000000000000012",
+            )),
+            backup_archive_stop: Some(crate_types::String::from_std_str(
+                "000000010000000000000012",
+            )),
+            backup_info_repo_size: 3066719,
+            backup_info_repo_size_delta: 405,
+            backup_info_repo_size_map: None,
+            backup_info_repo_size_map_delta: None,
+            backup_info_size: 23251497,
+            backup_info_size_delta: 8452,
+            backup_lsn_start: Some(crate_types::String::from_std_str("0/12000028")),
+            backup_lsn_stop: Some(crate_types::String::from_std_str("0/12000100")),
+            backup_pg_id: 1,
+            backup_prior: Some(crate_types::String::from_std_str("20261020-191955F")),
+            backup_reference: Some(ref_list),
+            backup_timestamp_start: 1792523998,
+            backup_timestamp_stop: 1792523999,
+            backup_type: BackupType::Diff,
+            backup_error: Some(false),
+            option_archive_check: false,
+            option_archive_copy: false,
+            option_backup_standby: false,
+            option_checksum_page: false,
+            option_compress: false,
+            option_hardlink: false,
+            option_online: false,
+        };
+        backup.data_add(&diff_data);
+
+        info_backup_save_file(
+            &mut backup,
+            backup_dir.join("backup.info").to_str().unwrap(),
+        )
+        .expect("save backup.info");
+    }
+
+    /// With `--stanza=test` on a stanza that has a full and diff backup, JSON output matches
+    /// info-multibackup.json (1273 bytes).
+    #[test]
+    fn test_cmd_info_multibackup_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-multibackup-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_stanza_with_multibackup_repo(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 1, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-multibackup.json"))
+            .expect("fixture info-multibackup.json must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test with two backups must match info-multibackup.json fixture"
+        );
+    }
+
+    /// With `--stanza=test` on a stanza that has a full and diff backup, text output matches
+    /// info-multibackup.txt (822 bytes).
+    #[test]
+    fn test_cmd_info_multibackup_text() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-multibackup-text-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_stanza_with_multibackup_repo(&tmp);
+        config::cfg_init(make_config_with_stanza(tmp.to_str().unwrap(), 0, "test"));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-multibackup.txt"))
+            .expect("fixture info-multibackup.txt must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test with two backups must match info-multibackup.txt fixture"
         );
     }
 }
