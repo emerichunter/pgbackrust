@@ -383,3 +383,67 @@ fn one_shot(cipher: &mut CipherBlock, data: &[u8]) -> Result<Vec<u8>> {
     cipher.finish(&mut out)?;
     Ok(out)
 }
+
+// ── Pack constructors ────────────────────────────────────────────────────
+
+/// Deserialise a `CipherBlock` from its pack representation.
+///
+/// Mirrors `cipherBlockNewPack()` (cipherBlock.c:447-463).
+///
+/// Pack layout:
+/// ```text
+/// u64   mode       (CIPHER_MODE_ENCRYPT or CIPHER_MODE_DECRYPT)
+/// spec  CipherSpec (type, digest, pass)
+/// u32   header     (0 = Magic, 1 = None)
+/// ```
+///
+/// # Errors
+/// FormatError when the pack is malformed, or crypto errors from the spec/passphrase.
+pub fn cipher_block_new_pack(pack_data: &[u8]) -> Result<CipherBlock> {
+    use crate::spec::CipherSpec;
+    use crate_pack::{PackRead, ReadParam};
+
+    let mut reader = PackRead::new(pack_data);
+
+    let mode_u64 = reader.read_u64(ReadParam::Default)?;
+    let spec = CipherSpec::from_pack(&mut reader)?;
+    let header_u32 = reader.read_u32(ReadParam::Default)?;
+
+    let mode = if mode_u64 == crate::spec::CIPHER_MODE_DECRYPT {
+        CipherMode::Decrypt
+    } else {
+        CipherMode::Encrypt
+    };
+
+    let header = if header_u32 == 0 {
+        CipherBlockHeader::Magic
+    } else {
+        CipherBlockHeader::None
+    };
+
+    Ok(CipherBlock::new(mode, spec.pass(), spec.digest(), header))
+}
+
+/// Add a block cipher if the repository is encrypted.
+///
+/// Mirrors `cipherBlockFilterGroupAdd()` (cipherBlock.c:466-482): when the cipher type is
+/// [`CIPHER_TYPE_NONE`] the function is a no-op.
+///
+/// In the C IO framework this inserts a filter into a group; here it returns `Some(cipher)` when
+/// the repository is encrypted so the caller can run the cipher inline.
+#[must_use]
+pub fn cipher_block_filter_group_add(
+    mode: CipherMode,
+    spec: &crate::spec::CipherSpec,
+) -> Option<CipherBlock> {
+    if spec.cipher_type() == crate::spec::CIPHER_TYPE_NONE {
+        None
+    } else {
+        Some(CipherBlock::new(
+            mode,
+            spec.pass(),
+            spec.digest(),
+            CipherBlockHeader::Magic,
+        ))
+    }
+}

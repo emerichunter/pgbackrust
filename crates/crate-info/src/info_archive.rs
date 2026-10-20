@@ -12,7 +12,7 @@ use crate_error::{Error, Result, error_type};
 use crate_types::String;
 
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType, info_pg_archive_id, pg_version_to_str};
-use super::{build_info_bytes, parse_info_bytes};
+use super::{build_info_bytes, info_decrypt_file, parse_info_bytes};
 use crate_format::format::PROJECT_VERSION;
 
 /// Archive info object — holds the database history from `archive.info`.
@@ -174,17 +174,31 @@ pub fn info_archive_id_history_match(
     }
 }
 
-/// Load archive info from a file on disk (without crate-storage dependency).
+/// Load archive info from a file on disk, optionally decrypting with the given passphrase.
 /// C equivalent: infoArchiveLoadFile
 /// Uses std::fs for file operations. Tries file then file.copy.
-pub fn info_archive_load_file(file_name: &str) -> Result<InfoArchive> {
+pub fn info_archive_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Result<InfoArchive> {
     let paths = [file_name.to_string(), format!("{}.copy", file_name)];
     let mut last_err: Option<Error> = None;
 
     for i in 0..paths.len() {
         let path = &paths[i];
         if let Ok(bytes) = std::fs::read(path.clone()) {
-            let result = info_archive_new_load(&bytes);
+            let data = if let Some(pass) = cipher_pass {
+                match info_decrypt_file(&bytes, pass) {
+                    Ok(decrypted) => decrypted,
+                    Err(err) => {
+                        last_err = Some(Error::throw(
+                            error_type("crypto"),
+                            err.message().to_string(),
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                bytes
+            };
+            let result = info_archive_new_load(&data);
             if result.is_ok() {
                 return result;
             }

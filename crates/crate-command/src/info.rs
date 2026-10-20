@@ -22,8 +22,8 @@
 )]
 
 use crate_config::config::{
-    cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_seq,
-    cfg_option_str_null, cfg_option_test, cfg_option_valid,
+    cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null,
+    cfg_option_seq, cfg_option_str_null, cfg_option_test, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_error::{error_instance_of, error_type};
@@ -514,6 +514,7 @@ fn info_update_stanza(
     stanza_name: &str,
     stanza_exists: bool,
     repo_key: usize,
+    cipher_pass: Option<&str>,
 ) {
     if !stanza_exists {
         stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_MISSING_STANZA_PATH;
@@ -524,7 +525,7 @@ fn info_update_stanza(
     let archive_abs = storage_abs(storage, &format!("archive/{}/archive.info", stanza_name));
 
     // Load backup.info; a missing file means the stanza has no data yet.
-    let backup_info = match info_backup_load_file(&backup_abs) {
+    let backup_info = match info_backup_load_file(&backup_abs, cipher_pass.map(|p| p.as_bytes())) {
         Ok(info) => info,
         Err(err) => {
             if error_instance_of(&err, error_type("file-missing")) {
@@ -539,7 +540,8 @@ fn info_update_stanza(
     };
 
     // archive.info must exist when backup.info exists.
-    let archive_info = match info_archive_load_file(&archive_abs) {
+    let archive_info = match info_archive_load_file(&archive_abs, cipher_pass.map(|p| p.as_bytes()))
+    {
         Ok(info) => info,
         Err(err) => {
             stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OTHER;
@@ -651,6 +653,14 @@ fn collect_stanzas(
             4
         };
 
+        let cipher_pass = if cfg_option_valid(ConfigOption::RepoCipherPass)
+            && cfg_option_test(ConfigOption::RepoCipherPass)
+        {
+            cfg_option_idx_str_null(ConfigOption::RepoCipherPass, repo_idx)
+        } else {
+            None
+        };
+
         let stanzas = list_stanzas(&storage).unwrap_or_default();
         let repo_key = repo_idx + 1;
 
@@ -708,6 +718,7 @@ fn collect_stanzas(
                 &stanza_name_owned,
                 stanza_exists_on_this_repo,
                 repo_key,
+                cipher_pass.as_deref(),
             );
         }
     }
@@ -2006,6 +2017,338 @@ mod tests {
         assert_eq!(
             output, expected,
             "output for --stanza=test with two backups must match info-multibackup.txt fixture"
+        );
+    }
+
+    // ── Cipher (encrypted repository) tests ────────────────────────────
+
+    /// Config helper that enables repo1-cipher-type=aes-256-cbc with a passphrase.
+    fn make_config_with_cipher(
+        repo_path: &str,
+        output_sequence: u8,
+        stanza: &str,
+        cipher_pass: &str,
+    ) -> Config {
+        let mut config = make_config_with_stanza(repo_path, output_sequence, stanza);
+
+        let rct_idx = ConfigOption::RepoCipherType as usize;
+        config.options[rct_idx].valid = true;
+        config.options[rct_idx].data_type = ConfigOptionDataType::StringId;
+        config.options[rct_idx].group = true;
+        config.options[rct_idx].group_id = 1;
+        config.options[rct_idx].index_name = vec!["repo1-cipher-type".to_string()];
+        let aes_id = crate_crypto::spec::CIPHER_TYPE_AES_256_CBC;
+        config.options[rct_idx].index = vec![config::ConfigOptionValue {
+            set: true,
+            negate: false,
+            reset: false,
+            sequence: 0,
+            source: ConfigSource::Param,
+            display: Some("aes-256-cbc".to_string()),
+            default_value: None,
+            value: Some(CfgValue::StringId(aes_id)),
+        }];
+
+        let rcp_idx = ConfigOption::RepoCipherPass as usize;
+        config.options[rcp_idx].valid = true;
+        config.options[rcp_idx].data_type = ConfigOptionDataType::String;
+        config.options[rcp_idx].group = true;
+        config.options[rcp_idx].group_id = 1;
+        config.options[rcp_idx].index_name = vec!["repo1-cipher-pass".to_string()];
+        config.options[rcp_idx].index = vec![config::ConfigOptionValue {
+            set: true,
+            negate: false,
+            reset: false,
+            sequence: 0,
+            source: ConfigSource::Param,
+            display: Some(cipher_pass.to_string()),
+            default_value: None,
+            value: Some(CfgValue::Str(cipher_pass.to_string())),
+        }];
+
+        config
+    }
+
+    /// Create a stanza repo with the data from the committed `info-cipher.json/.txt` fixtures.
+    fn setup_cipher_stanza_repo(repo_dir: &std::path::Path, cipher_pass: &str) {
+        use crate_crypto::cipher_block::{CipherBlockHeader, encrypt_one_shot};
+        use crate_crypto::hash::HASH_TYPE_SHA1;
+        use crate_info::info_archive::info_archive_save_file;
+        use crate_info::info_backup::{BackupType, info_backup_save_file};
+        use crate_info::info_pg::PG_VERSION_16;
+
+        let backup_dir = repo_dir.join("backup/test");
+        let archive_dir = repo_dir.join("archive/test");
+        std::fs::create_dir_all(&backup_dir).expect("create backup dir");
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+
+        let system_id: u64 = 7696811664993587904;
+        let format = crate_format::format::REPOSITORY_FORMAT_5;
+        let pg_catalog_version: u32 = 202309051;
+
+        // Write archive.info encrypted.
+        let archive = crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format);
+        let archive_bytes = archive.save_to_bytes().bytes().to_vec();
+        let enc_archive = encrypt_one_shot(
+            cipher_pass.as_bytes(),
+            HASH_TYPE_SHA1,
+            CipherBlockHeader::Magic,
+            &archive_bytes,
+        )
+        .expect("encrypt archive.info");
+        std::fs::write(archive_dir.join("archive.info"), &enc_archive).expect("write archive.info");
+        std::fs::write(archive_dir.join("archive.info.copy"), &enc_archive)
+            .expect("write archive.info.copy");
+
+        // Build backup.info with the data from fixture "20261020-192014F".
+        let mut backup = crate_info::info_backup::InfoBackup::new(
+            PG_VERSION_16,
+            system_id,
+            pg_catalog_version,
+            format,
+        );
+
+        let backup_data = crate_info::info_backup::InfoBackupData {
+            backup_label: crate_types::String::from_std_str("20261020-192014F"),
+            backrest_format: format,
+            backrest_version: crate_types::String::from_bytes(b"2.60.0dev"),
+            backup_annotation: None,
+            backup_archive_start: Some(crate_types::String::from_std_str(
+                "000000010000000000000014",
+            )),
+            backup_archive_stop: Some(crate_types::String::from_std_str(
+                "000000010000000000000014",
+            )),
+            backup_info_repo_size: 3092352,
+            backup_info_repo_size_delta: 3092352,
+            backup_info_repo_size_map: None,
+            backup_info_repo_size_map_delta: None,
+            backup_info_size: 23251496,
+            backup_info_size_delta: 23251496,
+            backup_lsn_start: Some(crate_types::String::from_std_str("0/14000028")),
+            backup_lsn_stop: Some(crate_types::String::from_std_str("0/14000100")),
+            backup_pg_id: 1,
+            backup_prior: None,
+            backup_reference: None,
+            backup_timestamp_start: 1792524014,
+            backup_timestamp_stop: 1792524017,
+            backup_type: BackupType::Full,
+            backup_error: Some(false),
+            option_archive_check: false,
+            option_archive_copy: false,
+            option_backup_standby: false,
+            option_checksum_page: false,
+            option_compress: false,
+            option_hardlink: false,
+            option_online: false,
+        };
+        backup.data_add(&backup_data);
+
+        let backup_bytes = backup.save_to_bytes().bytes().to_vec();
+        let enc_backup = encrypt_one_shot(
+            cipher_pass.as_bytes(),
+            HASH_TYPE_SHA1,
+            CipherBlockHeader::Magic,
+            &backup_bytes,
+        )
+        .expect("encrypt backup.info");
+        let backup_info_path = backup_dir.join("backup.info");
+        std::fs::write(&backup_info_path, &enc_backup).expect("write backup.info");
+        std::fs::write(backup_dir.join("backup.info.copy"), &enc_backup)
+            .expect("write backup.info.copy");
+
+        // Also save unencrypted copies for plaintext cipher config tests.
+        info_archive_save_file(
+            &archive,
+            archive_dir.join("archive.info.plain").to_str().unwrap(),
+        )
+        .expect("save archive.info plain");
+        info_backup_save_file(
+            &mut backup,
+            backup_dir.join("backup.info.plain").to_str().unwrap(),
+        )
+        .expect("save backup.info plain");
+    }
+
+    /// With `--stanza=test` on a stanza encrypted with aes-256-cbc, JSON output matches
+    /// info-cipher.json (813 bytes).
+    #[test]
+    fn test_cmd_info_cipher_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-cipher-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_cipher_stanza_repo(&tmp, "test-cipher-pass");
+
+        // Use plaintext copies for fixture comparison — the cipher field comes from config.
+        // Move plain files in place of the encrypted ones.
+        let backup_dir = tmp.join("backup/test");
+        let archive_dir = tmp.join("archive/test");
+        std::fs::rename(
+            archive_dir.join("archive.info.plain"),
+            archive_dir.join("archive.info"),
+        )
+        .expect("rename archive.info");
+        std::fs::rename(
+            backup_dir.join("backup.info.plain"),
+            backup_dir.join("backup.info"),
+        )
+        .expect("rename backup.info");
+
+        config::cfg_init(make_config_with_cipher(
+            tmp.to_str().unwrap(),
+            1,
+            "test",
+            "test-cipher-pass",
+        ));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-cipher.json"))
+            .expect("fixture info-cipher.json must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test with cipher must match info-cipher.json fixture"
+        );
+    }
+
+    /// With `--stanza=test` on a stanza encrypted with aes-256-cbc, text output matches
+    /// info-cipher.txt (444 bytes).
+    #[test]
+    fn test_cmd_info_cipher_text() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-cipher-text-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_cipher_stanza_repo(&tmp, "test-cipher-pass");
+
+        // Use plaintext copies.
+        let backup_dir = tmp.join("backup/test");
+        let archive_dir = tmp.join("archive/test");
+        std::fs::rename(
+            archive_dir.join("archive.info.plain"),
+            archive_dir.join("archive.info"),
+        )
+        .expect("rename archive.info");
+        std::fs::rename(
+            backup_dir.join("backup.info.plain"),
+            backup_dir.join("backup.info"),
+        )
+        .expect("rename backup.info");
+
+        config::cfg_init(make_config_with_cipher(
+            tmp.to_str().unwrap(),
+            0,
+            "test",
+            "test-cipher-pass",
+        ));
+
+        let output = info_render();
+
+        let fixture = std::fs::read(fixtures_dir().join("info-cipher.txt"))
+            .expect("fixture info-cipher.txt must exist");
+        let expected = String::from_utf8(fixture).expect("fixture must be valid UTF-8");
+
+        assert_eq!(
+            output, expected,
+            "output for --stanza=test with cipher must match info-cipher.txt fixture"
+        );
+    }
+
+    /// Decrypt encrypted info files with the correct passphrase and verify the data loads.
+    #[test]
+    fn test_cmd_info_cipher_decrypt() {
+        use crate_info::info_archive::info_archive_load_file;
+        use crate_info::info_backup::info_backup_load_file;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-cipher-decrypt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_cipher_stanza_repo(&tmp, "test-cipher-pass");
+
+        // Act — read encrypted files directly via loaders.
+        let backup_path = tmp.join("backup/test/backup.info");
+        let archive_path = tmp.join("archive/test/archive.info");
+
+        let backup = info_backup_load_file(
+            backup_path.to_str().unwrap(),
+            Some("test-cipher-pass".as_bytes()),
+        );
+        assert!(
+            backup.is_ok(),
+            "encrypted backup.info must load with correct passphrase: {:?}",
+            backup.err()
+        );
+
+        let archive = info_archive_load_file(
+            archive_path.to_str().unwrap(),
+            Some("test-cipher-pass".as_bytes()),
+        );
+        assert!(
+            archive.is_ok(),
+            "encrypted archive.info must load with correct passphrase: {:?}",
+            archive.err()
+        );
+
+        // Ensure data is correct.
+        let bi = backup.unwrap();
+        assert_eq!(bi.backup_data_total(), 1);
+        assert_eq!(
+            bi.backup_data(0).backup_label.log_text(),
+            "20261020-192014F"
+        );
+    }
+
+    /// Wrong passphrase must produce a crypto error, matching upstream behaviour.
+    #[test]
+    fn test_cmd_info_cipher_wrong_passphrase() {
+        use crate_info::info_archive::info_archive_load_file;
+        use crate_info::info_backup::info_backup_load_file;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "pgbackrust-test-cipher-wrong-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        setup_cipher_stanza_repo(&tmp, "test-cipher-pass");
+
+        let backup_path = tmp.join("backup/test/backup.info");
+        let archive_path = tmp.join("archive/test/archive.info");
+
+        // Wrong passphrase must fail with crypto error.
+        let err_backup =
+            info_backup_load_file(backup_path.to_str().unwrap(), Some("wrong-pass".as_bytes()))
+                .expect_err("wrong passphrase must fail");
+
+        // The wrapped error contains a crypto error about the cipher.
+        let msg = err_backup.message();
+        assert!(
+            msg.contains("crypto")
+                || msg.contains("cipher")
+                || msg.contains("flush")
+                || msg.contains("invalid"),
+            "wrong passphrase error must mention crypto/cipher: {msg}"
+        );
+
+        // Also test archive.info.
+        let err_archive = info_archive_load_file(
+            archive_path.to_str().unwrap(),
+            Some("wrong-pass".as_bytes()),
+        )
+        .expect_err("wrong passphrase must fail for archive");
+        assert!(
+            err_archive.message().contains("crypto") || err_archive.message().contains("cipher"),
+            "archive wrong passphrase must mention crypto"
         );
     }
 }

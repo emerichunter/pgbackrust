@@ -16,7 +16,7 @@ use crate_types::string_list::StringList;
 use crate_types::variant::{Variant, var_dup, var_kv};
 
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType};
-use super::{InfoSection, build_info_bytes, parse_info_bytes};
+use super::{InfoSection, build_info_bytes, info_decrypt_file, parse_info_bytes};
 use crate_format::format::PROJECT_VERSION;
 
 // ── Backup type ──────────────────────────────────────────────────────────
@@ -653,16 +653,30 @@ pub fn info_backup_data_to_log(data: &InfoBackupData) -> String {
     )
 }
 
-/// Load backup info from a file on disk.
+/// Load backup info from a file on disk, optionally decrypting with the given passphrase.
 /// C equivalent: infoBackupLoadFile
-pub fn info_backup_load_file(file_name: &str) -> Result<InfoBackup> {
+pub fn info_backup_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Result<InfoBackup> {
     let paths = [file_name.to_string(), format!("{}.copy", file_name)];
     let mut last_err: Option<Error> = None;
 
     for i in 0..paths.len() {
         let path = &paths[i];
         if let Ok(bytes) = std::fs::read(path.clone()) {
-            let result = info_backup_new_load(&bytes);
+            let data = if let Some(pass) = cipher_pass {
+                match info_decrypt_file(&bytes, pass) {
+                    Ok(decrypted) => decrypted,
+                    Err(err) => {
+                        last_err = Some(Error::throw(
+                            error_type("crypto"),
+                            err.message().to_string(),
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                bytes
+            };
+            let result = info_backup_new_load(&data);
             if result.is_ok() {
                 return result;
             }
@@ -701,8 +715,11 @@ HINT: has a stanza-create been performed?",
 
 /// Load backup info and reconstruct it by cross-referencing manifests on disk.
 /// C equivalent: infoBackupLoadFileReconstruct
-pub fn info_backup_load_file_reconstruct(file_name: &str) -> Result<InfoBackup> {
-    let mut info_backup = info_backup_load_file(file_name)?;
+pub fn info_backup_load_file_reconstruct(
+    file_name: &str,
+    cipher_pass: Option<&[u8]>,
+) -> Result<InfoBackup> {
+    let mut info_backup = info_backup_load_file(file_name, cipher_pass)?;
 
     // Phase 1: remove backups whose manifests are missing
     let mut idx = 0;

@@ -339,7 +339,7 @@ fn test_info_archive_id_history_match() {
 
 #[test]
 fn test_info_archive_load_file() {
-    let result = info_archive_load_file("/nonexistent/path/archive.info");
+    let result = info_archive_load_file("/nonexistent/path/archive.info", None);
     assert!(result.is_err());
 
     let tmp_dir = "/tmp/pgbackrust_test_archive";
@@ -350,7 +350,7 @@ fn test_info_archive_load_file() {
     let save_result = info_archive_save_file(&ar, &file_path);
     assert!(save_result.is_ok());
 
-    let load_result = info_archive_load_file(&file_path);
+    let load_result = info_archive_load_file(&file_path, None);
     assert!(load_result.is_ok());
     let ar_loaded = load_result.unwrap();
     assert_eq!(ar_loaded.info_pg.data_total(), 1);
@@ -691,7 +691,7 @@ fn test_info_backup_save_load_file() {
     let save_result = info_backup_save_file(&mut ib, &file_path);
     assert!(save_result.is_ok());
 
-    let load_result = info_backup_load_file(&file_path);
+    let load_result = info_backup_load_file(&file_path, None);
     assert!(load_result.is_ok());
     let ib_loaded = load_result.unwrap();
     assert_eq!(ib_loaded.pg_data_total(), 1);
@@ -704,7 +704,7 @@ fn test_info_backup_save_load_file() {
 
 #[test]
 fn test_info_backup_load_file_not_found() {
-    let result = info_backup_load_file("/nonexistent/path/backup.info");
+    let result = info_backup_load_file("/nonexistent/path/backup.info", None);
     assert!(result.is_err());
 }
 

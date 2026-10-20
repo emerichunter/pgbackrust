@@ -20,6 +20,7 @@ pub mod info_backup;
 pub mod info_pg;
 pub mod manifest;
 
+use crate_crypto::cipher_block::decrypt_one_shot;
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_error::{Error, Result, error_type};
 use crate_types::String;
@@ -307,4 +308,17 @@ pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String)
     result.cat_chr(b'\n');
 
     result
+}
+
+/// Decrypt an info file that was written with format-5 block cipher (SHA-1 digest).
+///
+/// Format 5 encrypted files start with `Salted__` + salt, then AES-256-CBC ciphertext.
+/// This is the same format that `openssl enc -d -aes-256-cbc` reads.
+///
+/// # Errors
+/// CryptoError `cipher header invalid` when the data does not begin with `Salted__`,
+/// or `unable to flush` when the passphrase is wrong (padding check fails).
+pub fn info_decrypt_file(data: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
+    decrypt_one_shot(passphrase, HASH_TYPE_SHA1, data)
+        .map_err(|err| Error::throw(error_type("crypto"), err.message()))
 }
