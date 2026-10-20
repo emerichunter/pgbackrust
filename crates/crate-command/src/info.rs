@@ -8,6 +8,8 @@
 //! - `--output=json --stanza=<missing>` produces a single-element JSON array describing the
 //!   missing stanza (status code 1, lock sub-object, empty archive/backup/db arrays).
 //! - `--output=text --stanza=<missing>` produces "stanza: <name>\n    status: error (missing stanza path)\n".
+//! - `--output=json --stanza=<existing_no_backup>` produces status code 2 ("no valid backups")
+//!   with db[] and archive[] populated from archive.info.
 
 #![allow(
     missing_docs,
@@ -57,6 +59,24 @@ struct InfoRepoData {
     key: usize,
     cipher: u64,
     stanza_status: i64,
+}
+/// One entry in the db[] array, sourced from archive.info's InfoPg history.
+#[derive(Debug, Clone)]
+struct InfoDbEntry {
+    id: u32,
+    repo_key: u32,
+    system_id: u64,
+    version: String,
+}
+
+/// One entry in the archive[] array.
+#[derive(Debug, Clone)]
+struct InfoArchiveEntry {
+    id: String,
+    database_id: u32,
+    database_repo_key: u32,
+    min: Option<String>,
+    max: Option<String>,
 }
 
 #[derive(Debug, Clone)]
