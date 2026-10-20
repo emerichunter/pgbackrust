@@ -36,10 +36,14 @@ upstream (0600 for repo files, 0640 for info files).
 
 Excluded: remote storage, `readMulti`, sparse files, `O_DIRECT`.
 
-### Phase B — manifest built from storage (~1–2 rounds)
+### Phase B — manifest built from storage (~1–2 rounds) — IMPLEMENTED, UNVERIFIED
 
 `manifestNewBuild` over a real directory tree, per-file checksums, the `[target:...]` and
 `[file:...]` sections, and `manifestSave` writing bytes rather than returning a `String`.
+
+**Status 2026-10-20 (`6c22818`):** `manifest_new_build` now walks storage and `manifest_save_to_storage`
+exists, but **nothing calls either and no test exercises them**. The acceptance below was not written.
+The round was accepted by the gate because no check required a caller or a test. Phase B is not done.
 
 Acceptance, and this is the strongest cheap test available: take a backup written by the **oracle**,
 load its `backup.manifest` with our loader, rebuild it with our builder from the same source tree,
