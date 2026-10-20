@@ -111,3 +111,36 @@ latency. peak RSS during manifest-write on large backups. startup time.
 
 None. This list stays empty unless the user explicitly approves a deviation. Approved
 deviations are documented with: date. reason. exact scope. affected artifact.
+
+## 10a. Proposed deviations, awaiting the user
+
+### P1 — wrong passphrase on an encrypted repository (proposed 2026-10-20)
+
+Upstream behaviour, measured against pgBackRest 2.60.0dev: with an incorrect
+`repo1-cipher-pass`, `info` decrypts the info file into garbage, fails while parsing it, and emits
+status **code 99** with the entire parse error in the message — including the decrypted bytes:
+
+```
+status: error (other)
+        [FormatError] unable to load info file '.../backup.info' ...
+        FormatError: key/value found outside of section at line 1: ňkׅ�E...
+        HINT: backup.info cannot be opened and is required to perform a backup.
+```
+
+Those bytes are arbitrary and routinely invalid UTF-8. The oracle's own `--output=json` is then not
+valid UTF-8: `json.load` fails with `UnicodeDecodeError` at byte 347 of a 1093-byte document.
+
+PgBackRust currently reports `code 3 / "missing stanza data"`, which is a different code and hides
+the real failure.
+
+Options, with the recommended one first:
+
+1. **Code 99 and the FormatError/HINT structure, clean message.** No raw bytes. Documented here as
+   an approved deviation. Rationale: reproducing invalid UTF-8 inside JSON would break every
+   consumer of our output, which is a defect worth deviating from, and the code (99) plus the HINT
+   text still tells an operator exactly what went wrong.
+2. **Byte-for-byte, including the garbage.** Maximum fidelity, invalid UTF-8 output included.
+   Requires a byte-oriented message path rather than `String`.
+3. **Leave it.** Code 3 remains, documented as a known gap.
+
+Not implemented pending the decision.
