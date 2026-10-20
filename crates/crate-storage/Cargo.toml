@@ -11,6 +11,11 @@ publish.workspace = true
 [dependencies]
 crate-error = { workspace = true }
 crate-types = { workspace = true }
+crate-io = { workspace = true }
+
+[dev-dependencies]
+crate-io = { workspace = true }
+crate-types = { workspace = true }
 
 [lints]
 workspace = true

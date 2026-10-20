@@ -1,10 +1,14 @@
 //! POSIX local-filesystem storage backend.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::storage::{FileType, InfoLevel, Storage, StorageInfo, WriteOptions, level_ge};
+use crate::write::{Compression, STORAGE_POSIX_TYPE, StorageWrite, parent_path};
 use crate_error::{Error, error_type};
 
 /// POSIX local-filesystem storage driver.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PosixStorage {
     /// Base path for all relative paths.
     base_path: String,
@@ -14,6 +18,8 @@ pub struct PosixStorage {
     mode_path: u32,
     /// Whether writes are allowed.
     write: bool,
+    /// Count of directory fsyncs performed (injectable seam for the sync test).
+    sync_dir_count: Arc<AtomicUsize>,
 }
 
 impl PosixStorage {
@@ -26,18 +32,46 @@ impl PosixStorage {
             mode_file,
             mode_path,
             write,
+            sync_dir_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    /// Number of times [`Storage::sync_dir`] has performed a directory fsync.
+    #[must_use]
+    pub fn path_sync_count(&self) -> usize {
+        self.sync_dir_count.load(Ordering::SeqCst)
+    }
+
     /// Convert a (possibly-relative) path to an absolute path string.
-    fn abs(&self, path: &str) -> String {
-        if path.starts_with("/") {
+    pub(crate) fn abs(&self, path: &str) -> String {
+        if path.starts_with('/') {
             path.to_string()
         } else if self.base_path == "/" {
             format!("/{}", path)
         } else {
             format!("{}/{}", self.base_path, path)
         }
+    }
+
+    /// Create a writer for this storage, mirroring `storageWritePosixNew()`.
+    ///
+    /// Compression is auto-detected from the file name extension. Use
+    /// [`crate::write::StorageWrite::set_compression`] to override (e.g. `raw` or a level).
+    pub fn new_write(&self, name: &str, opts: &WriteOptions) -> StorageWrite {
+        storage_write_posix_new(
+            self,
+            name,
+            opts.mode_file,
+            opts.mode_path,
+            opts.user.clone(),
+            opts.group.clone(),
+            opts.time_modified,
+            opts.create_path,
+            opts.sync_file,
+            opts.sync_path,
+            opts.atomic,
+            opts.truncate,
+        )
     }
 }
 
@@ -402,10 +436,37 @@ impl Storage for PosixStorage {
         Ok(true)
     }
 
-    /// Sync a directory (no-op: std cannot fsync a directory fd).
+    /// Sync a directory (`storagePosixPathSync`): opens the directory and fsyncs it.
     fn sync_dir(&self, path: &str) -> Result<(), Error> {
-        let _ = path;
-        Ok(())
+        self.sync_dir_count.fetch_add(1, Ordering::SeqCst);
+        let ap = self.abs(path);
+        match std::fs::File::open(&ap) {
+            Ok(dir) => {
+                if dir.sync_all().is_err() {
+                    return Err(Error::throw_sys(
+                        error_type("path-sync"),
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                        format!("unable to sync path '{path}'"),
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err_no = e.raw_os_error().unwrap_or(0);
+                if err_no == 2 {
+                    Err(Error::throw(
+                        error_type("path-missing"),
+                        format!("unable to sync missing path '{path}'"),
+                    ))
+                } else {
+                    Err(Error::throw_sys(
+                        error_type("path-open"),
+                        err_no,
+                        format!("unable to sync path '{path}'"),
+                    ))
+                }
+            }
+        }
     }
 
     /// Create a symbolic link.
@@ -451,6 +512,83 @@ fn map_err(ident: &str, msg: String) -> Error {
     let e = std::io::Error::last_os_error();
     let err_no = e.raw_os_error().unwrap_or(0);
     Error::throw_sys(error_type(ident), err_no, msg)
+}
+
+/// Create a new POSIX storage (`storagePosixNew()`).
+///
+/// A `mode_file`/`mode_path` of 0 selects the driver defaults [`MODE_FILE_DEFAULT`] /
+/// [`MODE_PATH_DEFAULT`], matching the `?: STORAGE_MODE_*_DEFAULT` in upstream's constructor.
+#[must_use]
+pub fn storage_posix_new(path: &str, mode_file: u32, mode_path: u32, write: bool) -> PosixStorage {
+    PosixStorage::new(
+        path,
+        if mode_file == 0 {
+            crate::storage::MODE_FILE_DEFAULT
+        } else {
+            mode_file
+        },
+        if mode_path == 0 {
+            crate::storage::MODE_PATH_DEFAULT
+        } else {
+            mode_path
+        },
+        write,
+    )
+}
+
+/// Create a POSIX file writer (`storageWritePosixNew()` equivalently `storagePosixNewWrite()`).
+///
+/// Resolves `name` against the storage base, precomputes the temporary name (for atomic writes)
+/// and the parent path, and auto-detects compression from the name's extension.
+///
+/// # Dev
+///
+/// 12 arguments reproduces the upstream C signature exactly; any refactoring that reduces the
+/// count would drift from the parity surface.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn storage_write_posix_new(
+    storage: &PosixStorage,
+    name: &str,
+    mode_file: u32,
+    mode_path: u32,
+    user: Option<String>,
+    group: Option<String>,
+    time_modified: i64,
+    create_path: bool,
+    sync_file: bool,
+    sync_path: bool,
+    atomic: bool,
+    truncate: bool,
+) -> StorageWrite {
+    let name_abs = storage.abs(name);
+    let name_tmp = if atomic {
+        format!("{name_abs}.{}", crate::write::STORAGE_FILE_TEMP_EXT)
+    } else {
+        name_abs.clone()
+    };
+    let path = parent_path(name);
+
+    StorageWrite {
+        type_id: STORAGE_POSIX_TYPE,
+        name: name.to_string(),
+        create_path,
+        atomic,
+        truncate,
+        sync_path,
+        sync_file,
+        user,
+        group,
+        mode_path,
+        mode_file,
+        time_modified,
+        storage: storage.clone(),
+        name_tmp,
+        path,
+        fd: None,
+        compression: Compression::from_name(name),
+        filter: None,
+    }
 }
 
 /// Approximate POSIX mode from `Permissions`. Only `readonly()` is available from std.

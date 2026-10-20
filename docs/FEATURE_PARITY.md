@@ -56,7 +56,7 @@ Upstream reference: /root/pgbackrest.
 
 | Driver | C source | Crate | Status |
 |---|---|---|---|---|
-| posix | src/storage/posix | crate-storage | ported (round 7e. Storage trait + PosixStorage over std::fs. 11 tests) |
+| posix | src/storage/posix | crate-storage | ported (round 7e. Storage trait + PosixStorage over std::fs. 11 tests. round 10a. write side: `storageNewWrite`/`storageWrite` with gz/bz2/lz4/zst compression filters, atomic temp-file + rename publish, file+dir fsync, mode bits 0600/0640/0750, 10 tests incl. CLI decompress interop) |
 | remote (protocol proxy) | src/storage/remote | crate-storage-remote | not-started |
 | s3 | src/storage/s3 | crate-storage-s3 | not-started |
 | gcs | src/storage/gcs | crate-storage-gcs | not-started |
