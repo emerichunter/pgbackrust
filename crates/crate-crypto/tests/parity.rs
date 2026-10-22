@@ -12,8 +12,8 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 use crate_crypto::cipher_block::{
-    CIPHER_BLOCK_MAGIC, CipherBlock, CipherBlockHeader, CipherMode, decrypt_one_shot,
-    encrypt_one_shot, encrypt_one_shot_with_salt,
+    CIPHER_BLOCK_MAGIC, CIPHER_BLOCK_SIZE, CipherBlock, CipherBlockHeader, CipherMode,
+    decrypt_one_shot, encrypt_one_shot, encrypt_one_shot_with_salt,
 };
 use crate_crypto::common::crypto_random_bytes;
 use crate_crypto::evp::evp_bytes_to_key;
@@ -442,10 +442,11 @@ fn malformed_input_errors() {
     .unwrap();
     assert!(decrypt_one_shot(b"p", HASH_TYPE_SHA1, &ciphertext[..ciphertext.len() - 1]).is_err());
 
-    // Corrupted final block breaks the padding.
+    // Corrupting the ciphertext block before the final block flips the final plaintext block's
+    // last byte from 0x10 (full PKCS#7 padding) to 0x00, which is always invalid.
     let mut corrupted = ciphertext.clone();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= 0xFF;
+    let previous_block_last = corrupted.len() - 1 - CIPHER_BLOCK_SIZE;
+    corrupted[previous_block_last] ^= 0x10;
     assert!(decrypt_one_shot(b"p", HASH_TYPE_SHA1, &corrupted).is_err());
 }
 
