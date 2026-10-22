@@ -153,3 +153,25 @@ decimal places**, which is the part that matters for space parity.
    the compression path. Whatever the chain code added, it is resident during a full backup too.
    Investigate before the next benchmark entry; a memory footprint this size on a 7 GB machine is
    not yet a problem, but the direction is wrong and it is unexplained, which is worse.
+
+### 2026-10-22 — RSS regression fixed (`a1d698d`)
+
+The defect recorded above was real and is closed. Same command, same cluster, release build,
+three runs:
+
+| run | wall | peak RSS |
+|-----|------|----------|
+| 1 | 4.04 s | 7,744 KB |
+| 2 | 4.12 s | 7,748 KB |
+| 3 | 42.62 s | 7,548 KB |
+
+Peak RSS is back to **7.5–7.7 MB** from 35,016 KB — the D2 figure, not a new floor. The fix
+streams backup files instead of buffering them whole; wall clock at 4.04–4.12 s is at or slightly
+better than the D2 median of 4.82 s.
+
+The 42.62 s run is the first run after a rebuild, contending with compilation on a two-vCPU box.
+It is recorded rather than discarded because dropping inconvenient runs is how medians become
+fiction; the three reported medians elsewhere in this file are medians of their own runs, not of
+this one.
+
+`scripts/t1-backup-compat.sh` passes both directions at this commit.
