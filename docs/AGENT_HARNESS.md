@@ -241,7 +241,40 @@ and produced unused structs. The common factor is not difficulty, it is that Cli
 Keep it installed. It remains the cheapest thing to run a probe on, and the CPU/RSS advantage it
 showed earlier is real. It is not an executor for byte-compatibility work.
 
-## 12. What this harness does not do
+## 12. Round runtime: plain runner vs herdr
+
+Two runners, same gate. The gate is the only authority in both; neither runner may accept a round.
+
+**`pgbackrust-opencode.sh` — default.** One process, one prompt, gate, exit. When the gate rejects,
+the round is over and the next one is a fresh session. Everything up to round 10b ran this way.
+Simple, and its failure mode is a wasted round, not a corrupt tree.
+
+**`pgbackrust-herdr.sh` — for rounds expected to need repair.** herdr (0.9.5, installed) owns PTYs
+and keeps agents alive between prompts. The runner creates a workspace at the repo, starts an
+`impl` pane and a `review` pane (model pinned on both), prompts `impl` with the ticket, runs the
+gate, and feeds the exact FAIL lines back into the same session for up to two repairs. Only when
+the gate passes does it prompt `review`, whose only job is to audit the committed diff against the
+C source and report — dead code, missing callers, tests that assert nothing, acceptance quietly
+widened. The review agent is explicitly forbidden from editing; its output is advisory.
+
+Use it when a round is likely to need more than one attempt (a new subsystem, a builder with a byte
+comparison, anything where the first gate pass is expected to fail), or when you want an
+independent read of a passing diff. Use the plain runner for small, well-bounded rounds: it has no
+daemon, no panes to leak, and one less thing to misconfigure.
+
+Operational facts, from herdr 0.9.5 on this host:
+
+- The server must be running with provider keys in **its** environment (`herdr status` →
+  `server: status: running`). Panes inherit the server's env, not your shell's.
+- `-- --model provider/model` is mandatory. An unpinned pane can resume a stale default and fail in
+  a way that reads like an agent bug.
+- The first prompt after `agent start` can be swallowed before the TUI is ready. Check
+  `agent read --source visible`; an empty input box means retrying is safe.
+- `blocked` does not mean an approval dialog. Read it before reacting, and never auto-answer one.
+- `herdr server stop` kills every non-agent process in every pane. Close workspaces individually
+  (`herdr workspace close wN`), and never stop the server mid-round.
+
+## 13. What this harness does not do
 
 - No OS-level isolation. Denies are enforced by the tool's permission layer, not the kernel.
 - No guarantee that a single run is complete. The surface check catches missing symbols, not
