@@ -101,6 +101,7 @@ impl PgClient {
         let mut columns = Vec::new();
         let mut rows = Vec::new();
         let mut tag = String::new();
+        let mut error: Option<String> = None;
 
         loop {
             let msg = self.read_message()?;
@@ -128,13 +129,21 @@ impl PgClient {
                     break;
                 }
                 b'E' => {
-                    return Err(parse_error_response(&msg.payload));
+                    // Record the error but keep draining so the trailing ReadyForQuery is
+                    // consumed and the next query on this session starts clean.
+                    if error.is_none() {
+                        error = Some(parse_error_response(&msg.payload));
+                    }
                 }
                 b'N' => {
                     // Notice — ignore
                 }
                 _ => {}
             }
+        }
+
+        if let Some(err) = error {
+            return Err(err);
         }
 
         Ok(QueryResult { columns, rows, tag })
