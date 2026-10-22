@@ -55,7 +55,10 @@ mkconf "$WORK/ours" "$WORK/ours.conf"
 "$CANDIDATE" --config="$WORK/ours.conf" --stanza=test --allow-root stanza-create >"$WORK/a-create.log" 2>&1 \
     && ok "stanza-create" || bad "stanza-create: $(tail -1 "$WORK/a-create.log")"
 
-"$CANDIDATE" --config="$WORK/ours.conf" --stanza=test --allow-root backup --type=full >"$WORK/a-backup.log" 2>&1 \
+# --no-archive-check: the cluster's archive_command points at a different repository, so the
+# start segment can never appear in the repo under test and both binaries would sit out the 60s
+# timeout. Archiving has its own test (T2); this one measures whether the written bytes are valid.
+"$CANDIDATE" --config="$WORK/ours.conf" --stanza=test --allow-root backup --type=full --no-archive-check >"$WORK/a-backup.log" 2>&1 \
     && ok "backup --type=full" || bad "backup: $(tail -1 "$WORK/a-backup.log")"
 
 step "A. pgBackRest reads what we wrote"
@@ -73,7 +76,7 @@ mkconf "$WORK/theirs" "$WORK/theirs.conf"
 "$ORACLE" --config="$WORK/theirs.conf" --stanza=test --allow-root stanza-create >"$WORK/b-create.log" 2>&1 \
     && ok "oracle stanza-create" || bad "oracle stanza-create: $(tail -1 "$WORK/b-create.log")"
 
-"$ORACLE" --config="$WORK/theirs.conf" --stanza=test --allow-root backup --type=full >"$WORK/b-backup.log" 2>&1 \
+"$ORACLE" --config="$WORK/theirs.conf" --stanza=test --allow-root backup --type=full --no-archive-check >"$WORK/b-backup.log" 2>&1 \
     && ok "oracle backup --type=full" || bad "oracle backup: $(tail -1 "$WORK/b-backup.log")"
 
 "$ORACLE" --config="$WORK/theirs.conf" --stanza=test --allow-root info --output=json >"$WORK/b-info.oracle" 2>/dev/null
