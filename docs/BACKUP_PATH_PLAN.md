@@ -53,7 +53,16 @@ load its `backup.manifest` with our loader, rebuild it with our builder from the
 and require byte equality with the oracle's manifest. That proves the builder and the writer without
 a single line of backup code.
 
-### Phase C — PostgreSQL interface, local only (~2–3 rounds)
+### Phase C — PostgreSQL interface, local only (~2–3 rounds) — C1 VERIFIED (PostgreSQL 16)
+
+**Status 2026-10-22 (`755a90c`, hardened in `377fcfc`):** `crate-postgres` exists with a
+`pg_control` reader (355 lines) and a v3 Unix-socket client (419). Verified against the live
+cluster: `system_identifier`, `wal_segment_size` (16 MB), `block_size` (8192) and the control
+version (1300) all equal what SQL reports; `SELECT 1` and the `pg_database` listing match `psql`;
+a failing query returns the server's message. The control file's CRC32C is validated, so a wrong
+layout fails loudly instead of misreading. **Only PostgreSQL 16 is verified** — the layout table
+carries rows for 13–19 as transcribed data, not proven. C2 is the remaining half: the start/stop
+backup point and the tablespace/database walk.
 
 Upstream implements the wire protocol itself; we do too, but only what a local cluster needs:
 startup packet, `pg_hba` peer auth over a Unix socket, simple query, `pg_control` file reader,
