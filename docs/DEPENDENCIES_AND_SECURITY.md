@@ -60,7 +60,12 @@ fix inside a compatibility layer.
 
 - **`flate2` 1.1** with the `zlib-rs` backend — pure Rust zlib
 - **`bzip2` 0.6** with `libbz2-rs-sys` — pure Rust bzip2
-- **`lz4_flex` 0.14** with `frame` — pure Rust LZ4 frame format
+- **`lzzzz` 2.0.0** — LZ4 frame format with a signed compression level (−5..12), vendored liblz4
+  built by `cc`. Replaced `lz4_flex` 0.14 on 2026-10-22 (user-approved) because `lz4_flex` exposes
+  no compression level at all, so `--compress-level` was accepted and ignored. Revert condition is
+  stated in the README watch item: when a released pure-Rust crate supports LZ4HC with frame
+  preferences and signed levels, `lzzzz` goes and `lz4_flex` comes back, with the existing interop
+  tests as the proof.
 - **`zstd` 0.14** with `vendored` — **the single C dependency in the project**
 
 Why compression libraries are acceptable at all: all four emit standard stream formats, so

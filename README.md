@@ -22,12 +22,15 @@ Start here: [AGENTS.md](AGENTS.md) — the operating manual, and mandatory readi
 
 ## Status
 
-In development. The foundation layer is ported and tested: crypto (byte-identical against the
-`openssl` CLI), IO and compression (interoperable in both directions with `gzip`, `bzip2` and
-`zstd`), the type layer including a byte-oriented `String` type, JSON (byte-identical against
-output captured from the real binary), format detection, time/exec/encode, and storage.
+In development. Ported and proven: the foundation layer (crypto byte-identical against the
+`openssl` CLI, IO and compression interoperable in both directions with `gzip`, `bzip2`, `lz4` and
+`zstd`, the type layer, JSON, format detection, time/exec/encode, storage), `info` (byte-identical
+output across five repository shapes), `stanza-create`, and `backup` for full, differential and
+incremental in a chained repository.
 
-No command is runnable end to end yet — that is the next milestone, starting with `info`.
+`scripts/t1-backup-compat.sh` passes in **both directions**: pgBackRest 2.60 reads and verifies a
+repository this code wrote, and our `info --output=json` is byte-identical on one it wrote.
+Restore, verify, expire, archive and the remote storage backends are not implemented yet.
 
 ## Design in one paragraph
 
@@ -46,6 +49,33 @@ workspace has zero external dependencies. Details and the full inventory:
 - `crates/` — the Rust workspace, one crate per upstream module group
 - `scripts/upstream-sync.sh` — daily upstream mirror and impact classification
 - `.upstream/` — sync state and reports
+
+## Watch item: lz4 compression levels (LZ4HC)
+
+pgBackRest compresses lz4 through the **LZ4 frame API with a signed level in −5..12**
+(`src/common/compress/lz4/compress.c`), where levels ≥ 3 select **LZ4HC**. That distinction
+matters: HC is a different algorithm, not a tuning knob, and it is the difference between a
+16,080 KB and a 14,052 KB repository at level 12 on our benchmark cluster.
+
+**No pure-Rust crate implements it.** `lz4_flex` has no level API — its issue #21 "lz4hc
+compression support" has been open since 2021-08-09, and two complete pull requests (#191 in
+August 2025, #209 in March 2026) were closed unmerged. `lz-fear` is block-only and unmaintained
+since February 2024. `lz4r` is a port of the command-line programs, not a library.
+
+So the lz4 path currently uses **`lzzzz` 2.0.0**, a thin binding to liblz4 with the signed level
+parameter and frame preferences we need. This is a C dependency, taken deliberately and narrowly:
+it is the one API that makes `--compress-level` mean anything for lz4, and it is the same position
+as `zstd`, which was approved for the same reason.
+
+**We switch back to pure Rust when a released crate supports LZ4HC with frame preferences and
+signed levels** — at that point `lz4_flex` (or whatever has become the standard Rust lz4) replaces
+`lzzzz` inside `crate-io`, and the interop tests already in place prove the swap. Until then the
+rule is: watch, do not build. Writing an encoder ourselves was considered and rejected — a subtle
+HC bug produces frames that decompress without error to *different bytes*, which is the worst
+failure mode a backup tool can have.
+
+Tracking: `crates.io/crates/lz4_flex`, `github.com/pseitz/lz4_flex/issues/21`, and
+`docs/DEPENDENCIES_AND_SECURITY.md`.
 
 ## Upstream sync
 
