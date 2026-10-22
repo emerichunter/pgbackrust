@@ -117,7 +117,39 @@ Acceptance — **T1**: `scripts/t1-backup-compat.sh` runs our `backup`, then the
 
 Excluded: block incremental, resume, WAL archiving (the fixture uses `--no-archive-check`).
 
-### Phase E — the option matrix (~3–5 rounds)
+#### D2 VERIFIED — `backup --type=full`, accepted by the oracle (2026-10-22, `09d0c6c`)
+
+`scripts/t1-backup-compat.sh` passes in **both directions**:
+
+```
+A. PgBackRust writes a repository
+PASS  stanza-create
+PASS  backup --type=full
+PASS  oracle info --output=json (797 bytes)
+PASS  oracle verify
+B. pgBackRest writes a repository, PgBackRust reads it
+PASS  oracle stanza-create / oracle backup
+PASS  info --output=json is byte-identical (797 bytes)
+T1 PASS: both directions accepted by the reference binary
+```
+
+`verify` is the claim that matters: it recomputes every checksum in our manifest against the bytes
+we wrote, and it exits 0. R2 now holds for full backups with default options.
+
+Manifest comparison against an oracle backup of the same cluster: **1,261 files on both sides, the
+same file set, 1,259 identical checksums.** The two that differ are `pg_control` and `backup_label`,
+which change on every backup by definition.
+
+Measured: 4.82 s median wall against the oracle's 3.80 s, 7.5 MB peak RSS against 18.8 MB,
+repository 1.1% larger. Recorded in `docs/BENCHMARKS.md` as axis 9.1 only — the compression axes
+and the frozen dataset are still outstanding.
+
+Script fix required to get here: T1 ran both backups without `--no-archive-check`, and this
+cluster's `archive_command` points at a different repository, so both binaries sat out a 60 s WAL
+timeout and T1 "failed" for a reason that had nothing to do with either implementation. Archive
+push is its own test; T1 measures written bytes.
+
+## Phase E — the option matrix (~3–5 rounds)
 
 Compression per algorithm, encryption, differential and incremental (which needs `backup.info`
 prior-backup lookup and the reference logic), then block incremental (`blockIncr.c` 497 lines and

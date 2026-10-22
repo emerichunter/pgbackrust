@@ -68,8 +68,42 @@ verification passes. Those are different moments and both matter.
 
 ## Results
 
-No end-to-end command exists yet, so there is nothing legitimate to measure. The first entry will
-be `info`, then `backup`, then `restore`.
+### 2026-10-22 — first end-to-end run: `backup --type=full`, axis 9.1 only
 
-Writing a number here before a command runs end to end would be inventing data, which is worse than
-an empty table.
+**Status of this entry: partial.** Axis 9.1 (out-of-the-box defaults) is measured. Axes 9.2 to 9.5
+are not, and the dataset is the host cluster rather than the frozen 2 GB generator dataset — the
+generator exists (`scripts/gen-benchmark-dataset.sh`) and has never been run. These numbers are a
+first datapoint and are **not** the baseline that R6 will be judged against.
+
+- PgBackRust: `09d0c6c`, release build (`cargo build --release`)
+- pgBackRest: 2.60.0dev, upstream `2e1c4f2b`
+- Machine: AMD EPYC 9354P, 2 vCPU, 7,940 MB RAM, ext4 on `/dev/sda1`, repository under `/tmp`
+- Dataset: host cluster, PostgreSQL 16.15, `base/` 30 MB, `pg_wal` excluded by the walk,
+  1,261 files, 30,837,772 bytes of source data
+- Command, identical for both binaries, fresh repository each run:
+  `backup --type=full --no-archive-check`, config `[global] repo1-path=… log-level-console=warn`,
+  `[test] pg1-path=/var/lib/postgresql/16/main pg1-port=5432`
+
+| run | PgBackRust wall | PgBackRust peak RSS | pgBackRest wall | pgBackRest peak RSS |
+|-----|-----------------|---------------------|-----------------|---------------------|
+| 1   | 3.78 s | 7,508 KB | 3.80 s | 18,816 KB |
+| 2   | 8.96 s | 7,456 KB | 3.96 s | 18,944 KB |
+| 3   | 4.82 s | 7,484 KB | 3.67 s | 17,792 KB |
+| **median** | **4.82 s** | **7,484 KB** | **3.80 s** | **18,816 KB** |
+
+Repository size for the same backup: 9,224 KB (ours) against 9,120 KB (oracle), +1.1%.
+
+Reading:
+
+- **Wall clock: +27% at the median, but the spread is the story.** One run took 8.96 s against
+  3.78 s for the same work, so the median hides a bimodal distribution. That shape points at I/O
+  behaviour (buffer size, read-ahead, no `O_DIRECT`), not at CPU cost — this is the first thing to
+  investigate before any throughput claim.
+- **Peak RSS is 2.5x lower** (7.5 MB against 18.8 MB). Upstream's memory is its own design choice,
+  not a target, but the difference is large enough to be a real property of this implementation.
+- **Repository 1.1% larger** for the same input. Compressed bytes are allowed to differ (AGENTS.md
+  R2 is mutual decompressibility, not byte identity), but a consistent 1% is worth understanding
+  before it becomes a space regression.
+
+Contiguity with the earlier numbers in this file: none. No previous run measured an end-to-end
+command, and this one uses a different dataset from the one planned above.
