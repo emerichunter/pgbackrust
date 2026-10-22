@@ -547,22 +547,21 @@ fn pg_version_to_str(version: u32) -> String {
 }
 
 fn pg_control_version(pg_version: u32) -> u32 {
-    if pg_version >= 170000 {
+    // PG_CONTROL_VERSION per PostgreSQL release (pgBackRest src/postgres/interface/version.vendor.h).
+    if pg_version >= 190000 {
+        1905
+    } else if pg_version >= 180000 {
+        1800
+    } else if pg_version >= 170000 {
         1700
-    } else if pg_version >= 160000 {
-        1600
-    } else if pg_version >= 150000 {
-        1500
-    } else if pg_version >= 140000 {
-        1400
     } else if pg_version >= 130000 {
         1300
     } else if pg_version >= 120000 {
-        1200
+        1201
     } else if pg_version >= 110000 {
         1100
     } else if pg_version >= 100000 {
-        1000
+        1002
     } else if pg_version >= 90600 {
         960
     } else {
@@ -743,7 +742,7 @@ pub fn manifest_save(manifest: &Manifest) -> String {
     }
 
     // [backup:target]
-    {
+    if !manifest.target_list.is_empty() {
         let mut e: Vec<(String, String)> = Vec::new();
         for t in &manifest.target_list {
             e.push((t.name.dup(), target_to_json(t)));
@@ -756,7 +755,7 @@ pub fn manifest_save(manifest: &Manifest) -> String {
     }
 
     // [db]
-    {
+    if !manifest.db_list.is_empty() {
         let mut e: Vec<(String, String)> = Vec::new();
         for db in &manifest.db_list {
             e.push((db.name.dup(), db_to_json(db)));
@@ -780,7 +779,7 @@ pub fn manifest_save(manifest: &Manifest) -> String {
     }
 
     // [target:file]
-    {
+    if !manifest.file_list.is_empty() {
         let mut e: Vec<(String, String)> = Vec::new();
         for f in &manifest.file_list {
             e.push((
@@ -823,7 +822,7 @@ pub fn manifest_save(manifest: &Manifest) -> String {
     }
 
     // [target:link]
-    {
+    if !manifest.link_list.is_empty() {
         let mut e: Vec<(String, String)> = Vec::new();
         for link in &manifest.link_list {
             e.push((
@@ -861,7 +860,7 @@ pub fn manifest_save(manifest: &Manifest) -> String {
     }
 
     // [target:path]
-    {
+    if !manifest.path_list.is_empty() {
         let mut e: Vec<(String, String)> = Vec::new();
         for p in &manifest.path_list {
             e.push((
@@ -1093,171 +1092,189 @@ pub fn manifest_load(bytes: &[u8]) -> Result<Manifest> {
     let mut reference_list_found = false;
     let mut metadata_annotation: Option<Variant> = None;
 
-    for sec in &sections {
-        let sb = sec.name.bytes();
+    // Two passes: the `:default` sections must be read before the file/link/path entries, because
+    // entries inherit user/group/mode from them. In a real manifest `[target:file]` precedes
+    // `[target:file:default]`, so a single in-order pass would bake the wrong defaults.
+    for pass in 0..2 {
+        for sec in &sections {
+            let sb = sec.name.bytes();
 
-        if sb.eq(MANIFEST_SECTION_BACKUP) {
-            for (key, value) in &sec.entries {
-                let mut jr = JsonRead::new(value);
-                let kb = key.bytes();
+            let is_entry = sb.eq(MANIFEST_SECTION_TARGET_FILE)
+                || sb.eq(MANIFEST_SECTION_TARGET_LINK)
+                || sb.eq(MANIFEST_SECTION_TARGET_PATH);
+            // Pass 0: everything except the entry lists. Pass 1: only the entry lists.
+            if pass == 0 && is_entry {
+                continue;
+            }
+            if pass == 1 && !is_entry {
+                continue;
+            }
 
-                if kb.eq(b"backup-archive-start") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.archive_start = Some(v);
-                    }
-                } else if kb.eq(b"backup-archive-stop") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.archive_stop = Some(v);
-                    }
-                } else if kb.eq(b"backup-block-incr") {
-                    manifest.data.block_incr = jr.read_bool();
-                } else if kb.eq(b"backup-bundle") {
-                    manifest.data.bundle = jr.read_bool();
-                } else if kb.eq(b"backup-bundle-raw") {
-                    manifest.data.bundle_raw = jr.read_bool();
-                } else if kb.eq(b"backup-label") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.backup_label = Some(v);
-                    }
-                } else if kb.eq(b"backup-lsn-start") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.lsn_start = Some(v);
-                    }
-                } else if kb.eq(b"backup-lsn-stop") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.lsn_stop = Some(v);
-                    }
-                } else if kb.eq(b"backup-prior") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.backup_label_prior = Some(v);
-                    }
-                } else if kb.eq(b"backup-reference") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.reference_list = StringList::from_split(&v, b",");
-                        reference_list_found = true;
-                    }
-                } else if kb.eq(b"backup-timestamp-copy-start") {
-                    manifest.data.backup_timestamp_copy_start = jr.read_int64();
-                } else if kb.eq(b"backup-timestamp-start") {
-                    manifest.data.backup_timestamp_start = jr.read_int64();
-                } else if kb.eq(b"backup-timestamp-stop") {
-                    manifest.data.backup_timestamp_stop = jr.read_int64();
-                } else if kb.eq(b"backup-type") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.backup_type = backup_type_from_str(&v);
-                    }
-                }
-            }
-        } else if sb.eq(MANIFEST_SECTION_BACKUP_DB) {
-            for (key, value) in &sec.entries {
-                let mut jr = JsonRead::new(value);
-                let kb = key.bytes();
-                if kb.eq(b"db-catalog-version") {
-                    manifest.data.pg_catalog_version = jr.read_uint();
-                } else if kb.eq(b"db-id") {
-                    manifest.data.pg_id = jr.read_uint();
-                } else if kb.eq(b"db-system-id") {
-                    manifest.data.pg_system_id = jr.read_uint64();
-                } else if kb.eq(b"db-version") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.pg_version = pg_version_from_bytes(v.bytes());
-                    }
-                }
-            }
-        } else if sb.eq(MANIFEST_SECTION_BACKUP_OPTION) {
-            for (key, value) in &sec.entries {
-                let mut jr = JsonRead::new(value);
-                let kb = key.bytes();
-                if kb.eq(b"option-archive-check") {
-                    manifest.data.backup_option_archive_check = jr.read_bool();
-                } else if kb.eq(b"option-archive-copy") {
-                    manifest.data.backup_option_archive_copy = jr.read_bool();
-                } else if kb.eq(b"option-backup-standby") {
-                    manifest.data.backup_option_standby = jr.read_var();
-                } else if kb.eq(b"option-buffer-size") {
-                    manifest.data.backup_option_buffer_size = jr.read_var();
-                } else if kb.eq(b"option-checksum-page") {
-                    manifest.data.backup_option_checksum_page = jr.read_var();
-                } else if kb.eq(b"option-compress") {
-                    if jr.read_bool() {
-                        manifest.data.backup_option_compress_type = CompressType::Gz;
-                    }
-                } else if kb.eq(b"option-compress-level") {
-                    manifest.data.backup_option_compress_level = jr.read_var();
-                } else if kb.eq(b"option-compress-level-network") {
-                    manifest.data.backup_option_compress_level_network = jr.read_var();
-                } else if kb.eq(b"option-compress-type") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.data.backup_option_compress_type = compress_type_from_str(&v);
-                    }
-                } else if kb.eq(b"option-delta") {
-                    manifest.data.backup_option_delta = jr.read_var();
-                } else if kb.eq(b"option-hardlink") {
-                    manifest.data.backup_option_hard_link = jr.read_bool();
-                } else if kb.eq(b"option-online") {
-                    manifest.data.backup_option_online = jr.read_bool();
-                } else if kb.eq(b"option-process-max") {
-                    manifest.data.backup_option_process_max = jr.read_var();
-                }
-            }
-        } else if sb.eq(MANIFEST_SECTION_BACKUP_TARGET) {
-            for (key, value) in &sec.entries {
-                manifest.target_list.push(read_target_entry(key, value));
-            }
-        } else if sb.eq(MANIFEST_SECTION_DB) {
-            for (key, value) in &sec.entries {
-                manifest.db_list.push(read_db_entry(key, value));
-            }
-        } else if sb.eq(MANIFEST_SECTION_METADATA) {
-            for (key, value) in &sec.entries {
-                if key.bytes().eq(b"annotation") {
+            if sb.eq(MANIFEST_SECTION_BACKUP) {
+                for (key, value) in &sec.entries {
                     let mut jr = JsonRead::new(value);
-                    metadata_annotation = jr.read_var();
-                }
-            }
-        } else if sb.eq(MANIFEST_SECTION_TARGET_FILE) {
-            for (key, value) in &sec.entries {
-                let file = read_file_entry(key, value, &manifest, reference_list_found);
-                // Update reference list if needed
-                if let Some(r) = file.reference.as_ref() {
-                    if !reference_list_found {
-                        manifest.reference_list.add_if_missing(r);
+                    let kb = key.bytes();
+
+                    if kb.eq(b"backup-archive-start") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.archive_start = Some(v);
+                        }
+                    } else if kb.eq(b"backup-archive-stop") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.archive_stop = Some(v);
+                        }
+                    } else if kb.eq(b"backup-block-incr") {
+                        manifest.data.block_incr = jr.read_bool();
+                    } else if kb.eq(b"backup-bundle") {
+                        manifest.data.bundle = jr.read_bool();
+                    } else if kb.eq(b"backup-bundle-raw") {
+                        manifest.data.bundle_raw = jr.read_bool();
+                    } else if kb.eq(b"backup-label") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.backup_label = Some(v);
+                        }
+                    } else if kb.eq(b"backup-lsn-start") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.lsn_start = Some(v);
+                        }
+                    } else if kb.eq(b"backup-lsn-stop") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.lsn_stop = Some(v);
+                        }
+                    } else if kb.eq(b"backup-prior") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.backup_label_prior = Some(v);
+                        }
+                    } else if kb.eq(b"backup-reference") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.reference_list = StringList::from_split(&v, b",");
+                            reference_list_found = true;
+                        }
+                    } else if kb.eq(b"backup-timestamp-copy-start") {
+                        manifest.data.backup_timestamp_copy_start = jr.read_int64();
+                    } else if kb.eq(b"backup-timestamp-start") {
+                        manifest.data.backup_timestamp_start = jr.read_int64();
+                    } else if kb.eq(b"backup-timestamp-stop") {
+                        manifest.data.backup_timestamp_stop = jr.read_int64();
+                    } else if kb.eq(b"backup-type") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.backup_type = backup_type_from_str(&v);
+                        }
                     }
                 }
-                manifest.file_list.push(file);
-            }
-        } else if sb.eq(MANIFEST_SECTION_TARGET_FILE_DEFAULT) {
-            for (key, value) in &sec.entries {
-                let mut jr = JsonRead::new(value);
-                let kb = key.bytes();
-                if kb.eq(b"group") {
-                    manifest.file_group_default = owner_get(jr.read_var().as_ref());
-                } else if kb.eq(b"mode") {
-                    let s = jr.read_str();
-                    if let Some(v) = s {
-                        manifest.file_mode_default = parse_octal_mode(v.bytes());
+            } else if sb.eq(MANIFEST_SECTION_BACKUP_DB) {
+                for (key, value) in &sec.entries {
+                    let mut jr = JsonRead::new(value);
+                    let kb = key.bytes();
+                    if kb.eq(b"db-catalog-version") {
+                        manifest.data.pg_catalog_version = jr.read_uint();
+                    } else if kb.eq(b"db-id") {
+                        manifest.data.pg_id = jr.read_uint();
+                    } else if kb.eq(b"db-system-id") {
+                        manifest.data.pg_system_id = jr.read_uint64();
+                    } else if kb.eq(b"db-version") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.pg_version = pg_version_from_bytes(v.bytes());
+                        }
                     }
-                } else if kb.eq(b"user") {
-                    manifest.file_user_default = owner_get(jr.read_var().as_ref());
                 }
-            }
-        } else if sb.eq(MANIFEST_SECTION_TARGET_LINK) {
-            for (key, value) in &sec.entries {
-                manifest.link_list.push(read_link_entry(key, value));
-            }
-        } else if sb.eq(MANIFEST_SECTION_TARGET_PATH) {
-            for (key, value) in &sec.entries {
-                manifest.path_list.push(read_path_entry(key, value));
+            } else if sb.eq(MANIFEST_SECTION_BACKUP_OPTION) {
+                for (key, value) in &sec.entries {
+                    let mut jr = JsonRead::new(value);
+                    let kb = key.bytes();
+                    if kb.eq(b"option-archive-check") {
+                        manifest.data.backup_option_archive_check = jr.read_bool();
+                    } else if kb.eq(b"option-archive-copy") {
+                        manifest.data.backup_option_archive_copy = jr.read_bool();
+                    } else if kb.eq(b"option-backup-standby") {
+                        manifest.data.backup_option_standby = jr.read_var();
+                    } else if kb.eq(b"option-buffer-size") {
+                        manifest.data.backup_option_buffer_size = jr.read_var();
+                    } else if kb.eq(b"option-checksum-page") {
+                        manifest.data.backup_option_checksum_page = jr.read_var();
+                    } else if kb.eq(b"option-compress") {
+                        if jr.read_bool() {
+                            manifest.data.backup_option_compress_type = CompressType::Gz;
+                        }
+                    } else if kb.eq(b"option-compress-level") {
+                        manifest.data.backup_option_compress_level = jr.read_var();
+                    } else if kb.eq(b"option-compress-level-network") {
+                        manifest.data.backup_option_compress_level_network = jr.read_var();
+                    } else if kb.eq(b"option-compress-type") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.data.backup_option_compress_type = compress_type_from_str(&v);
+                        }
+                    } else if kb.eq(b"option-delta") {
+                        manifest.data.backup_option_delta = jr.read_var();
+                    } else if kb.eq(b"option-hardlink") {
+                        manifest.data.backup_option_hard_link = jr.read_bool();
+                    } else if kb.eq(b"option-online") {
+                        manifest.data.backup_option_online = jr.read_bool();
+                    } else if kb.eq(b"option-process-max") {
+                        manifest.data.backup_option_process_max = jr.read_var();
+                    }
+                }
+            } else if sb.eq(MANIFEST_SECTION_BACKUP_TARGET) {
+                for (key, value) in &sec.entries {
+                    manifest.target_list.push(read_target_entry(key, value));
+                }
+            } else if sb.eq(MANIFEST_SECTION_DB) {
+                for (key, value) in &sec.entries {
+                    manifest.db_list.push(read_db_entry(key, value));
+                }
+            } else if sb.eq(MANIFEST_SECTION_METADATA) {
+                for (key, value) in &sec.entries {
+                    if key.bytes().eq(b"annotation") {
+                        let mut jr = JsonRead::new(value);
+                        metadata_annotation = jr.read_var();
+                    }
+                }
+            } else if sb.eq(MANIFEST_SECTION_TARGET_FILE) {
+                for (key, value) in &sec.entries {
+                    let file = read_file_entry(key, value, &manifest, reference_list_found);
+                    // Update reference list if needed
+                    if let Some(r) = file.reference.as_ref() {
+                        if !reference_list_found {
+                            manifest.reference_list.add_if_missing(r);
+                        }
+                    }
+                    manifest.file_list.push(file);
+                }
+            } else if sb.eq(MANIFEST_SECTION_TARGET_FILE_DEFAULT) {
+                for (key, value) in &sec.entries {
+                    let mut jr = JsonRead::new(value);
+                    let kb = key.bytes();
+                    if kb.eq(b"group") {
+                        manifest.file_group_default = owner_get(jr.read_var().as_ref());
+                    } else if kb.eq(b"mode") {
+                        let s = jr.read_str();
+                        if let Some(v) = s {
+                            manifest.file_mode_default = parse_octal_mode(v.bytes());
+                        }
+                    } else if kb.eq(b"user") {
+                        manifest.file_user_default = owner_get(jr.read_var().as_ref());
+                    }
+                }
+            } else if sb.eq(MANIFEST_SECTION_TARGET_LINK) {
+                for (key, value) in &sec.entries {
+                    manifest.link_list.push(read_link_entry(key, value));
+                }
+            } else if sb.eq(MANIFEST_SECTION_TARGET_PATH) {
+                for (key, value) in &sec.entries {
+                    manifest
+                        .path_list
+                        .push(read_path_entry(key, value, &manifest));
+                }
             }
         }
     }
@@ -1478,14 +1495,14 @@ fn read_link_entry(name: &String, value: &String) -> ManifestLink {
     link
 }
 
-fn read_path_entry(name: &String, value: &String) -> ManifestPath {
+fn read_path_entry(name: &String, value: &String, manifest: &Manifest) -> ManifestPath {
     let mut jr = JsonRead::new(value);
     jr.object_begin();
     let mut p = ManifestPath {
         name: name.dup(),
-        mode: 0,
-        user: None,
-        group: None,
+        mode: 0o700,
+        user: manifest.file_user_default.as_ref().map(|s| s.dup()),
+        group: manifest.file_group_default.as_ref().map(|s| s.dup()),
     };
     if jr.read_key_expect_z(b"group") {
         p.group = owner_get(jr.read_var().as_ref());
