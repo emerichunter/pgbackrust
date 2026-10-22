@@ -17,9 +17,10 @@ crate-postgres = { workspace = true }
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-log = { workspace = true }
-
-[dev-dependencies]
+crate-io = { workspace = true }
+crate-system = { workspace = true }
 crate-crypto = { workspace = true }
+
 
 [lints]
 workspace = true

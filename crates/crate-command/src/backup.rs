@@ -1,0 +1,893 @@
+//! PgBackRust port of pgBackRest `src/command/backup/` for a local, online, full backup.
+//!
+//! # Scope
+//! Full backups only, with the default `compress-type=gz`, no bundling, no block-incremental
+//! storage and no resume. Those are the defaults for the round; the other backup types have their
+//! own contracts and are deliberately rejected here rather than half-implemented.
+//!
+//! # Parity
+//! - `cmdBackup` — load `backup.info`, start the backup point, build and process the manifest,
+//!   stop the backup point, write the manifest/history/latest, append `backup.info`.
+//! - `backupStart`/`backupStop` — `src/command/backup/db.c.inc`.
+//! - `backupProcess` — `src/command/backup/process.c.inc` (local, single queue).
+//! - `backupComplete` — `src/command/backup/complete.c.inc`.
+//! - `infoBackupDataAdd` — the backup entry appended to `backup.info`.
+//!
+//! # Checksums
+//! Upstream computes `checksum` over the **raw source bytes** and `repo-checksum` (`rck`) over the
+//! bytes stored in the repository (after compression/encryption). This module does the same; the
+//! oracle `verify` command recomputes both.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate_config::config::{
+    cfg_option_bool, cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_int,
+    cfg_option_lst, cfg_option_str, cfg_option_str_id, cfg_option_test, cfg_option_uint64,
+    cfg_option_valid,
+};
+use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_error::{Error, Result, error_type};
+use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
+use crate_info::info_backup::{
+    BackupType, InfoBackup, InfoBackupData, info_backup_load_file, info_backup_save_to_storage,
+};
+use crate_info::info_pg::pg_version_to_str;
+use crate_info::manifest::{
+    Manifest, manifest_build_complete, manifest_build_validate, manifest_new_build,
+    manifest_path_pg, manifest_save_to_storage, manifest_validate,
+};
+use crate_io::compress::CompressType;
+use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
+use crate_storage::posix::PosixStorage;
+use crate_storage::storage::{
+    MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
+};
+use crate_types::String as PgString;
+use crate_types::buffer::Buffer;
+use crate_types::variant::var_bool;
+
+use crate_crypto::hash::{HASH_TYPE_SHA1, hash_one};
+use crate_system::time::epoch_to_parts;
+
+use crate::stanza::pg_control_from_path;
+
+const BACKUP_MANIFEST: &str = "backup.manifest";
+const BACKUP_MANIFEST_EXT: &str = "manifest";
+const INFO_BACKUP: &str = "backup.info";
+const INFO_ARCHIVE: &str = "archive.info";
+const COMPRESS_EXT_GZ: &str = ".gz";
+
+const BACKUP_TYPE_FULL: u32 = 0;
+const COMPRESS_NONE: u32 = 0;
+const COMPRESS_GZ: u32 = 2;
+
+/// Execute `backup --type=full` using the loaded configuration.
+///
+/// # Errors
+/// Propagates repository, database, storage and format errors. A failure after the backup point
+/// is acquired still releases it: [`Db`]'s drop guard stops an open backup.
+pub fn cmd_backup() -> Result<()> {
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let pg_path = cfg_option_str(ConfigOption::PgPath);
+    let repo_idx = cfg_option_group_idx_default(ConfigOptionGroup::Repo);
+    let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
+    let online = cfg_option_bool(ConfigOption::Online);
+    let archive_check = cfg_option_bool(ConfigOption::ArchiveCheck);
+    let archive_copy = cfg_option_bool(ConfigOption::ArchiveCopy);
+    let start_fast = cfg_option_bool(ConfigOption::StartFast);
+    let compress = compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType));
+    let compress_level = if cfg_option_test(ConfigOption::CompressLevel) {
+        cfg_option_int(ConfigOption::CompressLevel)
+    } else {
+        compress.level_default()
+    };
+    let compress_level_network = if cfg_option_valid(ConfigOption::CompressLevelNetwork) {
+        cfg_option_int(ConfigOption::CompressLevelNetwork)
+    } else {
+        0
+    };
+    let archive_timeout = cfg_option_uint64(ConfigOption::ArchiveTimeout);
+
+    if !online {
+        return Err(Error::throw(
+            error_type("feature-not-supported"),
+            "offline backups are not implemented yet",
+        ));
+    }
+
+    let backup_type = if cfg_option_test(ConfigOption::Type) {
+        cfg_option_str_id(ConfigOption::Type) as u32
+    } else {
+        // Upstream defaults `type` to incr; only full is implemented in this round.
+        BACKUP_TYPE_FULL
+    };
+    if backup_type != BACKUP_TYPE_FULL {
+        return Err(Error::throw(
+            error_type("feature-not-supported"),
+            "only --type=full backups are implemented yet",
+        ));
+    }
+
+    // Load backup.info before touching the cluster. A missing stanza must produce upstream's
+    // file-missing message, not a panic.
+    let backup_dir = format!("backup/{stanza}");
+    let info_backup_path = format!("{repo_path}/{backup_dir}/{INFO_BACKUP}");
+    let mut info_backup = info_backup_load_file(&info_backup_path, None)?;
+    let format = info_backup.format;
+
+    let pg_control = pg_control_from_path(&pg_path)?;
+    let info_pg = info_backup.current_pg_data().clone();
+    if pg_control.version != info_pg.version || pg_control.system_id != info_pg.system_id {
+        return Err(Error::throw(
+            error_type("backup-mismatch"),
+            format!(
+                "PostgreSQL version {}, system-id {} do not match stanza version {}, system-id {}\n\
+HINT: is this the correct stanza?",
+                pg_version_to_str(pg_control.version).log_text(),
+                pg_control.system_id,
+                pg_version_to_str(info_pg.version).log_text(),
+                info_pg.system_id,
+            ),
+        ));
+    }
+    let storage = PosixStorage::new(&repo_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true);
+    let pg_storage = PosixStorage::new(&pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+
+    let timestamp_start = unix_now();
+    let label = next_backup_label(&info_backup, timestamp_start);
+
+    let mut db = Db::open(Path::new(&pg_path), "postgres", &os_user())
+        .map_err(|message| Error::throw(error_type("db-connect"), message))?;
+
+    if archive_check {
+        check_archive_config(&mut db)?;
+    }
+
+    let archive = if archive_check {
+        let path = format!("{repo_path}/archive/{stanza}/{INFO_ARCHIVE}");
+        let info = info_archive_load_file(&path, None)?;
+        let data = info.current_data();
+        if data.version != info_pg.version || data.system_id != info_pg.system_id {
+            return Err(Error::throw(
+                error_type("file-invalid"),
+                "backup info file and archive info file do not match\n\
+HINT: this may be a symptom of repository corruption!",
+            ));
+        }
+        Some(info)
+    } else {
+        None
+    };
+
+    let wal_segment_check = if archive_check {
+        Some(
+            db.current_wal_segment()
+                .map_err(|message| Error::throw(error_type("db-query"), message))?,
+        )
+    } else {
+        None
+    };
+
+    let start = db
+        .backup_start(&label, start_fast)
+        .map_err(|message| Error::throw(error_type("db-query"), message))?;
+
+    // If the checkpoint did not switch WAL, force a switch so the segment can prove that
+    // archiving is working before the backup proceeds.
+    if let Some(check) = wal_segment_check.as_ref() {
+        if *check == start.wal_segment_name {
+            db.wal_switch()
+                .map_err(|message| Error::throw(error_type("db-query"), message))?;
+        }
+    }
+
+    if let (Some(info), Some(check)) = (archive.as_ref(), wal_segment_check.as_ref()) {
+        let archive_id = info.archive_id().log_text();
+        wal_segment_find(&repo_path, &stanza, &archive_id, check, archive_timeout)?;
+    }
+
+    let tablespace_list: Vec<(u32, PgString)> = db
+        .tablespaces()
+        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .into_iter()
+        .map(|(id, name)| (id, PgString::from_bytes(name.as_bytes())))
+        .collect();
+    let db_list: Vec<(u32, PgString, u32)> = db
+        .databases_with_last_system_id()
+        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .into_iter()
+        .map(|(id, name, last_system_id)| {
+            (id, PgString::from_bytes(name.as_bytes()), last_system_id)
+        })
+        .collect();
+
+    let checksum_page = if cfg_option_test(ConfigOption::ChecksumPage) {
+        cfg_option_bool(ConfigOption::ChecksumPage)
+    } else {
+        pg_control.data_checksum_version != 0
+    };
+
+    let exclude: Vec<PgString> = cfg_option_lst(ConfigOption::Exclude)
+        .into_iter()
+        .map(|value| PgString::from_bytes(value.as_bytes()))
+        .collect();
+    let mut manifest = manifest_new_build(
+        &pg_storage,
+        info_pg.version,
+        info_pg.catalog_version,
+        format,
+        timestamp_start,
+        online,
+        checksum_page,
+        false,
+        false,
+        None,
+        if exclude.is_empty() {
+            None
+        } else {
+            Some(exclude.as_slice())
+        },
+        Some(&tablespace_list),
+    );
+    manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
+    manifest.data.backup_type = crate_info::manifest::BackupType::Full;
+
+    let copy_start = unix_now();
+    manifest_build_validate(
+        &mut manifest,
+        false,
+        copy_start,
+        compress_to_manifest(compress),
+    );
+
+    // Create every path in the manifest, as an unbundled full backup does upstream.
+    create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
+
+    // Copy the tree through the compression filter, recording the raw and repo checksums.
+    copy_manifest_files(
+        &storage,
+        &pg_storage,
+        &format!("{backup_dir}/{label}"),
+        &mut manifest,
+        compress,
+        compress_level,
+    )?;
+
+    let stop = db
+        .backup_stop()
+        .map_err(|message| Error::throw(error_type("db-query"), message))?;
+
+    backup_file_put(
+        &storage,
+        &pg_storage,
+        &format!("{backup_dir}/{label}"),
+        &mut manifest,
+        "pg_data/backup_label",
+        &stop.backup_label,
+        stop_timestamp(),
+        compress,
+        compress_level,
+    )?;
+    if let Some(tablespace_map) = stop.tablespace_map.as_deref() {
+        backup_file_put(
+            &storage,
+            &pg_storage,
+            &format!("{backup_dir}/{label}"),
+            &mut manifest,
+            "pg_data/tablespace_map",
+            tablespace_map,
+            stop_timestamp(),
+            compress,
+            compress_level,
+        )?;
+    }
+
+    manifest_build_complete(
+        &mut manifest,
+        Some(&PgString::from_bytes(start.lsn.to_string().as_bytes())),
+        Some(&PgString::from_bytes(start.wal_segment_name.as_bytes())),
+        stop_timestamp(),
+        Some(&PgString::from_bytes(stop.lsn.to_string().as_bytes())),
+        Some(&PgString::from_bytes(stop.wal_segment_name.as_bytes())),
+        info_pg.id,
+        info_pg.system_id,
+        Some(&db_list),
+        archive_check,
+        archive_copy,
+        cfg_option_uint64(ConfigOption::BufferSize),
+        compress_level as u32,
+        compress_level_network as u32,
+        false,
+        cfg_option_uint64(ConfigOption::ProcessMax) as u32,
+        false,
+        None,
+    );
+
+    // If archive checking is enabled, every WAL segment needed to make the backup consistent
+    // must already be present. The backup cannot be trusted otherwise.
+    if let Some(info) = archive.as_ref() {
+        check_archive_range(
+            &repo_path,
+            &stanza,
+            &info.archive_id().log_text(),
+            &start,
+            &stop,
+            archive_timeout,
+            pg_control.wal_segment_size,
+        )?;
+    }
+
+    finish_manifest(
+        &storage,
+        &mut manifest,
+        &format!("{backup_dir}/{label}"),
+        &backup_dir,
+        &label,
+    )?;
+
+    append_backup_info(
+        &storage,
+        &mut info_backup,
+        &manifest,
+        &format!("{backup_dir}/{INFO_BACKUP}"),
+        archive_check,
+        archive_copy,
+        compress,
+    )?;
+
+    // Saving archive.info refreshes its timestamps so lifecycle rules do not remove it early.
+    if let Some(mut info) = archive {
+        let path = format!("archive/{stanza}/{INFO_ARCHIVE}");
+        info.format_set(info.format);
+        info_archive_save_to_storage(&info, &storage, &path)?;
+    }
+
+    Ok(())
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn stop_timestamp() -> i64 {
+    unix_now()
+}
+
+fn os_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn compress_type_from_seq(seq: u64) -> CompressType {
+    match seq as u32 {
+        COMPRESS_NONE => CompressType::None,
+        1 => CompressType::Bz2,
+        COMPRESS_GZ => CompressType::Gz,
+        3 => CompressType::Lz4,
+        _ => CompressType::Zst,
+    }
+}
+
+fn compress_to_manifest(compress: CompressType) -> crate_info::manifest::CompressType {
+    match compress {
+        CompressType::None => crate_info::manifest::CompressType::None,
+        CompressType::Gz => crate_info::manifest::CompressType::Gz,
+        CompressType::Bz2 => crate_info::manifest::CompressType::Bz2,
+        CompressType::Lz4 => crate_info::manifest::CompressType::Lz4,
+        CompressType::Zst => crate_info::manifest::CompressType::Zst,
+    }
+}
+
+fn compress_ext(compress: CompressType) -> &'static str {
+    compress.extension()
+}
+
+fn format_backup_label(timestamp: i64, suffix: char) -> String {
+    let (year, month, day, hour, minute, second) = epoch_to_parts(timestamp);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}{suffix}")
+}
+
+/// Generate a full-backup label that sorts after every label already in `backup.info`.
+fn next_backup_label(info_backup: &InfoBackup, timestamp: i64) -> String {
+    let mut latest: Option<String> = None;
+    for idx in 0..info_backup.backup_data_total() {
+        let label = info_backup.backup_data(idx as u32).backup_label.log_text();
+        if latest
+            .as_deref()
+            .is_none_or(|current| label.as_str() > current)
+        {
+            latest = Some(label);
+        }
+    }
+
+    let mut candidate = format_backup_label(timestamp, 'F');
+    if let Some(latest) = latest.as_deref() {
+        if candidate.as_str() <= latest {
+            candidate = format_backup_label(timestamp + 1, 'F');
+        }
+    }
+    candidate
+}
+
+fn check_archive_config(db: &mut Db) -> Result<()> {
+    let archive_mode = db
+        .setting("archive_mode")
+        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .unwrap_or_default();
+    if archive_mode == "off" {
+        return Err(Error::throw(
+            error_type("archive-disabled"),
+            "archive_mode must be enabled",
+        ));
+    }
+
+    let archive_command = db
+        .setting("archive_command")
+        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .unwrap_or_default();
+    if archive_command.is_empty() {
+        return Err(Error::throw(
+            error_type("archive-disabled"),
+            "archive_command must be set\n\
+HINT: use --no-archive-check to disable archive checks during backup if you have an alternate archiving scheme.",
+        ));
+    }
+
+    Ok(())
+}
+
+fn create_manifest_paths(
+    storage: &PosixStorage,
+    backup_path: &str,
+    manifest: &Manifest,
+) -> Result<()> {
+    for idx in 0..manifest.path_total() {
+        let path = manifest.path(idx as u32);
+        let repo_path = format!("{backup_path}/{}", path.name.log_text());
+        storage.create_dir(&repo_path, MODE_PATH_DEFAULT, false, false)?;
+    }
+
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.tablespace_id != 0 {
+            let link = format!("{backup_path}/{}", target.name.log_text());
+            let destination = format!("../../pg_tblspc/{}", target.tablespace_id);
+            if let Some(parent) = Path::new(&link).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&destination, &link).map_err(|error| {
+                Error::throw_sys(
+                    error_type("link-create"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to create symlink '{link}'"),
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn hash_sha1(data: &[u8]) -> Result<Vec<u8>> {
+    hash_one(HASH_TYPE_SHA1, data)
+}
+
+fn compress_bytes(data: &[u8], compress: CompressType, level: i32) -> Result<Vec<u8>> {
+    if compress == CompressType::None {
+        return Ok(data.to_vec());
+    }
+
+    let mut filter = compress.compress_filter(level, false)?;
+    let input = Buffer::from_bytes(data);
+    let mut output = Buffer::new(data.len().saturating_add(64 * 1024).max(1024));
+    filter.process_in_out(Some(&input), &mut output);
+
+    while !filter.done() {
+        let mut more = Buffer::new(64 * 1024);
+        filter.process_in_out(None, &mut more);
+        if more.used() == 0 {
+            break;
+        }
+        let _ = output.append(more.bytes());
+    }
+
+    Ok(output.bytes().to_vec())
+}
+
+fn write_repo_file(storage: &PosixStorage, path: &str, bytes: &[u8]) -> Result<()> {
+    let opts = write_options_default();
+    let mut write = storage.new_write(path, &opts);
+    write.set_compression(None);
+    write.open()?;
+    write.write(bytes)?;
+    write.close()
+}
+
+fn manifest_source_path(pg_path: &str, name: &PgString) -> String {
+    let relative = manifest_path_pg(name).log_text();
+    format!("{pg_path}/{relative}")
+}
+
+fn copy_manifest_files(
+    storage: &PosixStorage,
+    pg_storage: &PosixStorage,
+    backup_path: &str,
+    manifest: &mut Manifest,
+    compress: CompressType,
+    compress_level: i32,
+) -> Result<()> {
+    let mut missing: Vec<String> = Vec::new();
+
+    for idx in 0..manifest.file_total() {
+        let file = manifest.file(idx as u32);
+        if !file.copy {
+            continue;
+        }
+
+        let source_relative = manifest_path_pg(&file.name);
+        let source = manifest_source_path(pg_storage.base_path(), &file.name);
+        if !Path::new(&source).is_file() {
+            missing.push(file.name.log_text());
+            continue;
+        }
+
+        let raw = pg_storage.open_read(source_relative.log_text().as_str(), 0, None)?;
+        let raw_checksum = hash_sha1(&raw)?;
+        let compressed = compress_bytes(&raw, compress, compress_level)?;
+        let repo_checksum = if compress == CompressType::None {
+            None
+        } else {
+            Some(hash_sha1(&compressed)?)
+        };
+
+        let repo_relative = format!(
+            "{backup_path}/{}{}",
+            file.name.log_text(),
+            compress_ext(compress)
+        );
+        write_repo_file(storage, &repo_relative, &compressed)?;
+
+        let updated = manifest.file(idx as u32);
+        let mut updated = updated.clone();
+        updated.size = raw.len() as u64;
+        updated.size_original = raw.len() as u64;
+        updated.size_repo = compressed.len() as u64;
+        updated.checksum_sha1 = Some(raw_checksum);
+        updated.checksum_repo_sha1 = repo_checksum;
+        manifest.file_update(&updated);
+    }
+
+    for name in missing {
+        manifest.file_remove(&PgString::from_bytes(name.as_bytes()));
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backup_file_put(
+    storage: &PosixStorage,
+    _pg_storage: &PosixStorage,
+    backup_path: &str,
+    manifest: &mut Manifest,
+    name: &str,
+    content: &str,
+    timestamp: i64,
+    compress: CompressType,
+    compress_level: i32,
+) -> Result<()> {
+    if content.is_empty() {
+        return Ok(());
+    }
+
+    let raw = content.as_bytes();
+    let raw_checksum = hash_sha1(raw)?;
+    let compressed = compress_bytes(raw, compress, compress_level)?;
+    let repo_checksum = if compress == CompressType::None {
+        None
+    } else {
+        Some(hash_sha1(&compressed)?)
+    };
+
+    let repo_relative = format!("{backup_path}/{name}{}", compress_ext(compress));
+    write_repo_file(storage, &repo_relative, &compressed)?;
+
+    let base_mode = manifest
+        .path_find(&PgString::from_bytes(b"pg_data"))
+        .map(|path| path.mode & 0o640)
+        .unwrap_or(0o600);
+
+    let file = crate_info::manifest::ManifestFile {
+        name: PgString::from_bytes(name.as_bytes()),
+        copy: true,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        mode: base_mode,
+        checksum_sha1: Some(raw_checksum),
+        checksum_repo_sha1: repo_checksum,
+        checksum_page_error_list: None,
+        user: None,
+        group: None,
+        reference: None,
+        bundle_id: 0,
+        bundle_offset: 0,
+        block_incr_size: 0,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 0,
+        size: raw.len() as u64,
+        size_original: raw.len() as u64,
+        size_repo: compressed.len() as u64,
+        timestamp,
+    };
+    manifest.file_add(&file);
+
+    Ok(())
+}
+
+fn finish_manifest(
+    storage: &PosixStorage,
+    manifest: &mut Manifest,
+    backup_path: &str,
+    backup_dir: &str,
+    label: &str,
+) -> Result<()> {
+    manifest_validate(manifest, true)?;
+
+    let manifest_name = format!("{backup_path}/{BACKUP_MANIFEST}");
+    manifest_save_to_storage(manifest, storage, &manifest_name)?;
+    manifest_save_to_storage(manifest, storage, &format!("{manifest_name}.copy"))?;
+
+    // History keeps a gzip-compressed copy at level 9 for compatibility with upstream's
+    // expire/history readers regardless of the backup compression type.
+    let bytes = crate_info::manifest::manifest_save(manifest);
+    let year = label.get(0..4).unwrap_or("0000");
+    let history_name = format!(
+        "{backup_dir}/backup.history/{year}/{label}.{BACKUP_MANIFEST_EXT}{COMPRESS_EXT_GZ}"
+    );
+    let compressed = compress_bytes(bytes.bytes(), CompressType::Gz, 9)?;
+    write_repo_file(storage, &history_name, &compressed)?;
+
+    // latest is informational; upstream removes any existing entry first.
+    let latest = format!("{backup_dir}/latest");
+    let _ = std::fs::remove_file(storage_abs(storage, &latest));
+    std::os::unix::fs::symlink(label, storage_abs(storage, &latest)).map_err(|error| {
+        Error::throw_sys(
+            error_type("link-create"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to create symlink '{latest}'"),
+        )
+    })?;
+
+    Ok(())
+}
+
+fn storage_abs(storage: &PosixStorage, path: &str) -> String {
+    let base = storage.base_path();
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+fn append_backup_info(
+    storage: &PosixStorage,
+    info_backup: &mut InfoBackup,
+    manifest: &Manifest,
+    info_path: &str,
+    archive_check: bool,
+    archive_copy: bool,
+    compress: CompressType,
+) -> Result<()> {
+    let mut size = 0u64;
+    let mut repo_size = 0u64;
+    let mut repo_size_map = 0u64;
+    let mut error = false;
+
+    for idx in 0..manifest.file_total() {
+        let file = manifest.file(idx as u32);
+        size += file.size;
+        repo_size += if file.size_repo > 0 {
+            file.size_repo
+        } else {
+            file.size
+        };
+        repo_size_map += file.block_incr_map_size;
+        if file.checksum_page_error {
+            error = true;
+        }
+    }
+
+    let data = &manifest.data;
+    let label = data
+        .backup_label
+        .as_ref()
+        .expect("completed manifest must have a backup label");
+
+    let entry = InfoBackupData {
+        backup_label: label.dup(),
+        backrest_format: manifest.format,
+        backrest_version: data.backrest_version.dup(),
+        backup_annotation: None,
+        backup_archive_start: data.archive_start.as_ref().map(|s| s.dup()),
+        backup_archive_stop: data.archive_stop.as_ref().map(|s| s.dup()),
+        backup_info_repo_size: repo_size,
+        backup_info_repo_size_delta: repo_size,
+        backup_info_repo_size_map: if data.block_incr {
+            Some(repo_size_map)
+        } else {
+            None
+        },
+        backup_info_repo_size_map_delta: if data.block_incr {
+            Some(repo_size_map)
+        } else {
+            None
+        },
+        backup_info_size: size,
+        backup_info_size_delta: size,
+        backup_lsn_start: data.lsn_start.as_ref().map(|s| s.dup()),
+        backup_lsn_stop: data.lsn_stop.as_ref().map(|s| s.dup()),
+        backup_pg_id: data.pg_id,
+        backup_prior: None,
+        backup_reference: None,
+        backup_timestamp_start: data.backup_timestamp_start,
+        backup_timestamp_stop: data.backup_timestamp_stop,
+        backup_type: BackupType::Full,
+        backup_error: Some(error),
+        option_archive_check: archive_check,
+        option_archive_copy: archive_copy,
+        option_backup_standby: data
+            .backup_option_standby
+            .as_ref()
+            .map(var_bool)
+            .unwrap_or(false),
+        option_checksum_page: data
+            .backup_option_checksum_page
+            .as_ref()
+            .map(var_bool)
+            .unwrap_or(false),
+        option_compress: compress != CompressType::None,
+        option_hardlink: data.backup_option_hard_link,
+        option_online: data.backup_option_online,
+    };
+
+    info_backup.data_add(&entry);
+    info_backup.format_set(manifest.format);
+    info_backup_save_to_storage(info_backup, storage, info_path)
+}
+
+// ── WAL archive checking ────────────────────────────────────────────────
+
+fn wal_segment_find(
+    repo_path: &str,
+    stanza: &str,
+    archive_id: &str,
+    wal_segment: &str,
+    timeout_ms: u64,
+) -> Result<Option<String>> {
+    let prefix = wal_segment.get(0..16).unwrap_or(wal_segment);
+    let dir = format!("{repo_path}/archive/{stanza}/{archive_id}/{prefix}");
+    let deadline = SystemTime::now() + std::time::Duration::from_millis(timeout_ms.max(1));
+
+    loop {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if wal_file_matches(&name, wal_segment) {
+                    return Ok(Some(name));
+                }
+            }
+        }
+
+        if SystemTime::now() >= deadline {
+            return Err(Error::throw(
+                error_type("archive-timeout"),
+                format!(
+                    "WAL segment {wal_segment} was not archived before the {timeout_ms}ms timeout\n\
+HINT: check the archive_command to ensure that all options are correct (especially --stanza).\n\
+HINT: check the PostgreSQL server log for errors.\n\
+HINT: run the 'start' command if the stanza was previously stopped."
+                ),
+            ));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn wal_file_matches(name: &str, wal_segment: &str) -> bool {
+    let Some(rest) = name.strip_prefix(wal_segment) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    if rest.len() < 40 || !rest[..40].chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let ext = &rest[40..];
+    matches!(ext, "" | ".gz" | ".bz2" | ".lz4" | ".zst")
+}
+
+fn check_archive_range(
+    repo_path: &str,
+    stanza: &str,
+    archive_id: &str,
+    start: &BackupStartResult,
+    stop: &BackupStopResult,
+    timeout_ms: u64,
+    wal_segment_size: u32,
+) -> Result<()> {
+    for segment in wal_segment_range(
+        &start.wal_segment_name,
+        &stop.wal_segment_name,
+        wal_segment_size,
+    )? {
+        let _ = wal_segment_find(repo_path, stanza, archive_id, &segment, timeout_ms)?;
+    }
+    Ok(())
+}
+
+/// List WAL segment names from `start` through `stop` inclusive.
+fn wal_segment_range(start: &str, stop: &str, wal_segment_size: u32) -> Result<Vec<String>> {
+    let segments_per_log = 0x1_0000_0000u64 / u64::from(wal_segment_size.max(1));
+    let start_no = wal_segment_number(start, segments_per_log)?;
+    let stop_no = wal_segment_number(stop, segments_per_log)?;
+    let timeline = start.get(0..8).unwrap_or("00000001");
+
+    if stop_no < start_no {
+        return Ok(vec![start.to_string()]);
+    }
+
+    let mut result = Vec::new();
+    let mut number = start_no;
+    while number <= stop_no {
+        result.push(format_wal_segment(timeline, number, segments_per_log)?);
+        number += 1;
+        if result.len() > 10_000 {
+            return Err(Error::throw(
+                error_type("format"),
+                "WAL segment range is too large",
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn wal_segment_number(name: &str, segments_per_log: u64) -> Result<u64> {
+    if name.len() != 24 {
+        return Err(Error::throw(
+            error_type("format"),
+            format!("invalid WAL segment name '{name}'"),
+        ));
+    }
+    let log: u64 = u64::from_str_radix(&name[8..16], 16).map_err(|_| {
+        Error::throw(
+            error_type("format"),
+            format!("invalid WAL segment name '{name}'"),
+        )
+    })?;
+    let seg: u64 = u64::from_str_radix(&name[16..24], 16).map_err(|_| {
+        Error::throw(
+            error_type("format"),
+            format!("invalid WAL segment name '{name}'"),
+        )
+    })?;
+    Ok(log * segments_per_log + seg)
+}
+
+fn format_wal_segment(timeline: &str, number: u64, segments_per_log: u64) -> Result<String> {
+    let log = number / segments_per_log;
+    let seg = number % segments_per_log;
+    Ok(format!("{timeline}{log:08X}{seg:08X}"))
+}

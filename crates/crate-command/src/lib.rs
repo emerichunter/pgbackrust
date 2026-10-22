@@ -9,6 +9,7 @@
 #![allow(missing_docs, missing_debug_implementations)]
 
 pub mod async_exec;
+pub mod backup;
 pub mod command;
 pub mod info;
 pub mod stanza;

@@ -216,6 +216,85 @@ impl Db {
             })
             .collect()
     }
+
+    /// Read a PostgreSQL run-time setting (`pg_settings.setting`).
+    ///
+    /// This is the small surface the backup command needs for `archive_mode` and
+    /// `archive_command`; it is not a general settings API.
+    pub fn setting(&mut self, name: &str) -> Result<Option<String>, String> {
+        let query = format!(
+            "select setting from pg_catalog.pg_settings where name = '{}'",
+            escape_sql_literal(name)
+        );
+        let result = self.client.simple_query(&query)?;
+        Ok(result.rows.first().and_then(|row| row.first().cloned()))
+    }
+
+    /// Name of the WAL segment PostgreSQL is currently inserting into.
+    ///
+    /// Parity: the `pg_walfile_name(pg_current_wal_insert_lsn())` query in `dbBackupStart()`.
+    pub fn current_wal_segment(&mut self) -> Result<String, String> {
+        let wal_name = pg_wal_name(self.pg_version);
+        let lsn_name = if self.pg_version >= PG_VERSION_10 {
+            "lsn"
+        } else {
+            "location"
+        };
+        let query = format!(
+            "select pg_catalog.pg_{wal_name}file_name(pg_catalog.pg_current_{wal_name}_insert_{lsn_name}())::text"
+        );
+        let result = self.client.simple_query(&query)?;
+        result
+            .rows
+            .first()
+            .and_then(|row| row.first().cloned())
+            .ok_or_else(|| "current WAL segment query returned no rows".to_string())
+    }
+
+    /// Force a WAL segment switch.
+    ///
+    /// Parity: `dbWalSwitch()`.
+    pub fn wal_switch(&mut self) -> Result<(), String> {
+        let func = if self.pg_version >= PG_VERSION_10 {
+            "pg_switch_wal"
+        } else {
+            "pg_switch_xlog"
+        };
+        self.client
+            .simple_query(&format!("select pg_catalog.{func}()::text"))?;
+        Ok(())
+    }
+
+    /// List databases as `(oid, name, template0_oid)` triples, matching `dbList()`.
+    pub fn databases_with_last_system_id(&mut self) -> Result<Vec<(u32, String, u32)>, String> {
+        let result = self.client.simple_query(
+            "select oid::oid, datname::text, \
+             (select oid::oid from pg_catalog.pg_database where datname = 'template0') \
+             as datlastsysoid from pg_catalog.pg_database",
+        )?;
+
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                let oid: u32 = row
+                    .first()
+                    .ok_or_else(|| "database row has no oid".to_string())?
+                    .parse()
+                    .map_err(|error| format!("unable to parse database oid: {error}"))?;
+                let name = row
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "database row has no name".to_string())?;
+                let last_system_id: u32 = row
+                    .get(2)
+                    .ok_or_else(|| "database row has no template0 oid".to_string())?
+                    .parse()
+                    .map_err(|error| format!("unable to parse template0 oid: {error}"))?;
+                Ok((oid, name, last_system_id))
+            })
+            .collect()
+    }
 }
 
 impl Drop for Db {

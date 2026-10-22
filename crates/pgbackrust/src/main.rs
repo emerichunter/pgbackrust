@@ -18,7 +18,15 @@ fn main() {
         }
     };
 
-    if parse_result.command == crate_config::ConfigCommand::Info {
+    if parse_result.command == crate_config::ConfigCommand::Backup {
+        // Load configuration from args
+        crate_config::load::cfg_load(&args);
+        // Execute backup and report failures with the upstream error code.
+        if let Err(error) = crate_command::backup::cmd_backup() {
+            eprintln!("ERROR: [{}]: {}", error.code(), error.message());
+            process::exit(error.to_exit_status());
+        }
+    } else if parse_result.command == crate_config::ConfigCommand::Info {
         // Load configuration from args
         crate_config::load::cfg_load(&args);
         // Execute info command

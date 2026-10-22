@@ -96,7 +96,111 @@ fn effective_sequence(opt: ConfigOption) -> bool {
     }
 }
 
-fn effective_allow_list(opt: ConfigOption) -> Vec<String> {
+/// Return the command-specific rule text for `command` from an option's `command` metadata.
+///
+/// The generated `command` field is a comma-separated list of `name: { ... }` entries at brace
+/// depth zero, optionally prefixed with `+role: ...`. Command-specific rules carry their own
+/// `allow-list` and `default`, which upstream applies on top of the option-wide values.
+fn command_rule(spec: &str, command: ConfigCommand) -> Option<&str> {
+    let name = cfg_parse_command_name(command);
+    let bytes = spec.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+
+    for idx in 0..=bytes.len() {
+        let at_end = idx == bytes.len();
+        let byte = if at_end { 0 } else { bytes[idx] };
+
+        if !at_end {
+            match byte {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+
+        if at_end || (byte == b',' && depth == 0) {
+            let entry = spec[start..idx].trim();
+            start = idx + 1;
+            if let Some(colon) = entry.find(':') {
+                if entry[..colon].trim() == name {
+                    return Some(entry[colon + 1..].trim());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Read a field from a command-specific rule, e.g. `allow-list` or `default`.
+fn command_rule_field<'a>(rule: &'a str, field: &str) -> Option<&'a str> {
+    let bytes = rule.as_bytes();
+    let field_bytes = field.as_bytes();
+    let mut depth = 0i32;
+    let mut idx = 0usize;
+
+    while idx + field_bytes.len() <= bytes.len() {
+        match bytes[idx] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+
+        if depth == 1 && bytes[idx..].starts_with(field_bytes) {
+            let before_ok = idx == 0 || matches!(bytes[idx - 1], b'{' | b',' | b' ');
+            let after = idx + field_bytes.len();
+            if before_ok {
+                let mut cursor = after;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b':' {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    let value_start = cursor;
+                    if cursor < bytes.len() && bytes[cursor] == b'[' {
+                        let mut inner_depth = 0i32;
+                        while cursor < bytes.len() {
+                            match bytes[cursor] {
+                                b'[' => inner_depth += 1,
+                                b']' => {
+                                    inner_depth -= 1;
+                                    if inner_depth == 0 {
+                                        return Some(&rule[value_start..=cursor]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            cursor += 1;
+                        }
+                    } else {
+                        let mut inner_depth = 0i32;
+                        while cursor < bytes.len() {
+                            match bytes[cursor] {
+                                b'{' | b'[' => inner_depth += 1,
+                                b'}' | b']' if inner_depth == 0 => break,
+                                b'}' | b']' => inner_depth -= 1,
+                                b',' if inner_depth == 0 => break,
+                                _ => {}
+                            }
+                            cursor += 1;
+                        }
+                        return Some(rule[value_start..cursor].trim());
+                    }
+                }
+            }
+        }
+
+        idx += 1;
+    }
+
+    None
+}
+
+fn effective_allow_list(opt: ConfigOption, command: ConfigCommand) -> Vec<String> {
     match opt {
         ConfigOption::LogLevelConsole
         | ConfigOption::LogLevelFile
@@ -104,11 +208,29 @@ fn effective_allow_list(opt: ConfigOption) -> Vec<String> {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        _ => option_def(opt)
-            .and_then(|d| d.allow_list)
-            .map(parse_allow_list)
-            .unwrap_or_default(),
+        _ => {
+            let def = option_def(opt);
+            if let Some(list) = def
+                .and_then(|d| d.command)
+                .and_then(|spec| command_rule(spec, command))
+                .and_then(|rule| command_rule_field(rule, "allow-list"))
+            {
+                return parse_allow_list(list);
+            }
+            def.and_then(|d| d.allow_list)
+                .map(parse_allow_list)
+                .unwrap_or_default()
+        }
     }
+}
+
+/// Effective default for the current command: command-specific first, option-wide second.
+fn effective_default(opt: ConfigOption, command: ConfigCommand) -> Option<&'static str> {
+    option_def(opt)
+        .and_then(|d| d.command)
+        .and_then(|spec| command_rule(spec, command))
+        .and_then(|rule| command_rule_field(rule, "default"))
+        .or_else(|| option_def(opt).and_then(|d| d.default))
 }
 
 fn data_type_of(opt: ConfigOption) -> crate::parse::ConfigOptionDataType {
@@ -289,7 +411,11 @@ fn option_key_name(opt: ConfigOption, key_idx: u32) -> String {
 }
 
 /// Convert a raw string value into a typed [`ConfigOptionValue`] (excluding boolean).
-fn convert_value(opt: ConfigOption, raw: &str) -> Result<ConfigOptionValue, String> {
+fn convert_value(
+    opt: ConfigOption,
+    command: ConfigCommand,
+    raw: &str,
+) -> Result<ConfigOptionValue, String> {
     let mtype = effective_type(opt);
     let mut value = ConfigOptionValue {
         set: true,
@@ -316,7 +442,7 @@ fn convert_value(opt: ConfigOption, raw: &str) -> Result<ConfigOptionValue, Stri
             value.display = Some(raw.to_string());
         }
         ConfigOptionType::StringId => {
-            let allow_list = effective_allow_list(opt);
+            let allow_list = effective_allow_list(opt, command);
             match allow_list.iter().position(|a| a == raw) {
                 Some(seq) => {
                     value.value = Some(CfgValue::StringId(seq as u64));
@@ -946,7 +1072,7 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                     cv.value = Some(CfgValue::Bool(!pv.negate));
                 } else {
                     let raw = pv.value_list.first().cloned().unwrap_or_default();
-                    let converted = convert_value(opt_id, &raw)?;
+                    let converted = convert_value(opt_id, command, &raw)?;
                     cv.value = converted.value;
                     cv.display = converted.display;
                     cv.sequence = converted.sequence;
@@ -967,12 +1093,12 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                     data.index.push(cv);
                     continue;
                 }
-                if let Some(default_raw) = meta.default_value {
+                if let Some(default_raw) = effective_default(opt_id, command) {
                     if let Some(expanded) = expand_default(default_raw) {
                         if option_type == ConfigOptionType::Boolean {
                             cv.set = true;
                             cv.value = Some(CfgValue::Bool(expanded == "true"));
-                        } else if let Ok(converted) = convert_value(opt_id, &expanded) {
+                        } else if let Ok(converted) = convert_value(opt_id, command, &expanded) {
                             cv.set = true;
                             cv.value = converted.value;
                             cv.display = converted.display;
