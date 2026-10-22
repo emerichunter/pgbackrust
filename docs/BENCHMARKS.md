@@ -127,7 +127,7 @@ Medians of three runs. Wall and CPU in seconds, RSS in KB, repository after the 
 | lz4 | 1 | 3.05 | 2.91 | 0.69 | 0.76 | 47,656 | 19,456 | 16,080 | 16,048 |
 | lz4 | 12 | 2.86 | 5.99 | 0.68 | 3.77 | 47,656 | 19,772 | **16,080** | **14,052** |
 | zst | 3 | 2.73 | 2.07 | 0.73 | 0.73 | 37,308 | 21,272 | 11,400 | 11,396 |
-| zst | 22 | pending | pending | | | | | | |
+| zst | 22 | 737.09 | 690.79 | 731.52 | 685.44 | 763,372 | 690,688 | 10,528 | 10,592 |
 
 Compression ratio against the uncompressed run: gz 3.12x ours / 3.13x oracle, bz2 3.59x / 3.59x,
 lz4 2.40x / 2.41x, zst 3.39x / 3.39x. **At default levels the ratios match the oracle to two
@@ -141,11 +141,13 @@ decimal places**, which is the part that matters for space parity.
    that is *faster* than the default run is not compressing harder; it is ignoring the option.
    This is the known "lz4 level control is a no-op" gap, now measured: 14.5% larger repository at
    the level the user asked for.
-2. **zstd level 22 does not finish in any reasonable time.** One run wrote 677 of ~1,268 files in
-   roughly 400 seconds before it was killed; the whole-backup figure is being measured
-   separately. The likely cause is per-file encoder initialisation at a level that allocates a
-   very large window, but that is a hypothesis until measured — recorded as pending rather than
-   guessed.
+2. **zstd level 22 is slow — and that is not our defect.** Corrected: I first recorded this as
+   pathological after killing a run at 400 s. Measured properly, the oracle needs 690.79 s for the
+   same backup and ours needs 737.09 s, +6.7%. Level 22 on 30 MB with two vCPU is simply an
+   eleven-minute operation. Repository size is 10,528 KB against the oracle's 10,592 KB, and peak
+   RSS 763 MB against 691 MB — both within 11%. The correction stands in the record because a
+   wrong defect claim is worse than no claim: it sends the next round chasing compression code
+   that is behaving correctly.
 3. **Peak RSS regressed between D2 and D3.** The D2 entry measured 7,508 KB for a default backup
    at `09d0c6c`. The same measurement at `65c13e9` is 35,016 KB, a 4.6x increase with no change to
    the compression path. Whatever the chain code added, it is resident during a full backup too.
