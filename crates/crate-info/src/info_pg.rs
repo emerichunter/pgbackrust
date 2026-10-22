@@ -168,17 +168,9 @@ impl InfoPg {
         let current_data = self.data_current();
 
         let mut db_entries: Vec<(String, String)> = Vec::new();
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_ID),
-            String::from_bytes(format!("{}", current_data.id).as_bytes()),
-        ));
-        db_entries.push((
-            String::from_bytes(INFO_KEY_DB_SYSTEM_ID),
-            String::from_bytes(format!("{}", current_data.system_id).as_bytes()),
-        ));
-        let quoted_ver = to_json_quoted(&pg_version_to_str(current_data.version));
-        db_entries.push((String::from_bytes(INFO_KEY_DB_VERSION), quoted_ver));
 
+        // Upstream writes catalog/control first for backup info, then id/system-id/version. The
+        // order is part of the file bytes and therefore part of the compatibility surface.
         if pg_type == InfoPgType::Backup {
             db_entries.push((
                 String::from_bytes(INFO_KEY_DB_CATALOG_VERSION),
@@ -189,6 +181,17 @@ impl InfoPg {
                 String::from_bytes(format!("{}", current_data.control_version).as_bytes()),
             ));
         }
+
+        db_entries.push((
+            String::from_bytes(INFO_KEY_DB_ID),
+            String::from_bytes(format!("{}", current_data.id).as_bytes()),
+        ));
+        db_entries.push((
+            String::from_bytes(INFO_KEY_DB_SYSTEM_ID),
+            String::from_bytes(format!("{}", current_data.system_id).as_bytes()),
+        ));
+        let quoted_ver = to_json_quoted(&pg_version_to_str(current_data.version));
+        db_entries.push((String::from_bytes(INFO_KEY_DB_VERSION), quoted_ver));
 
         let db_section = InfoSection {
             name: String::from_bytes(b"db"),
@@ -378,14 +381,14 @@ pub fn info_pg_data_to_log(data: &InfoPgData) -> String {
 }
 
 fn pg_control_version(pg_version: u32) -> u32 {
-    if pg_version >= 170000 {
+    // Mirrors postgres/interface.auto.c.inc. PostgreSQL 13 through 16 share control version
+    // 1300; only 17+ increased it.
+    if pg_version >= 190000 {
+        1905
+    } else if pg_version >= 180000 {
+        1800
+    } else if pg_version >= 170000 {
         1700
-    } else if pg_version >= 160000 {
-        1600
-    } else if pg_version >= 150000 {
-        1500
-    } else if pg_version >= 140000 {
-        1400
     } else if pg_version >= 130000 {
         1300
     } else if pg_version >= 120000 {

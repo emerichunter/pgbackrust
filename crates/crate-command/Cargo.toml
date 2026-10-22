@@ -12,12 +12,13 @@ publish.workspace = true
 crate-config = { path = "../crate-config" }
 crate-storage = { path = "../crate-storage" }
 crate-info = { path = "../crate-info" }
+crate-format = { path = "../crate-format" }
+crate-postgres = { workspace = true }
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-log = { workspace = true }
 
 [dev-dependencies]
-crate-format = { path = "../crate-format" }
 crate-crypto = { workspace = true }
 
 [lints]

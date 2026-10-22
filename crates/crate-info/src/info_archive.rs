@@ -237,6 +237,22 @@ HINT: use --no-archive-check to disable archive checks during backup if you have
     Err(Error::throw(error_type("file-missing"), msg))
 }
 
+/// Save archive info through a storage writer, writing both `file` and `file.copy`.
+///
+/// This is the repository write path. The bytes come from [`InfoArchive::save_to_bytes`], so the
+/// storage layer never assembles or alters info content.
+///
+/// # Errors
+/// Propagates any storage open/write/close error.
+pub fn info_archive_save_to_storage(
+    info_archive: &InfoArchive,
+    storage: &crate_storage::posix::PosixStorage,
+    file_name: &str,
+) -> Result<()> {
+    let bytes = info_archive.save_to_bytes();
+    super::info_save_file_to_storage(storage, file_name, bytes.bytes())
+}
+
 /// Save archive info to a file on disk (without crate-storage dependency).
 /// C equivalent: infoArchiveSaveFile
 /// Writes to file and file.copy.

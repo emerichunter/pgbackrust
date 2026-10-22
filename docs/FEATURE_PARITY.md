@@ -10,7 +10,7 @@ Upstream reference: /root/pgbackrest.
 
 | Command | C source | Crate | Status |
 |---|---|---|---|
-| stanza-create | src/command/stanza/create.c | crate-stanza | not-started |
+| stanza-create | src/command/stanza/create.c | crate-command | ported (round 13: local repository only. Writes archive.info/archive.info.copy and backup.info/backup.info.copy through crate-info storage writers with upstream modes, atomic publish and fsync; reads system-id/catalog-version from pg_control; validates existing stanzas and reports corruption with upstream messages. Integration test asserts exact on-disk surface, round-trip through crate-info, pg_control identity, idempotent second run and corruption/not-empty errors. Oracle info and verify accept the written stanza; t1 still stops at backup) |
 | stanza-delete | src/command/stanza/delete.c | crate-stanza | not-started |
 | stanza-upgrade | src/command/stanza/upgrade.c | crate-stanza | not-started |
 | backup | src/command/backup/ | crate-backup | not-started |

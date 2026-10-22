@@ -23,6 +23,14 @@ fn main() {
         crate_config::load::cfg_load(&args);
         // Execute info command
         crate_command::info::cmd_info();
+    } else if parse_result.command == crate_config::ConfigCommand::StanzaCreate {
+        // Load configuration from args
+        crate_config::load::cfg_load(&args);
+        // Execute stanza-create and report failures with the upstream error code.
+        if let Err(error) = crate_command::stanza::cmd_stanza_create() {
+            eprintln!("ERROR: {}", error.message());
+            process::exit(error.to_exit_status());
+        }
     } else if parse_result.command == crate_config::ConfigCommand::Version {
         println!("pgBackRust {}", env!("CARGO_PKG_VERSION"));
     } else if parse_result.command == crate_config::ConfigCommand::Help {

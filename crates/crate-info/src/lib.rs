@@ -23,6 +23,8 @@ pub mod manifest;
 use crate_crypto::cipher_block::decrypt_one_shot;
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_error::{Error, Result, error_type};
+use crate_storage::posix::PosixStorage;
+use crate_storage::storage::write_options_default;
 use crate_types::String;
 
 pub const INFO_SECTION_BACKREST: &[u8] = b"backrest";
@@ -321,4 +323,29 @@ pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String)
 pub fn info_decrypt_file(data: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
     decrypt_one_shot(passphrase, HASH_TYPE_SHA1, data)
         .map_err(|err| Error::throw(error_type("crypto"), err.message()))
+}
+
+/// Write an info file and its `.copy` companion through the storage writer.
+///
+/// This is the production path used by commands that create repository artifacts. It mirrors
+/// `infoArchiveSaveFile()`/`infoBackupSaveFile()`: the same bytes are written twice, once to the
+/// file and once to `file.copy`, through a storage write that is atomic, fsyncs the file and the
+/// directory, and uses the repository file/path modes.
+///
+/// # Errors
+/// Propagates any storage open/write/close error.
+pub fn info_save_file_to_storage(
+    storage: &PosixStorage,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    for path in [file_name.to_string(), format!("{file_name}.copy")] {
+        let opts = write_options_default();
+        let mut write = storage.new_write(&path, &opts);
+        write.set_compression(None);
+        write.open()?;
+        write.write(bytes)?;
+        write.close()?;
+    }
+    Ok(())
 }

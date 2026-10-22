@@ -13,7 +13,8 @@
 
 use std::io::{Seek, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::PathBuf;
 
 use crate::posix::PosixStorage;
 use crate::storage::Storage;
@@ -373,6 +374,22 @@ impl StorageWrite {
 
         drop(fd);
 
+        // Upstream neutralizes the umask in cfgLoad() so open(mode) gives the configured mode
+        // exactly. Rust cannot call umask here without unsafe, so enforce the mode explicitly on
+        // the file that is about to be published. This keeps repository file modes stable no
+        // matter what umask the caller inherited.
+        std::fs::set_permissions(
+            &self.name_tmp,
+            std::fs::Permissions::from_mode(self.mode_file),
+        )
+        .map_err(|e| {
+            Error::throw_sys(
+                error_type("file-mode"),
+                err_no(&e),
+                format!("unable to set mode for '{}'", self.name),
+            )
+        })?;
+
         if self.atomic {
             std::fs::rename(&self.name_tmp, self.storage.abs(&self.name)).map_err(|e| {
                 Error::throw_sys(
@@ -403,18 +420,49 @@ fn open_file(path: &str, mode: u32, truncate: bool) -> std::io::Result<std::fs::
 
 /// Create the directory `path` (and ancestors) with `mode`, mirroring
 /// `storageInterfacePathCreateP` via `create_dir`.
+///
+/// Every missing ancestor is created with `mode`, not just the leaf: upstream recurses from the
+/// full path up to the first existing parent and calls `mkdir(mode)` at each level. `create_dir_all`
+/// cannot express that because it uses `0777 & umask` for every component, so build the missing
+/// chain explicitly and set the exact mode on each new directory.
 fn create_path(storage: &PosixStorage, path: &str, mode: u32) -> Result<(), Error> {
     let abs = storage.abs(path);
-    if let Err(e) = std::fs::create_dir_all(&abs) {
-        let err_no = err_no(&e);
-        return Err(Error::throw_sys(
-            error_type("path-create"),
-            err_no,
-            format!("unable to create path '{}'", path),
-        ));
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = PathBuf::from(&abs);
+
+    while !current.exists() {
+        missing.push(current.clone());
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            _ => break,
+        }
     }
-    // create_dir_all uses 0o777 & umask for every component; enforce the requested mode.
-    storage.chmod(path, mode)
+
+    for dir in missing.iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).map_err(
+                    |e| {
+                        Error::throw_sys(
+                            error_type("file-mode"),
+                            err_no(&e),
+                            format!("unable to set mode for '{}'", path),
+                        )
+                    },
+                )?;
+            }
+            Err(e) if err_no(&e) == 17 => {}
+            Err(e) => {
+                return Err(Error::throw_sys(
+                    error_type("path-create"),
+                    err_no(&e),
+                    format!("unable to create path '{}'", path),
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// The raw OS error number of an `io::Error`, or 0 when unavailable.

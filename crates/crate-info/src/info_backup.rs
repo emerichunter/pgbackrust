@@ -186,15 +186,18 @@ impl InfoBackup {
     pub fn save_to_bytes(&self) -> String {
         let mut sections: Vec<InfoSection> = Vec::new();
 
-        // [backup:current]
-        let mut backup_entries: Vec<(String, String)> = Vec::new();
-        for backup in &self.backups {
-            backup_entries.push((backup.backup_label.dup(), encode_backup_json(backup)));
+        // [backup:current] — upstream emits this section only when it has at least one backup.
+        // An empty stdout-style section with no entries is not written to the file.
+        if !self.backups.is_empty() {
+            let mut backup_entries: Vec<(String, String)> = Vec::new();
+            for backup in &self.backups {
+                backup_entries.push((backup.backup_label.dup(), encode_backup_json(backup)));
+            }
+            sections.push(InfoSection {
+                name: String::from_bytes(SEC_BACKUP_CURRENT),
+                entries: backup_entries,
+            });
         }
-        sections.push(InfoSection {
-            name: String::from_bytes(SEC_BACKUP_CURRENT),
-            entries: backup_entries,
-        });
 
         // [db] and [db:history] from info_pg
         let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Backup);
@@ -743,6 +746,22 @@ pub fn info_backup_load_file_reconstruct(
     }
 
     Ok(info_backup)
+}
+
+/// Save backup info through a storage writer, writing both `file` and `file.copy`.
+///
+/// This is the repository write path. The bytes come from [`InfoBackup::save_to_bytes`], so the
+/// storage layer never assembles or alters info content.
+///
+/// # Errors
+/// Propagates any storage open/write/close error.
+pub fn info_backup_save_to_storage(
+    info_backup: &InfoBackup,
+    storage: &crate_storage::posix::PosixStorage,
+    file_name: &str,
+) -> Result<()> {
+    let bytes = info_backup.save_to_bytes();
+    super::info_save_file_to_storage(storage, file_name, bytes.bytes())
 }
 
 /// Save backup info to a file on disk (only if updated).

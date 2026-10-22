@@ -1,5 +1,6 @@
 //! POSIX local-filesystem storage backend.
 
+use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -369,16 +370,17 @@ impl Storage for PosixStorage {
         error_on_exists: bool,
         no_parent_create: bool,
     ) -> Result<(), Error> {
-        let _ = mode;
         let ap = self.abs(path);
-        if std::fs::create_dir(ap).is_err() {
-            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(mode);
+        if let Err(error) = builder.create(&ap) {
+            let err_no = error.raw_os_error().unwrap_or(0);
             if err_no == 2 && !no_parent_create {
                 let ap2 = self.abs(path);
                 let ap_path = std::path::Path::new(&ap2);
                 if let Some(parent) = ap_path.parent() {
                     let parent_str = parent.to_string_lossy().to_string();
-                    let _ = self.create_dir(&parent_str, mode, false, false);
+                    self.create_dir(&parent_str, mode, false, false)?;
                     return self.create_dir(path, mode, error_on_exists, false);
                 }
             }
@@ -390,6 +392,12 @@ impl Storage for PosixStorage {
                 format!("unable to create path '{}'", path),
             ));
         }
+
+        // Upstream neutralizes the umask, so mkdir(mode) yields exactly `mode`. Enforce it here
+        // because Rust cannot call umask without unsafe.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ap, std::fs::Permissions::from_mode(mode))
+            .map_err(|_| map_err("file-mode", format!("unable to set mode for '{}'", path)))?;
         Ok(())
     }
 
