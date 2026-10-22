@@ -82,7 +82,31 @@ release a backup start point, list databases. Compared against the same values f
 
 Excluded: SSL, replication protocol, remote clusters.
 
-### Phase D — full backup, local, uncompressed (~3–5 rounds)
+#### D1 VERIFIED — `stanza-create` writes a repository pgBackRest accepts (2026-10-22, `2e29e7f`)
+
+The first time this binary wrote into a repository, and the reference binary read it back:
+
+```
+pw -> stanza-create                                  rc=0
+files: backup/test/backup.info{,.copy} archive/test/archive.info{,.copy}
+oracle 2.60.0 -> info --output=json                   rc=0
+  system-id 7696811664993587904, version "16", db-id 1, repo-key 1,
+  cipher none, status "no valid backups"
+```
+
+Stronger than the ticket asked for: the two info files are **byte-identical** to the ones the
+oracle creates for the same cluster (`diff` empty on both), not merely parseable.
+
+Ticket correction: I specified that a second `stanza-create` must fail. Upstream does not — it is
+idempotent and exits 0 on a valid stanza. The agent followed the oracle over my text, which is the
+right order of authority, and the suite pins both behaviours (`second_stanza_create_on_a_valid_stanza_is_idempotent_like_upstream`,
+`second_stanza_create_reports_corruption_with_upstream_message_not_a_panic`,
+`non_empty_stanza_directory_without_info_files_fails_like_upstream`).
+
+Cost, same round on the new tiering: 204K input + 22K output tokens for **$0.0945**, zero repairs.
+Round 12 spent $3.31 on one Pro repair session at comparable volume.
+
+## Phase D — full backup, local, uncompressed (~3–5 rounds)
 
 The command itself: label generation, walking `PGDATA`, copying each file with checksums into the
 repository, writing the manifest, appending to `backup.info` under a lock, writing the backup label
