@@ -40,10 +40,11 @@ const NORMALISED_KEYS: &[&str] = &[
 /// Files that differ between the committed fixture snapshot and a live rebuild because the
 /// cluster kept running after the backup, so their content rolled forward. `backup_label` is
 /// produced by `pg_start_backup` and copied at backup stop (the builder correctly excludes it);
-/// the other four are roll-forward state rewritten on every checkpoint/transaction
-/// (`pg_control`, `pg_xact`, `pg_multixact`, `pg_logical/replorigin_checkpoint`). These are read
-/// by pgBackRest's online backup under `pg_start_backup`/`pg_stop_backup` coordination, which a
-/// bare tree walk against a running cluster cannot reproduce.
+/// the other entries are roll-forward state rewritten on every checkpoint/transaction
+/// (`pg_control`, `pg_xact`, `pg_multixact`, `pg_logical/replorigin_checkpoint`) or on every
+/// autovacuum ANALYZE (`pg_statistic` and its index in each database, oid 2619/2696). These are
+/// read by pgBackRest's online backup under `pg_start_backup`/`pg_stop_backup` coordination, which
+/// a bare tree walk against a running cluster cannot reproduce.
 const VOLATILE_FILES: &[&str] = &[
     "pg_data/backup_label",
     "pg_data/global/pg_control",
@@ -56,6 +57,8 @@ const VOLATILE_FILES: &[&str] = &[
     "pg_data/pg_xact/0000",
     "pg_data/pg_multixact/offsets/0000",
     "pg_data/pg_logical/replorigin_checkpoint",
+    "pg_data/base/5/2619",
+    "pg_data/base/5/2696",
 ];
 
 fn fixture_bytes() -> Vec<u8> {
@@ -257,8 +260,8 @@ fn compare(oracle: &[u8], built: &[u8]) {
         "{file_extra} entries exist only in the live tree (cap 400); the fixture is too stale or the builder invents files"
     );
     assert!(
-        file_volatile <= 12,
-        "{file_volatile} entries are excluded as volatile (cap 12); the exclusion list has grown without review"
+        file_volatile <= 13,
+        "{file_volatile} entries are excluded as volatile (cap 13); the exclusion list has grown without review"
     );
 
     // A comparison that compared nothing must not pass. An empty directory, a wrong path or a
