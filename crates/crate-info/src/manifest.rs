@@ -1,4 +1,13 @@
 //! Manifest module — port of pgBackRest `src/info/manifest/`.
+//!
+//! # Parity sources
+//!
+//! The manifest walk and its checksum inputs are ported from
+//! `src/info/manifest/build.c.inc` (`manifestBuildInfo`) and
+//! `src/info/manifest/manifest.c` (`manifestBuildValidate`, `manifestBuildIncr`). The copy path
+//! that consumes this manifest lives in `src/command/backup/file.c.inc` (`backupFile`). Streaming
+//! behaviour added in round 16 also follows `src/common/type/buffer.c` (`bufCatC`) and the
+//! `src/common/compress/{gz,bz2,lz4,zst}/compress.c` encoders.
 #![allow(
     missing_docs,
     missing_debug_implementations,
