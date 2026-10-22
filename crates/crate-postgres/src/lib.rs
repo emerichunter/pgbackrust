@@ -13,4 +13,6 @@
 
 pub mod client;
 pub mod control;
+pub mod db;
+pub mod lsn;
 pub mod version;

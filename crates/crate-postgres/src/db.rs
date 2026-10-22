@@ -1,0 +1,329 @@
+//! Database session, ported from `src/db/db.c`.
+//!
+//! Wraps [`PgClient`](crate::client::PgClient) into a session that knows the server
+//! version and tracks whether an online backup is open. The [`Drop`] implementation
+//! stops an open backup so a dropped session never leaves the cluster with a backup
+//! running, mirroring upstream's explicit `dbBackupStop()` before `dbFree()`.
+//!
+//! # PostgreSQL 15+ note
+//!
+//! The exclusive-backup API — and with it `pg_is_in_backup()` — was removed in
+//! PostgreSQL 15. The non-exclusive backup started by `pg_backup_start()` is
+//! session-local and is aborted automatically by the server when the session ends.
+//! [`Db::is_in_backup`] therefore reports the tracked state of *this* session, not a
+//! cluster-wide flag (which no longer exists).
+
+use std::path::Path;
+
+use crate::client::PgClient;
+use crate::control::pg_wal_name;
+use crate::lsn::Lsn;
+use crate::version::{PG_VERSION_10, PG_VERSION_14, PG_VERSION_15, pg_version_from_server_num};
+
+/// Result of starting an online backup.
+#[derive(Debug, Clone)]
+pub struct BackupStartResult {
+    /// Starting LSN.
+    pub lsn: Lsn,
+    /// WAL segment name containing the start LSN.
+    pub wal_segment_name: String,
+}
+
+/// Result of stopping an online backup.
+#[derive(Debug, Clone)]
+pub struct BackupStopResult {
+    /// Stop LSN.
+    pub lsn: Lsn,
+    /// WAL segment name containing the stop LSN.
+    pub wal_segment_name: String,
+    /// Contents of the `backup_label` file the backup command writes to the repository.
+    pub backup_label: String,
+    /// Contents of the `tablespace_map` file, or `None` when the cluster has none.
+    pub tablespace_map: Option<String>,
+}
+
+/// A single database session.
+pub struct Db {
+    client: PgClient,
+    pg_version: u32,
+    backup_open: bool,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db")
+            .field("pg_version", &self.pg_version)
+            .field("backup_open", &self.backup_open)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    /// Open a session on the cluster at `pgdata`, connecting as `user` to `database`.
+    ///
+    /// Sets `search_path` and `client_encoding` as upstream `dbOpen()` does, then reads
+    /// `server_version_num` to select version-appropriate backup SQL.
+    pub fn open(pgdata: &Path, database: &str, user: &str) -> Result<Self, String> {
+        let mut client = PgClient::connect(pgdata, database, user)?;
+
+        client.simple_query("set search_path = 'pg_catalog'")?;
+        client.simple_query("set client_encoding = 'UTF8'")?;
+
+        let result = client.simple_query(
+            "select (select setting from pg_catalog.pg_settings where name = 'server_version_num')::int4",
+        )?;
+        let server_version_num: u32 = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .ok_or_else(|| "server_version_num query returned no rows".to_string())?
+            .parse()
+            .map_err(|error| format!("unable to parse server_version_num: {error}"))?;
+
+        Ok(Self {
+            client,
+            pg_version: pg_version_from_server_num(server_version_num),
+            backup_open: false,
+        })
+    }
+
+    /// Whether this session currently has an online backup open.
+    ///
+    /// See the module note: on PostgreSQL 15+ the state is session-local, so this tracks
+    /// what this session has started rather than a cluster-wide flag.
+    #[must_use]
+    pub const fn is_in_backup(&self) -> bool {
+        self.backup_open
+    }
+
+    /// Start an online backup with `label`, returning the start LSN and WAL segment name.
+    ///
+    /// Parity: `dbBackupStart()` — issues `pg_backup_start(label, start_fast)` on
+    /// PostgreSQL 15+, else `pg_start_backup(label, start_fast, false)`.
+    pub fn backup_start(
+        &mut self,
+        label: &str,
+        start_fast: bool,
+    ) -> Result<BackupStartResult, String> {
+        let query = backup_start_query(self.pg_version, label, start_fast);
+        let result = self.client.simple_query(&query)?;
+
+        // The backup is open on the server now — mark it so Drop stops it even if a later
+        // step (LSN parse, column access) fails.
+        self.backup_open = true;
+
+        let row = result
+            .rows
+            .first()
+            .ok_or_else(|| "backup start returned no rows".to_string())?;
+        let lsn = row
+            .first()
+            .ok_or_else(|| "backup start returned no LSN column".to_string())?
+            .parse::<Lsn>()?;
+        let wal_segment_name = row.get(1).cloned().unwrap_or_default();
+
+        Ok(BackupStartResult {
+            lsn,
+            wal_segment_name,
+        })
+    }
+
+    /// Stop an online backup, returning the stop LSN and the `backup_label`/`tablespace_map`
+    /// contents the backup command writes to the repository.
+    ///
+    /// Parity: `dbBackupStop()` — issues `pg_backup_stop(false)` on PostgreSQL 15+.
+    pub fn backup_stop(&mut self) -> Result<BackupStopResult, String> {
+        let query = backup_stop_query(self.pg_version);
+        let result = self.client.simple_query(&query)?;
+
+        self.backup_open = false;
+
+        let row = result
+            .rows
+            .first()
+            .ok_or_else(|| "backup stop returned no rows".to_string())?;
+        let lsn = row
+            .first()
+            .ok_or_else(|| "backup stop returned no LSN column".to_string())?
+            .parse::<Lsn>()?;
+        let wal_segment_name = row.get(1).cloned().unwrap_or_default();
+        let backup_label = row.get(2).cloned().unwrap_or_default();
+        let tablespace_map = row.get(3).cloned().unwrap_or_default();
+        let tablespace_map = if tablespace_map.trim().is_empty() {
+            None
+        } else {
+            Some(tablespace_map)
+        };
+
+        Ok(BackupStopResult {
+            lsn,
+            wal_segment_name,
+            backup_label,
+            tablespace_map,
+        })
+    }
+
+    /// List cluster databases as `(oid, name)` pairs, ordered by oid.
+    ///
+    /// Parity: the `oid` and `datname` columns upstream `dbList()` selects; the
+    /// `datlastsysoid` column is a manifest concern (system-database distinction) and is
+    /// deferred to the backup-command work.
+    pub fn databases(&mut self) -> Result<Vec<(u32, String)>, String> {
+        let result = self
+            .client
+            .simple_query("select oid, datname from pg_database order by oid")?;
+
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                let oid: u32 = row
+                    .first()
+                    .ok_or_else(|| "database row has no oid".to_string())?
+                    .parse()
+                    .map_err(|error| format!("unable to parse database oid: {error}"))?;
+                let name = row
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "database row has no name".to_string())?;
+                Ok((oid, name))
+            })
+            .collect()
+    }
+
+    /// List cluster tablespaces as `(oid, name)` pairs.
+    ///
+    /// Parity: `dbTablespaceList()` — `select oid::oid, spcname::text from pg_catalog.pg_tablespace`.
+    pub fn tablespaces(&mut self) -> Result<Vec<(u32, String)>, String> {
+        let result = self
+            .client
+            .simple_query("select oid::oid, spcname::text from pg_catalog.pg_tablespace")?;
+
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                let oid: u32 = row
+                    .first()
+                    .ok_or_else(|| "tablespace row has no oid".to_string())?
+                    .parse()
+                    .map_err(|error| format!("unable to parse tablespace oid: {error}"))?;
+                let name = row
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "tablespace row has no name".to_string())?;
+                Ok((oid, name))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if self.backup_open {
+            let _ = self.backup_stop();
+        }
+    }
+}
+
+/// Build the backup-start query, matching `dbBackupStartQuery()`.
+fn backup_start_query(pg_version: u32, label: &str, start_fast: bool) -> String {
+    let wal_name = pg_wal_name(pg_version);
+    let func = if pg_version >= PG_VERSION_15 {
+        "backup_start"
+    } else {
+        "start_backup"
+    };
+    let fast = if start_fast { "true" } else { "false" };
+    let label = escape_sql_literal(label);
+
+    let mut sql = format!(
+        "select lsn::text as lsn, \
+         pg_catalog.pg_{wal_name}file_name(lsn)::text as wal_segment_name \
+         from pg_catalog.pg_{func}('{label}', {fast}",
+    );
+
+    if pg_version <= PG_VERSION_14 {
+        sql.push_str(", false");
+    }
+
+    sql.push_str(") as lsn");
+    sql
+}
+
+/// Build the backup-stop query, matching `dbBackupStopQuery()`.
+fn backup_stop_query(pg_version: u32) -> String {
+    let wal_name = pg_wal_name(pg_version);
+    let func = if pg_version >= PG_VERSION_15 {
+        "backup_stop"
+    } else {
+        "stop_backup"
+    };
+
+    let mut sql = format!(
+        "select lsn::text as lsn, \
+         pg_catalog.pg_{wal_name}file_name(lsn)::text as wal_segment_name, \
+         labelfile::text as backuplabel_file, \
+         spcmapfile::text as tablespacemap_file \
+         from pg_catalog.pg_{func}(",
+    );
+
+    if pg_version <= PG_VERSION_14 {
+        sql.push_str("false");
+    }
+
+    if pg_version >= PG_VERSION_10 {
+        if pg_version <= PG_VERSION_14 {
+            sql.push_str(", ");
+        }
+        sql.push_str("false");
+    }
+
+    sql.push(')');
+    sql
+}
+
+/// Escape a string for inclusion in a SQL single-quoted literal.
+fn escape_sql_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backup_start_query_pg16() {
+        let sql = backup_start_query(PG_VERSION_15, "pgbackrust-c2-test", false);
+        assert!(
+            sql.contains("from pg_catalog.pg_backup_start('pgbackrust-c2-test', false) as lsn")
+        );
+        assert!(sql.contains("pg_catalog.pg_walfile_name(lsn)"));
+    }
+
+    #[test]
+    fn test_backup_start_query_pg14() {
+        let sql = backup_start_query(PG_VERSION_14, "label", true);
+        assert!(sql.contains("from pg_catalog.pg_start_backup('label', true, false) as lsn"));
+    }
+
+    #[test]
+    fn test_backup_stop_query_pg16() {
+        let sql = backup_stop_query(PG_VERSION_15);
+        assert!(sql.contains("from pg_catalog.pg_backup_stop(false)"));
+        assert!(sql.contains("labelfile::text as backuplabel_file"));
+        assert!(sql.contains("spcmapfile::text as tablespacemap_file"));
+    }
+
+    #[test]
+    fn test_backup_stop_query_pg14() {
+        let sql = backup_stop_query(PG_VERSION_14);
+        assert!(sql.contains("from pg_catalog.pg_stop_backup(false, false)"));
+    }
+
+    #[test]
+    fn test_escape_sql_literal() {
+        assert_eq!(escape_sql_literal("a'b"), "a''b");
+        assert_eq!(escape_sql_literal("plain"), "plain");
+    }
+}

@@ -79,7 +79,7 @@ Upstream reference: /root/pgbackrest.
 | Crypto (hash. cipher) | src/common/crypto | crate-crypto | ported (round 3. ciphertext byte-identical to openssl across 2 digests x 10 lengths. 18 tests) |
 | Lock/wait/stat/time | src/common (lock.c etc) | crate-common | not-started |
 | Command layer + binary | src/command/command.c | crate-command + pgbackrust | ported (round 9a: cmdInit, cmdBegin, cmdOption, cmdEnd, cmdAsyncExec, cmdInfo. First runnable binary. 8 tests) |
-| Postgres interface | src/postgres/interface | crate-postgres | not-started |
+| Postgres interface | src/postgres/interface | crate-postgres | ported (round 11 C1: pg_control reader PG 13-19 (16 verified against committed fixture + live cluster), CRC32C, v3 Unix-socket client with peer auth, server errors verbatim. round 12 C2: `Db` session with `backup_start`/`backup_stop` (`pg_backup_start`/`pg_backup_stop`, version-branched ≤14), parsed `Lsn` struct, `Drop` guard that stops an open backup, `databases()`/`tablespaces()` catalogue walk over `src/db/db.c` queries. 4 lsn + 5 db unit tests; `tests/backup_point.rs` (3) and `tests/catalogue.rs` (2) gated on a live cluster) |
 | Manifest | src/info/manifest | crate-info (manifest module) | ported (round 7h: ManifestData types, JSON+INI save/load, lookup helpers. round 10b: manifest_new_build walks storage, manifest_save_to_storage writes through StorageWrite with atomic fsync. 23 tests) |
 | Info files | src/info | crate-info | ported (round 7g: InfoBackup, InfoArchive, InfoPg data types. INI-based backup.info/archive.info load/save with checksum. JSON-based pgNN.version. 15 tests) |
 | Logging + stack traces | src/common/log.c src/common/stackTrace.c | crate-log | ported (round 1. byte-exact format. 12 tests) |

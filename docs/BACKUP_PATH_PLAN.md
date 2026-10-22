@@ -53,16 +53,25 @@ load its `backup.manifest` with our loader, rebuild it with our builder from the
 and require byte equality with the oracle's manifest. That proves the builder and the writer without
 a single line of backup code.
 
-### Phase C — PostgreSQL interface, local only (~2–3 rounds) — C1 VERIFIED (PostgreSQL 16)
+### Phase C — PostgreSQL interface, local only (~2–3 rounds) — C1 + C2 VERIFIED (PostgreSQL 16)
 
-**Status 2026-10-22 (`755a90c`, hardened in `377fcfc`):** `crate-postgres` exists with a
-`pg_control` reader (355 lines) and a v3 Unix-socket client (419). Verified against the live
+**Status 2026-10-22 (`755a90c`, hardened in `377fcfc`, C2 this round):** `crate-postgres` exists
+with a `pg_control` reader (355 lines) and a v3 Unix-socket client (419). Verified against the live
 cluster: `system_identifier`, `wal_segment_size` (16 MB), `block_size` (8192) and the control
 version (1300) all equal what SQL reports; `SELECT 1` and the `pg_database` listing match `psql`;
 a failing query returns the server's message. The control file's CRC32C is validated, so a wrong
 layout fails loudly instead of misreading. **Only PostgreSQL 16 is verified** — the layout table
-carries rows for 13–19 as transcribed data, not proven. C2 is the remaining half: the start/stop
-backup point and the tablespace/database walk.
+carries rows for 13–19 as transcribed data, not proven.
+
+C2 completes the interface: `Db::backup_start`/`Db::backup_stop` issue `pg_backup_start`/
+`pg_backup_stop` (version-branched for ≤14) and parse the returned LSN into an `Lsn` struct, not a
+string; the returned `backup_label` text is the file the backup command will write into the
+repository. A `Drop` guard stops a backup left open when the session drops. `databases()` and
+`tablespaces()` return `(oid, name)` pairs. Live-cluster tests in `tests/backup_point.rs` and
+`tests/catalogue.rs` prove the round trip (LSN non-zero, label names it, a second stop errors
+"backup is not in progress"), the guard, and the catalogue walk. Note for PG 15+: the
+exclusive-backup API — and `pg_is_in_backup()` — was removed, so "backup stopped" is asserted with
+the server's own "not in progress" error rather than that function.
 
 Upstream implements the wire protocol itself; we do too, but only what a local cluster needs:
 startup packet, `pg_hba` peer auth over a Unix socket, simple query, `pg_control` file reader,
