@@ -36,14 +36,17 @@ upstream (0600 for repo files, 0640 for info files).
 
 Excluded: remote storage, `readMulti`, sparse files, `O_DIRECT`.
 
-### Phase B — manifest built from storage (~1–2 rounds) — IMPLEMENTED, UNVERIFIED
+### Phase B — manifest built from storage (~1–2 rounds) — VERIFIED
 
 `manifestNewBuild` over a real directory tree, per-file checksums, the `[target:...]` and
 `[file:...]` sections, and `manifestSave` writing bytes rather than returning a `String`.
 
-**Status 2026-10-20 (`6c22818`):** `manifest_new_build` now walks storage and `manifest_save_to_storage`
-exists, but **nothing calls either and no test exercises them**. The acceptance below was not written.
-The round was accepted by the gate because no check required a caller or a test. Phase B is not done.
+**Status 2026-10-21 (`ab0eeb8`):** verified. `manifest_rebuild_matches_oracle` rebuilds the 163,065-byte
+oracle manifest from the live data directory and compares **963** `[file:...]` sections: 958 match
+byte for byte, 5 are listed as volatile by name (`backup_label`, `pg_control`, `pg_xact/0000`,
+`pg_multixact/offsets/0000`, `replorigin_checkpoint` — files PostgreSQL rewrites continuously), and
+no completion field needed normalising. Before the fix the same comparison reported 1,008
+differences because the builder emitted `mode:"0000"` and no `checksum`/`rck`/`repo-size`.
 
 Acceptance, and this is the strongest cheap test available: take a backup written by the **oracle**,
 load its `backup.manifest` with our loader, rebuild it with our builder from the same source tree,
