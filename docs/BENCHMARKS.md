@@ -107,3 +107,47 @@ Reading:
 
 Contiguity with the earlier numbers in this file: none. No previous run measured an end-to-end
 command, and this one uses a different dataset from the one planned above.
+
+### 2026-10-22 — axes 9.2 and 9.3: compression at default and maximum level
+
+- PgBackRust: HEAD release build (`65c13e9`), pgBackRest: 2.60.0dev `2e1c4f2b`
+- Same machine and cluster as the entry above; fresh repository per run, 3 runs each,
+  `backup --type=full --no-archive-check --compress-type=<ct> [--compress-level=N]`
+- Default levels: gz 6, bz2 9, lz4 1, zst 3. Maximum: gz 9, bz2 9, lz4 12, zst 22.
+  bz2's default and maximum are the same level, so 9.3 has no delta for it by definition.
+
+Medians of three runs. Wall and CPU in seconds, RSS in KB, repository after the run in KB.
+
+| ct | lvl | ours wall | oracle wall | ours cpu | oracle cpu | ours RSS | oracle RSS | ours repo | oracle repo |
+|----|-----|-----------|-------------|----------|------------|----------|------------|-----------|-------------|
+| none | – | 3.24 | 2.94 | 0.61 | 0.70 | 20,648 | 17,408 | 38,672 | 38,660 |
+| gz | 6 | 3.86 | 3.28 | 1.12 | 1.40 | 34,896 | 19,200 | 12,376 | 12,348 |
+| gz | 9 | 4.72 | 6.77 | 1.79 | 4.84 | 35,148 | 18,944 | 12,316 | 12,244 |
+| bz2 | 9 | 5.19 | 4.50 | 2.58 | 2.30 | 39,480 | 24,192 | 10,776 | 10,772 |
+| lz4 | 1 | 3.05 | 2.91 | 0.69 | 0.76 | 47,656 | 19,456 | 16,080 | 16,048 |
+| lz4 | 12 | 2.86 | 5.99 | 0.68 | 3.77 | 47,656 | 19,772 | **16,080** | **14,052** |
+| zst | 3 | 2.73 | 2.07 | 0.73 | 0.73 | 37,308 | 21,272 | 11,400 | 11,396 |
+| zst | 22 | pending | pending | | | | | | |
+
+Compression ratio against the uncompressed run: gz 3.12x ours / 3.13x oracle, bz2 3.59x / 3.59x,
+lz4 2.40x / 2.41x, zst 3.39x / 3.39x. **At default levels the ratios match the oracle to two
+decimal places**, which is the part that matters for space parity.
+
+### Three defects this measurement found
+
+1. **`--compress-level` does nothing for lz4.** Level 1 and level 12 produce byte-for-byte the
+   same repository size (16,080 KB) and the same CPU time (0.68 s), while the oracle drops from
+   16,048 KB to 14,052 KB and its CPU time rises from 0.76 s to 3.77 s. A maximum-compression run
+   that is *faster* than the default run is not compressing harder; it is ignoring the option.
+   This is the known "lz4 level control is a no-op" gap, now measured: 14.5% larger repository at
+   the level the user asked for.
+2. **zstd level 22 does not finish in any reasonable time.** One run wrote 677 of ~1,268 files in
+   roughly 400 seconds before it was killed; the whole-backup figure is being measured
+   separately. The likely cause is per-file encoder initialisation at a level that allocates a
+   very large window, but that is a hypothesis until measured — recorded as pending rather than
+   guessed.
+3. **Peak RSS regressed between D2 and D3.** The D2 entry measured 7,508 KB for a default backup
+   at `09d0c6c`. The same measurement at `65c13e9` is 35,016 KB, a 4.6x increase with no change to
+   the compression path. Whatever the chain code added, it is resident during a full backup too.
+   Investigate before the next benchmark entry; a memory footprint this size on a 7 GB machine is
+   not yet a problem, but the direction is wrong and it is unexplained, which is worse.
