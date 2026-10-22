@@ -94,9 +94,8 @@ fn corrupt_control_file_is_rejected() {
     // checksum can catch it. If this passes, the CRC is not being validated.
     data[100] ^= 0xff;
 
-    let err = PgControl::from_bytes(&data[..512])
-        .err()
-        .expect("a corrupted control file must not parse");
+    let err =
+        PgControl::from_bytes(&data[..512]).expect_err("a corrupted control file must not parse");
     assert!(
         err.contains("checksum") || err.contains("corrupt"),
         "expected a checksum failure, got: {err}"
