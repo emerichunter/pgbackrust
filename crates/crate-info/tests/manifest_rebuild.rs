@@ -191,6 +191,7 @@ fn compare(oracle: &[u8], built: &[u8]) {
     let mut file_compared = 0usize;
     let mut file_matched = 0usize;
     let mut file_volatile = 0usize;
+    let mut file_extra = 0usize;
     let mut normalised_seen: std::collections::BTreeSet<&'static str> =
         std::collections::BTreeSet::new();
 
@@ -222,6 +223,7 @@ fn compare(oracle: &[u8], built: &[u8]) {
                 &mut file_compared,
                 &mut file_matched,
                 &mut file_volatile,
+                &mut file_extra,
             );
         } else {
             compare_scalar_section(o_sec, b_sec, &mut diffs, &mut normalised_seen);
@@ -239,11 +241,24 @@ fn compare(oracle: &[u8], built: &[u8]) {
     }
 
     eprintln!(
-        "rebuild comparison: {} [file:...] compared, {} matched, {} volatile (cluster roll-forward), normalised keys: {:?}",
+        "rebuild comparison: {} [file:...] compared, {} matched, {} volatile (cluster roll-forward), {} extra (live-only, capped), normalised keys: {:?}",
         file_compared,
         file_matched,
         file_volatile,
+        file_extra,
         normalised_seen.iter().collect::<Vec<_>>(),
+    );
+
+    // Drift is bounded: the fixture was taken when the cluster held fewer databases. A builder that
+    // fabricates entries would also show up here, so the tolerances carry ceilings rather than
+    // being open-ended.
+    assert!(
+        file_extra <= 400,
+        "{file_extra} entries exist only in the live tree (cap 400); the fixture is too stale or the builder invents files"
+    );
+    assert!(
+        file_volatile <= 12,
+        "{file_volatile} entries are excluded as volatile (cap 12); the exclusion list has grown without review"
     );
 
     // A comparison that compared nothing must not pass. An empty directory, a wrong path or a
@@ -352,6 +367,7 @@ fn compare_map_section(
     file_compared: &mut usize,
     file_matched: &mut usize,
     file_volatile: &mut usize,
+    file_extra: &mut usize,
 ) {
     let mut o_map: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
     for (k, v) in &o.entries {
@@ -401,9 +417,10 @@ fn compare_map_section(
                 diffs.push(format!("{} entry missing in built: {}={}", o.name, k, a));
             }
             (None, Some(_c)) => {
-                // The live cluster grew since the fixture was created.
-                // Entries only in the live tree are legitimate cluster
-                // drift and are not treated as errors.
+                // The live cluster grew since the fixture was taken, so entries only in the live
+                // tree are legitimate drift. But a builder that invents files looks identical, so
+                // they are counted and capped instead of silently ignored.
+                *file_extra += 1;
             }
             (None, None) => {}
         }

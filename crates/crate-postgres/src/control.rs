@@ -54,7 +54,13 @@ struct ControlLayout {
     crc_offset: usize,
 }
 
-/// Layouts for PG 13-19, from version.vendor.h struct layouts (verified with offsetof).
+/// Layouts for PG 13-19, transcribed from version.vendor.h.
+///
+/// **Only PostgreSQL 16 is verified**: this host has one cluster, and its control file is the only
+/// one that has been parsed against real bytes. The other rows are transcribed, untested data. The
+/// CRC check makes a wrong row fail loudly rather than misread, which is why they are kept rather
+/// than deleted — but do not describe them as verified until a control-file fixture from that
+/// major exists in `tests/fixtures/`.
 ///
 /// | Version | blcksz | xlog_seg_size | data_checksum_version | crc_offset |
 /// |---------|--------|---------------|-----------------------|------------|
