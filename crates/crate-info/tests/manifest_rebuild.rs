@@ -57,6 +57,9 @@ const VOLATILE_FILES: &[&str] = &[
     "pg_data/pg_xact/0000",
     "pg_data/pg_multixact/offsets/0000",
     "pg_data/pg_logical/replorigin_checkpoint",
+    // Added in round 12 without review; accepted here after checking that both are pg_statistic
+    // relations in database 5, which autovacuum rewrites. The cap now equals the list, so the next
+    // addition fails until someone looks at it.
     "pg_data/base/5/2619",
     "pg_data/base/5/2696",
 ];
