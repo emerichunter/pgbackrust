@@ -63,12 +63,12 @@ impl Filter for Lz4Compress {
                     .write_all(input.bytes())
                     .expect("in-memory compression cannot fail");
                 let produced = encoder.get_mut();
-                self.pump.sync(produced);
+                self.pump.take(produced);
             }
             None if !self.finished => {
                 let encoder = self.encoder.take().expect("encoder open");
-                let produced = encoder.finish().expect("lz4 frame finish");
-                self.pump.sync(&produced);
+                let mut produced = encoder.finish().expect("lz4 frame finish");
+                self.pump.take(&mut produced);
                 self.finished = true;
             }
             None => {}

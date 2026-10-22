@@ -44,7 +44,7 @@ impl Encoder {
         }
     }
 
-    fn produced(&mut self) -> &[u8] {
+    fn produced(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Gzip(enc) => enc.get_mut(),
             Self::Raw(enc) => enc.get_mut(),
@@ -154,12 +154,12 @@ impl Filter for GzCompress {
                     .write(input.bytes())
                     .expect("in-memory compression cannot fail");
                 let produced = encoder.produced();
-                self.pump.sync(produced);
+                self.pump.take(produced);
             }
             None if !self.finished => {
                 let encoder = self.encoder.take().expect("encoder open");
-                let produced = encoder.finish();
-                self.pump.sync(&produced);
+                let mut produced = encoder.finish();
+                self.pump.take(&mut produced);
                 self.finished = true;
             }
             None => {}

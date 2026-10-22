@@ -226,6 +226,18 @@ impl OutputPump {
         }
     }
 
+    /// Move all newly produced output into the pump and clear the codec's output buffer.
+    ///
+    /// Encoders write into an owned `Vec` that would otherwise retain the entire compressed
+    /// stream. Taking it on every process call keeps only the bytes not yet delivered, so a
+    /// streaming caller does not hold the whole compressed file in memory. Callers using this
+    /// must not also rely on `seen`, hence it is reset.
+    pub fn take(&mut self, produced: &mut Vec<u8>) {
+        self.out.append(produced);
+        produced.clear();
+        self.seen = 0;
+    }
+
     /// Move as much pending output as fits into `output`.
     pub fn emit(&mut self, output: &mut crate_types::Buffer) {
         let take = output.remains().min(self.out.len() - self.pos);
