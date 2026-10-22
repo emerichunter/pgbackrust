@@ -406,6 +406,10 @@ impl Manifest {
 
     pub fn backup_label_set(&mut self, label: &String) {
         self.data.backup_label = Some(label.dup());
+
+        // The current backup always joins the reference list, even for a full backup. Upstream does
+        // this in manifestBackupLabelSet() so every manifest carries the complete backup set.
+        self.reference_list.add(label);
     }
 }
 
@@ -1451,8 +1455,10 @@ fn read_file_entry(
     if !repo_size_exists {
         f.size_repo = f.size;
     }
+    // A zero-length file always has the static SHA-1 of the empty string, even though the
+    // checksum is omitted from the on-disk manifest to save space.
     if f.size == 0 {
-        f.checksum_sha1 = None;
+        f.checksum_sha1 = Some(HASH_TYPE_SHA1_ZERO.to_vec());
     }
 
     if jr.read_key_expect_str_id(MANIFEST_KEY_SIZE_ORIGINAL) {
@@ -2890,6 +2896,43 @@ const HASH_TYPE_SHA1_ZERO: [u8; 20] = [
     0xaf, 0xd8, 0x07, 0x09,
 ];
 
+/// Enable delta when timestamps or sizes look anomalous relative to the prior manifest.
+/// C equivalent: manifestDeltaCheck (manifest.c:352)
+fn manifest_delta_check(manifest: &mut Manifest, prior: &Manifest) {
+    if let Some(value) = manifest.data.backup_option_delta.as_ref() {
+        if var_bool(value) {
+            return;
+        }
+    }
+
+    let mut enable_delta = false;
+
+    for file_idx in 0..manifest.file_total() {
+        let file = manifest.file(file_idx as u32);
+        let name = file.name.dup();
+        let timestamp = file.timestamp;
+        let size_original = file.size_original;
+
+        if let Some(prior_file) = prior.file_find(&name) {
+            // Timestamp earlier than the prior backup.
+            if timestamp < prior_file.timestamp {
+                enable_delta = true;
+                break;
+            }
+
+            // Size changed without a corresponding timestamp change.
+            if size_original != prior_file.size_original && timestamp == prior_file.timestamp {
+                enable_delta = true;
+                break;
+            }
+        }
+    }
+
+    if enable_delta {
+        manifest.data.backup_option_delta = Some(Variant::Bool(true));
+    }
+}
+
 /// Create a diff/incr backup by comparing to a previous backup manifest.
 /// C equivalent: manifestBuildIncr (manifest.c:422)
 pub fn manifest_build_incr(
@@ -2934,16 +2977,26 @@ pub fn manifest_build_incr(
         manifest.data.backup_option_delta = Some(Variant::Bool(true));
     }
 
+    // Enable delta if/when there are timestamp anomalies
+    manifest_delta_check(manifest, prior);
+
     // Process file references from prior manifest
-    let delta = manifest.data.backup_option_delta.is_some()
-        && var_bool(manifest.data.backup_option_delta.as_ref().unwrap());
+    let delta = match manifest.data.backup_option_delta.as_ref() {
+        Some(value) => var_bool(value),
+        None => false,
+    };
 
     for file_idx in 0..manifest.file_total() {
         let file = manifest.file(file_idx as u32);
         let file_clone = file.clone();
 
-        // Check if prior file exists
-        let prior_file = prior.file_find(&file_clone.name);
+        // Only files that will be copied can reference a prior file. Bundled zero-length files
+        // have copy disabled at build time and never reference the prior file.
+        let prior_file = if file_clone.copy {
+            prior.file_find(&file_clone.name)
+        } else {
+            None
+        };
 
         if prior_file.is_some() {
             let pf = prior_file.unwrap();
@@ -2953,9 +3006,7 @@ pub fn manifest_build_incr(
 
             // Perform delta if enabled and file size equal but not zero
             let mut updated = file_clone.clone();
-            if delta && file_size_equal && file_clone.size != 0 {
-                updated.delta = true;
-            }
+            updated.delta = delta && file_size_equal && file_clone.size != 0;
 
             // Do not copy if both are zero-length
             if file_clone.size == 0 && pf.size == 0 {

@@ -13,7 +13,7 @@ Upstream reference: /root/pgbackrest.
 | stanza-create | src/command/stanza/create.c | crate-command | ported (round 13: local repository only. Writes archive.info/archive.info.copy and backup.info/backup.info.copy through crate-info storage writers with upstream modes, atomic publish and fsync; reads system-id/catalog-version from pg_control; validates existing stanzas and reports corruption with upstream messages. Integration test asserts exact on-disk surface, round-trip through crate-info, pg_control identity, idempotent second run and corruption/not-empty errors. Oracle info and verify accept the written stanza; t1 still stops at backup) |
 | stanza-delete | src/command/stanza/delete.c | crate-stanza | not-started |
 | stanza-upgrade | src/command/stanza/upgrade.c | crate-stanza | not-started |
-| backup | src/command/backup/ | crate-command | ported for local online `--type=full` with defaults (round 14): start/stop backup point through crate-postgres, manifest build from PGDATA with upstream exclusions, gz copy with raw `checksum` and repo `rck`, manifest/.copy/history/latest, append to backup.info, archive-check/archive-timeout and the post-backup WAL range check. Integration test asserts layout, repo sizes, 200+ checksums and backup-point release; oracle `info` and `verify` accept the repository. diff/incr, bundle, block-incremental, resume and offline/copy backups remain not-started |
+| backup | src/command/backup/ | crate-command | ported for local online full/diff/incr with defaults (rounds 14-15): start/stop backup point through crate-postgres, manifest build from PGDATA with upstream exclusions, gz copy with raw `checksum` and repo `rck`, prior-backup selection, delta reference logic, manifest/.copy/history/latest, append to backup.info, archive-check/archive-timeout and the post-backup WAL range check. Round 15 adds diff/incr: last full/last-any prior, `<full>_<own>D`/`I` labels, unchanged entries carry `reference`, and backup.info records `backup-type`/`backup-prior`/`backup-reference`. Integration tests cover the full→diff→incr chain and oracle `info`/`verify` accept the repository. bundle, block-incremental, resume and offline/copy backups remain not-started |
 | restore | src/command/restore/ | crate-restore | not-started |
 | archive-push | src/command/archive/push/ | crate-archive | not-started |
 | archive-get | src/command/archive/get/ | crate-archive | not-started |
@@ -33,7 +33,7 @@ Upstream reference: /root/pgbackrest.
 
 | Feature | C source | Proof requirement | Status |
 |---|---|---|---|
-| Full/diff/incr backups | src/command/backup/incr.c.inc | restore parity vs upstream | full ported (round 14, local online defaults; oracle verify). diff/incr not-started |
+| Full/diff/incr backups | src/command/backup/incr.c.inc | restore parity vs upstream | ported (rounds 14-15, local online defaults). Diff references the last full; incr references the last backup of any type. Round-trip chain verified by the oracle `info` and `verify`. Delta checksum and option compatibility for a backup set are included; bundle/block-incremental/resume remain not-started |
 | Block incremental | src/command/backup/blockIncr.c. blockMap.c src/command/restore/blockDelta.c | byte-identical block maps. round-trip | not-started |
 | Backup resume | src/command/backup/resume.c.inc | resume after kill. parity | not-started |
 | Page checksums | src/command/backup/pageChecksum.c | validate/warn parity | not-started |

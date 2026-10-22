@@ -22,20 +22,22 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    cfg_option_bool, cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_int,
-    cfg_option_lst, cfg_option_str, cfg_option_str_id, cfg_option_test, cfg_option_uint64,
-    cfg_option_valid,
+    CfgValue, ConfigSource, cfg_option_bool, cfg_option_group_idx_default, cfg_option_idx_str,
+    cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
+    cfg_option_test, cfg_option_uint64, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type};
 use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{
-    BackupType, InfoBackup, InfoBackupData, info_backup_load_file, info_backup_save_to_storage,
+    BackupType as InfoBackupType, InfoBackup, InfoBackupData, info_backup_load_file,
+    info_backup_save_to_storage,
 };
 use crate_info::info_pg::pg_version_to_str;
 use crate_info::manifest::{
-    Manifest, manifest_build_complete, manifest_build_validate, manifest_new_build,
-    manifest_path_pg, manifest_save_to_storage, manifest_validate,
+    BackupType, Manifest, manifest_build_complete, manifest_build_incr, manifest_build_validate,
+    manifest_load_file, manifest_new_build, manifest_path_pg, manifest_save_to_storage,
+    manifest_validate,
 };
 use crate_io::compress::CompressType;
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
@@ -45,7 +47,8 @@ use crate_storage::storage::{
 };
 use crate_types::String as PgString;
 use crate_types::buffer::Buffer;
-use crate_types::variant::var_bool;
+use crate_types::list::SortOrder;
+use crate_types::variant::{var_bool, var_uint_force};
 
 use crate_crypto::hash::{HASH_TYPE_SHA1, hash_one};
 use crate_system::time::epoch_to_parts;
@@ -59,6 +62,8 @@ const INFO_ARCHIVE: &str = "archive.info";
 const COMPRESS_EXT_GZ: &str = ".gz";
 
 const BACKUP_TYPE_FULL: u32 = 0;
+const BACKUP_TYPE_DIFF: u32 = 1;
+const BACKUP_TYPE_INCR: u32 = 2;
 const COMPRESS_NONE: u32 = 0;
 const COMPRESS_GZ: u32 = 2;
 
@@ -76,8 +81,8 @@ pub fn cmd_backup() -> Result<()> {
     let archive_check = cfg_option_bool(ConfigOption::ArchiveCheck);
     let archive_copy = cfg_option_bool(ConfigOption::ArchiveCopy);
     let start_fast = cfg_option_bool(ConfigOption::StartFast);
-    let compress = compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType));
-    let compress_level = if cfg_option_test(ConfigOption::CompressLevel) {
+    let mut compress = compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType));
+    let mut compress_level = if cfg_option_test(ConfigOption::CompressLevel) {
         cfg_option_int(ConfigOption::CompressLevel)
     } else {
         compress.level_default()
@@ -96,18 +101,17 @@ pub fn cmd_backup() -> Result<()> {
         ));
     }
 
-    let backup_type = if cfg_option_test(ConfigOption::Type) {
-        cfg_option_str_id(ConfigOption::Type) as u32
-    } else {
-        // Upstream defaults `type` to incr; only full is implemented in this round.
-        BACKUP_TYPE_FULL
+    let backup_type = match cfg_option_str_id(ConfigOption::Type) as u32 {
+        BACKUP_TYPE_FULL => BackupType::Full,
+        BACKUP_TYPE_DIFF => BackupType::Diff,
+        BACKUP_TYPE_INCR => BackupType::Incr,
+        value => {
+            return Err(Error::throw(
+                error_type("option-invalid-value"),
+                format!("invalid backup type '{value}'"),
+            ));
+        }
     };
-    if backup_type != BACKUP_TYPE_FULL {
-        return Err(Error::throw(
-            error_type("feature-not-supported"),
-            "only --type=full backups are implemented yet",
-        ));
-    }
 
     // Load backup.info before touching the cluster. A missing stanza must produce upstream's
     // file-missing message, not a panic.
@@ -131,11 +135,37 @@ HINT: is this the correct stanza?",
             ),
         ));
     }
+    // A diff/incr backup needs a compatible prior manifest. Upstream loads it before the backup
+    // point is started, and resets options that cannot change inside a backup set.
+    let prior = if backup_type == BackupType::Full {
+        None
+    } else {
+        Some(select_prior_backup(
+            &info_backup,
+            backup_type,
+            &repo_path,
+            &backup_dir,
+        )?)
+    };
+    if let Some(prior) = prior.as_ref() {
+        apply_prior_options(prior, &mut compress, &mut compress_level);
+    }
+
     let storage = PosixStorage::new(&repo_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true);
     let pg_storage = PosixStorage::new(&pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
 
     let timestamp_start = unix_now();
-    let label = next_backup_label(&info_backup, timestamp_start);
+    let prior_label = prior
+        .as_ref()
+        .and_then(|manifest| manifest.data.backup_label.as_ref())
+        .map(|label| label.log_text());
+    let label = next_backup_label(
+        &repo_path,
+        &backup_dir,
+        backup_type,
+        prior_label.as_deref(),
+        timestamp_start,
+    )?;
 
     let mut db = Db::open(Path::new(&pg_path), "postgres", &os_user())
         .map_err(|message| Error::throw(error_type("db-connect"), message))?;
@@ -202,11 +232,19 @@ HINT: this may be a symptom of repository corruption!",
         })
         .collect();
 
-    let checksum_page = if cfg_option_test(ConfigOption::ChecksumPage) {
+    let mut checksum_page = if cfg_option_test(ConfigOption::ChecksumPage) {
         cfg_option_bool(ConfigOption::ChecksumPage)
     } else {
         pg_control.data_checksum_version != 0
     };
+    if let Some(prior) = prior.as_ref() {
+        // checksum-page cannot change inside a backup set. A manifest from before the option
+        // existed means page checksums were not available, so force it off.
+        checksum_page = match prior.data.backup_option_checksum_page.as_ref() {
+            Some(value) => var_bool(value),
+            None => false,
+        };
+    }
 
     let exclude: Vec<PgString> = cfg_option_lst(ConfigOption::Exclude)
         .into_iter()
@@ -230,16 +268,24 @@ HINT: this may be a symptom of repository corruption!",
         },
         Some(&tablespace_list),
     );
-    manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
-    manifest.data.backup_type = crate_info::manifest::BackupType::Full;
+    manifest.data.backup_type = backup_type;
 
     let copy_start = unix_now();
     manifest_build_validate(
         &mut manifest,
-        false,
+        cfg_option_bool(ConfigOption::Delta),
         copy_start,
         compress_to_manifest(compress),
     );
+
+    // Build the diff/incr manifest from the prior manifest before assigning the new label. The
+    // label set call appends the current backup to the reference list.
+    if let Some(prior) = prior.as_ref() {
+        let start_wal = PgString::from_bytes(start.wal_segment_name.as_bytes());
+        manifest_build_incr(&mut manifest, prior, backup_type, Some(&start_wal));
+    }
+
+    manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
 
     // Create every path in the manifest, as an unbundled full backup does upstream.
     create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
@@ -394,26 +440,256 @@ fn format_backup_label(timestamp: i64, suffix: char) -> String {
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}{suffix}")
 }
 
-/// Generate a full-backup label that sorts after every label already in `backup.info`.
-fn next_backup_label(info_backup: &InfoBackup, timestamp: i64) -> String {
+fn compress_to_seq(compress: CompressType) -> u64 {
+    match compress {
+        CompressType::None => COMPRESS_NONE as u64,
+        CompressType::Bz2 => 1,
+        CompressType::Gz => COMPRESS_GZ as u64,
+        CompressType::Lz4 => 3,
+        CompressType::Zst => 4,
+    }
+}
+
+fn backup_type_name(backup_type: BackupType) -> &'static str {
+    match backup_type {
+        BackupType::Full => "full",
+        BackupType::Diff => "diff",
+        BackupType::Incr => "incr",
+    }
+}
+
+fn backup_type_suffix(backup_type: BackupType) -> char {
+    match backup_type {
+        BackupType::Full => 'F',
+        BackupType::Diff => 'D',
+        BackupType::Incr => 'I',
+    }
+}
+
+/// Find the compatible prior backup and load its manifest.
+///
+/// A diff uses the last full backup; an incr uses the last backup of any type. Both must be from
+/// the same cluster and written at the repository format new backups use, so a backup set is never
+/// mixed-format.
+fn select_prior_backup(
+    info_backup: &InfoBackup,
+    backup_type: BackupType,
+    repo_path: &str,
+    backup_dir: &str,
+) -> Result<Manifest> {
+    let info_pg = info_backup.current_pg_data();
+    let mut prior_label: Option<PgString> = None;
+
+    for idx in (0..info_backup.backup_data_total()).rev() {
+        let prior = info_backup.backup_data(idx as u32);
+
+        if backup_type == BackupType::Diff && prior.backup_type != InfoBackupType::Full {
+            continue;
+        }
+        if info_pg.id != prior.backup_pg_id {
+            continue;
+        }
+        if prior.backrest_format != info_backup.format {
+            continue;
+        }
+
+        prior_label = Some(prior.backup_label.dup());
+        break;
+    }
+
+    let Some(prior_label) = prior_label else {
+        return Err(Error::throw(
+            error_type("backup-mismatch"),
+            format!(
+                "no prior backup exists, {} backup has been changed to full",
+                backup_type_name(backup_type)
+            ),
+        ));
+    };
+
+    let path = format!(
+        "{repo_path}/{backup_dir}/{}/backup.manifest",
+        prior_label.log_text()
+    );
+    let mut manifest = manifest_load_file(&path)?;
+
+    // Older manifests may not carry a reference list; the loaded prior still belongs to its own
+    // backup set, so make sure its label is present before it is copied into the new manifest.
+    if !manifest.reference_list.exists(&prior_label) {
+        manifest.reference_list.add(&prior_label);
+    }
+
+    Ok(manifest)
+}
+
+/// Options that cannot change inside a backup set are reset to the prior manifest's values.
+fn apply_prior_options(prior: &Manifest, compress: &mut CompressType, compress_level: &mut i32) {
+    let prior_compress = prior.data.backup_option_compress_type;
+    if compress_to_manifest(*compress) != prior_compress {
+        let seq = compress_to_seq(compress_from_manifest(prior_compress));
+        cfg_option_set(
+            ConfigOption::CompressType,
+            ConfigSource::Param,
+            Some(CfgValue::StringId(seq)),
+        );
+        *compress = compress_type_from_seq(seq);
+
+        if let Some(level) = prior.data.backup_option_compress_level.as_ref() {
+            let level = var_uint_force(level) as i32;
+            cfg_option_set(
+                ConfigOption::CompressLevel,
+                ConfigSource::Param,
+                Some(CfgValue::Int(i64::from(level))),
+            );
+            *compress_level = level;
+        }
+    }
+}
+
+fn compress_from_manifest(compress: crate_info::manifest::CompressType) -> CompressType {
+    match compress {
+        crate_info::manifest::CompressType::None => CompressType::None,
+        crate_info::manifest::CompressType::Gz => CompressType::Gz,
+        crate_info::manifest::CompressType::Bz2 => CompressType::Bz2,
+        crate_info::manifest::CompressType::Lz4 => CompressType::Lz4,
+        crate_info::manifest::CompressType::Zst => CompressType::Zst,
+    }
+}
+
+fn valid_label_datetime(bytes: &[u8]) -> bool {
+    bytes.len() == 15
+        && bytes[8] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| idx == 8 || byte.is_ascii_digit())
+}
+
+fn is_backup_label(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() == 16 {
+        return bytes[15] == b'F' && valid_label_datetime(&bytes[..15]);
+    }
+
+    bytes.len() == 33
+        && bytes[16] == b'_'
+        && matches!(bytes[32], b'D' | b'I')
+        && valid_label_datetime(&bytes[..15])
+        && valid_label_datetime(&bytes[17..32])
+}
+
+fn is_derived_label(name: &str, full_part: &str) -> bool {
+    name.len() == 33
+        && name.starts_with(full_part)
+        && name.as_bytes()[16] == b'_'
+        && matches!(name.as_bytes()[32], b'D' | b'I')
+        && valid_label_datetime(&name.as_bytes()[17..32])
+}
+
+fn record_latest(
+    latest: &mut Option<String>,
+    name: &str,
+    backup_type: BackupType,
+    full_part: Option<&str>,
+) {
+    let matches = match backup_type {
+        BackupType::Full => is_backup_label(name),
+        _ => full_part.is_some_and(|part| is_derived_label(name, part)),
+    };
+
+    if matches && latest.as_deref().is_none_or(|current| name > current) {
+        *latest = Some(name.to_string());
+    }
+}
+
+/// Latest backup label, including labels that only survive in backup.history.
+fn latest_backup_label(
+    repo_path: &str,
+    backup_dir: &str,
+    backup_type: BackupType,
+    full_part: Option<&str>,
+) -> Option<String> {
+    let base = Path::new(repo_path).join(backup_dir);
     let mut latest: Option<String> = None;
-    for idx in 0..info_backup.backup_data_total() {
-        let label = info_backup.backup_data(idx as u32).backup_label.log_text();
-        if latest
-            .as_deref()
-            .is_none_or(|current| label.as_str() > current)
-        {
-            latest = Some(label);
+
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            record_latest(&mut latest, &name, backup_type, full_part);
         }
     }
 
-    let mut candidate = format_backup_label(timestamp, 'F');
-    if let Some(latest) = latest.as_deref() {
-        if candidate.as_str() <= latest {
-            candidate = format_backup_label(timestamp + 1, 'F');
+    let history = base.join("backup.history");
+    if let Ok(years) = std::fs::read_dir(&history) {
+        for year in years.flatten() {
+            if !year.path().is_dir() {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(year.path()) {
+                for file in files.flatten() {
+                    let name = file.file_name().to_string_lossy().to_string();
+                    if let Some(label) = name.strip_suffix(".manifest.gz") {
+                        record_latest(&mut latest, label, backup_type, full_part);
+                    }
+                }
+            }
         }
     }
-    candidate
+
+    latest
+}
+
+fn format_typed_backup_label(
+    backup_type: BackupType,
+    prior_label: Option<&str>,
+    timestamp: i64,
+) -> String {
+    match backup_type {
+        BackupType::Full => format_backup_label(timestamp, 'F'),
+        BackupType::Diff | BackupType::Incr => {
+            let full_part = prior_label
+                .and_then(|label| label.get(0..16))
+                .unwrap_or_default();
+            format!(
+                "{full_part}_{}",
+                format_backup_label(timestamp, backup_type_suffix(backup_type))
+            )
+        }
+    }
+}
+
+/// Generate a label that sorts after every label in the same set already in the repository.
+fn next_backup_label(
+    repo_path: &str,
+    backup_dir: &str,
+    backup_type: BackupType,
+    prior_label: Option<&str>,
+    timestamp: i64,
+) -> Result<String> {
+    let full_part = prior_label.and_then(|label| label.get(0..16));
+    let latest = latest_backup_label(repo_path, backup_dir, backup_type, full_part);
+
+    let mut candidate = format_typed_backup_label(backup_type, prior_label, timestamp);
+
+    if let Some(latest) = latest.as_deref() {
+        if candidate.as_str() <= latest {
+            candidate = format_typed_backup_label(backup_type, prior_label, timestamp + 1);
+
+            if candidate.as_str() <= latest {
+                return Err(Error::throw(
+                    error_type("clock"),
+                    format!(
+                        "new backup label '{candidate}' is not later than latest backup label '{latest}'\nHINT: has the timezone changed?\nHINT: is there clock skew?"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(candidate)
 }
 
 fn check_archive_config(db: &mut Db) -> Result<()> {
@@ -541,6 +817,21 @@ fn copy_manifest_files(
 
         let raw = pg_storage.open_read(source_relative.log_text().as_str(), 0, None)?;
         let raw_checksum = hash_sha1(&raw)?;
+
+        // A delta file was equal in size but not necessarily in content. Read it once and
+        // compare against the prior checksum; if it matches, keep the reference instead of
+        // storing a duplicate. This is what lets a changed mtime with identical bytes avoid a
+        // copy when delta is enabled.
+        if file.delta
+            && file.size == raw.len() as u64
+            && file
+                .checksum_sha1
+                .as_ref()
+                .is_some_and(|prior| prior == &raw_checksum)
+        {
+            continue;
+        }
+
         let compressed = compress_bytes(&raw, compress, compress_level)?;
         let repo_checksum = if compress == CompressType::None {
             None
@@ -562,6 +853,7 @@ fn copy_manifest_files(
         updated.size_repo = compressed.len() as u64;
         updated.checksum_sha1 = Some(raw_checksum);
         updated.checksum_repo_sha1 = repo_checksum;
+        updated.reference = None;
         manifest.file_update(&updated);
     }
 
@@ -690,19 +982,33 @@ fn append_backup_info(
     compress: CompressType,
 ) -> Result<()> {
     let mut size = 0u64;
+    let mut size_delta = 0u64;
     let mut repo_size = 0u64;
+    let mut repo_size_delta = 0u64;
     let mut repo_size_map = 0u64;
+    let mut repo_size_map_delta = 0u64;
     let mut error = false;
 
     for idx in 0..manifest.file_total() {
         let file = manifest.file(idx as u32);
-        size += file.size;
-        repo_size += if file.size_repo > 0 {
+        let file_repo_size = if file.size_repo > 0 {
             file.size_repo
         } else {
             file.size
         };
+
+        size += file.size;
+        repo_size += file_repo_size;
         repo_size_map += file.block_incr_map_size;
+
+        // Files referenced from a prior backup were not stored again, so their bytes are not
+        // part of this backup's delta size.
+        if file.reference.is_none() {
+            size_delta += file.size;
+            repo_size_delta += file_repo_size;
+            repo_size_map_delta += file.block_incr_map_size;
+        }
+
         if file.checksum_page_error {
             error = true;
         }
@@ -714,6 +1020,32 @@ fn append_backup_info(
         .as_ref()
         .expect("completed manifest must have a backup label");
 
+    let backup_type = match data.backup_type {
+        BackupType::Full => InfoBackupType::Full,
+        BackupType::Diff => InfoBackupType::Diff,
+        BackupType::Incr => InfoBackupType::Incr,
+    };
+
+    let (backup_prior, backup_reference) = if data.backup_type == BackupType::Full {
+        (None, None)
+    } else {
+        // The reference list includes the current backup last, which is not useful to the user.
+        let mut references = manifest.reference_list.dup();
+        references.sort(SortOrder::Asc);
+        if references.size() > 0 {
+            references.remove_idx(references.size() - 1);
+        }
+
+        (
+            data.backup_label_prior.as_ref().map(|s| s.dup()),
+            if references.is_empty() {
+                None
+            } else {
+                Some(references)
+            },
+        )
+    };
+
     let entry = InfoBackupData {
         backup_label: label.dup(),
         backrest_format: manifest.format,
@@ -722,27 +1054,27 @@ fn append_backup_info(
         backup_archive_start: data.archive_start.as_ref().map(|s| s.dup()),
         backup_archive_stop: data.archive_stop.as_ref().map(|s| s.dup()),
         backup_info_repo_size: repo_size,
-        backup_info_repo_size_delta: repo_size,
+        backup_info_repo_size_delta: repo_size_delta,
         backup_info_repo_size_map: if data.block_incr {
             Some(repo_size_map)
         } else {
             None
         },
         backup_info_repo_size_map_delta: if data.block_incr {
-            Some(repo_size_map)
+            Some(repo_size_map_delta)
         } else {
             None
         },
         backup_info_size: size,
-        backup_info_size_delta: size,
+        backup_info_size_delta: size_delta,
         backup_lsn_start: data.lsn_start.as_ref().map(|s| s.dup()),
         backup_lsn_stop: data.lsn_stop.as_ref().map(|s| s.dup()),
         backup_pg_id: data.pg_id,
-        backup_prior: None,
-        backup_reference: None,
+        backup_prior,
+        backup_reference,
         backup_timestamp_start: data.backup_timestamp_start,
         backup_timestamp_stop: data.backup_timestamp_stop,
-        backup_type: BackupType::Full,
+        backup_type,
         backup_error: Some(error),
         option_archive_check: archive_check,
         option_archive_copy: archive_copy,
