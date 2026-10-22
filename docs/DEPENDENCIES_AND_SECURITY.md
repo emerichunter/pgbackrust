@@ -175,11 +175,10 @@ The verification stack that catches this class of bug:
 
 Recorded because compatibility claims are worthless if the exceptions are hidden.
 
-- **`lz4` level is validated and ignored.** `lz4_flex` exposes no compression level control. The
-  level is carried on the wire correctly; the encoder uses its default. Data remains fully
-  readable by pgBackRest.
-- **`lz4` decompression buffers.** `lz4_flex`'s frame decoder is read-side only, so compressed
-  input is accumulated and decoded at flush rather than streamed.
+- **`lz4` decompression buffers.** The filter accumulates compressed input and decodes the frame
+  on flush rather than streaming decompression. This is unchanged from the previous encoder; the
+  decoder itself is liblz4 through `lzzzz` and accepts LZ4HC frames, pgBackRest frames and frames
+  written by the former `lz4_flex` implementation.
 - **`O_DIRECT` is unavailable.** `std::fs` cannot set it without libc. It is expressed as an
   explicit error rather than silently ignored.
 - **Some log paths render invalid UTF-8 lossily.** Upstream `String` is a byte string; where a

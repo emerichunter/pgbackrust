@@ -117,14 +117,18 @@ fn zst_interoperates_with_the_zstd_cli() {
 fn lz4_frame_magic_and_round_trip() {
     let data = payload();
 
-    let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+    let prefs = lzzzz::lz4f::PreferencesBuilder::new()
+        .compression_level(1)
+        .content_checksum(lzzzz::lz4f::ContentChecksum::Enabled)
+        .build();
+    let mut encoder =
+        lzzzz::lz4f::WriteCompressor::new(Vec::new(), prefs).expect("lz4 frame encoder");
     encoder.write_all(&data).expect("lz4 frame write");
-    let ours = encoder.finish().expect("lz4 frame finish");
+    let ours = encoder.into_inner();
     assert_eq!(&ours[..4], &[0x04, 0x22, 0x4d, 0x18], "LZ4 frame magic");
 
-    let mut decoder = lz4_flex::frame::FrameDecoder::new(ours.as_slice());
     let mut decoded = Vec::new();
-    decoder.read_to_end(&mut decoded).expect("lz4 frame decode");
+    lzzzz::lz4f::decompress_to_vec(ours.as_slice(), &mut decoded).expect("lz4 frame decode");
     assert_eq!(decoded, data);
 
     // No lz4 CLI on this host, so cross-implementation validation is not possible here. The frame

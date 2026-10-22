@@ -13,7 +13,7 @@ bzip2 = { workspace = true }
 crate-error = { workspace = true }
 crate-pack = { workspace = true }
 flate2 = { workspace = true }
-lz4_flex = { workspace = true }
+lzzzz = { workspace = true }
 zstd = { workspace = true }
 crate-types = { workspace = true }
 # No external crates (AGENTS.md R8): std-only port. O_DIRECT is expressed as a documented

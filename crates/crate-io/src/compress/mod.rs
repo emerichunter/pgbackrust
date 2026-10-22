@@ -18,13 +18,12 @@
 //! [`decompress_param_list`] — plus the ability of each side to decompress the other's stream.
 //! That interop is tested against the real `gzip`, `bzip2` and `zstd` CLIs.
 //!
-//! ## Known gaps
+//! ## Known gap
 //!
-//! - **lz4 levels are a no-op.** `lz4_flex` exposes no compression-level control, so the level is
-//!   validated against upstream's range and then ignored. The frame format is unaffected.
-//! - **lz4 decompression buffers.** `lz4_flex`'s frame decoder is read-side only, so a compressed
-//!   lz4 stream is accumulated and decoded when the filter is flushed. The other three formats
-//!   stream in both directions.
+//! - **lz4 decompression buffers.** `lzzzz`'s streaming decoder does not expose the
+//!   frame-complete check upstream uses to reject truncated input, so a compressed lz4 stream is
+//!   accumulated and decoded when the filter is flushed. The other three formats stream in both
+//!   directions.
 
 pub mod bz2;
 pub mod gz;

@@ -92,6 +92,7 @@ pub fn cmd_backup() -> Result<()> {
     } else {
         0
     };
+    validate_compress_level(compress, compress_level)?;
     let archive_timeout = cfg_option_uint64(ConfigOption::ArchiveTimeout);
 
     if !online {
@@ -420,6 +421,30 @@ fn compress_type_from_seq(seq: u64) -> CompressType {
         3 => CompressType::Lz4,
         _ => CompressType::Zst,
     }
+}
+
+/// Reject a `compress-level` outside the selected type's range with upstream's error, instead of
+/// letting an assertion fire deeper in the filter stack.
+fn validate_compress_level(compress: CompressType, level: i32) -> Result<()> {
+    if compress.level_ok(level) {
+        return Ok(());
+    }
+
+    let (min, max) = compress.level_range();
+    let compress_name = match compress {
+        CompressType::None => "none",
+        CompressType::Gz => "gz",
+        CompressType::Bz2 => "bz2",
+        CompressType::Lz4 => "lz4",
+        CompressType::Zst => "zst",
+    };
+    Err(Error::throw(
+        error_type("option-invalid-value"),
+        format!(
+            "'{level}' is out of range for 'compress-level' option when 'compress-type' option = \
+             '{compress_name}'\nHINT: allowed range is {min} to {max} inclusive"
+        ),
+    ))
 }
 
 fn compress_to_manifest(compress: CompressType) -> crate_info::manifest::CompressType {
@@ -1387,4 +1412,30 @@ fn format_wal_segment(timeline: &str, number: u64, segments_per_log: u64) -> Res
     let log = number / segments_per_log;
     let seg = number % segments_per_log;
     Ok(format!("{timeline}{log:08X}{seg:08X}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz4_compress_level_is_rejected_outside_upstream_range() {
+        for level in [-6, 13] {
+            let error = validate_compress_level(CompressType::Lz4, level)
+                .expect_err("level must be rejected");
+            assert_eq!(error.code(), 32, "upstream option-invalid-value");
+            assert!(
+                error.message().contains(&format!(
+                    "'{level}' is out of range for 'compress-level' option when 'compress-type' \
+                     option = 'lz4'\nHINT: allowed range is -5 to 12 inclusive"
+                )),
+                "unexpected message: {}",
+                error.message()
+            );
+        }
+
+        for level in [-5, 1, 12] {
+            assert!(validate_compress_level(CompressType::Lz4, level).is_ok());
+        }
+    }
 }

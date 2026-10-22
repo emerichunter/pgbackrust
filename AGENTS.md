@@ -86,17 +86,20 @@ synchronous and this is a deliberate match).
   build time. Option names. defaults. dependencies. groups. validation. identical.
 - **Compression.** IO filter trait matching upstream filter chains. gz. bz2. lz4. zstd.
   Defaults identical to upstream (check current defaults at port time).
-  **Approved dependency exception (user-approved 2026-10-17).** Compression primitives come from
-  `flate2` (zlib-rs backend), `bzip2` (pure-Rust libbz2-rs-sys), `lz4_flex` (frame) and `zstd`
-  (vendored libzstd). Rationale: compatibility for compressed data requires that each side can
-  decompress the other, not byte-identical streams, because block checksums are computed over the
-  raw block before compression (blockIncr.c:125) and manifest checksums over source data. Three of
-  the four are pure Rust; `zstd` is C because no pure-Rust zstd *encoder* exists at the levels
-  upstream exposes, and dropping zst writes would be a feature gap under R3. The compatibility
-  surfaces stay our own code: filter type StringIds, `compressParamList`/`decompressParamList`
-  packs, and the `raw` flag. Interop is proven against the real CLIs (gzip, bzip2, zstd) in
-  crates/crate-io/tests/compression_interop.rs. The user retains the option to replace the C
-  dependency with our own implementation later without changing this contract.
+  **Approved dependency exception (user-approved 2026-10-17; lz4 binding replaced 2026-10-22).**
+  Compression primitives come from `flate2` (zlib-rs backend), `bzip2` (pure-Rust libbz2-rs-sys),
+  `lzzzz` (vendored liblz4) and `zstd` (vendored libzstd). Rationale: compatibility for compressed
+  data requires that each side can decompress the other, not byte-identical streams, because block
+  checksums are computed over the raw block before compression (blockIncr.c:125) and manifest
+  checksums over source data. `lzzzz` and `zstd` are C because no pure-Rust zstd *encoder* exists at
+  the levels upstream exposes, and no pure-Rust lz4 crate exposes frame preferences with the signed
+  level (-5..12) that selects LZ4HC. Dropping either would be a feature gap under R3. The
+  compatibility surfaces stay our own code: filter type StringIds, `compressParamList`/
+  `decompressParamList` packs, and the `raw` flag. Interop is proven against the real CLIs (gzip,
+  bzip2, zstd) in crates/crate-io/tests/compression_interop.rs; lz4 decodes a committed frame
+  written by the former `lz4_flex` encoder and LZ4HC frames written by liblz4. The user retains the
+  option to replace either C dependency with our own implementation later without changing this
+  contract.
 - **Crypto.** cipherBlock format (AES-256-CBC with EVP_BytesToKey key derivation, digest
   supplied by the cipher spec) is a HARD compatibility surface. Do not modernize it.
   Implement it byte-identically.

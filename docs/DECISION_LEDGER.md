@@ -14,17 +14,17 @@ alternatives for each, and where each choice leaves us on all three axes.
 
 Taken from `cargo tree --workspace` on the current tree, not from intention:
 
-- **C libraries linked: 1** — `libzstd`, vendored, compiled from source, isolated behind one
-  module.
+- **C libraries linked: 2** — `libzstd` and `liblz4`, both vendored, compiled from source and
+  isolated behind one module each.
 - **Direct external Rust crates: 12** — `thiserror`, `aes`, `cbc`, `hmac`, `sha2`, `sha1`, `md-5`,
-  `xxhash-rust`, `flate2`, `bzip2`, `lz4_flex`, `zstd`.
-- **External crates in the whole graph, including transitive: 39.** The gap between 12 and 39 is
-  almost entirely the zstd build chain (`zstd-sys`, `cc`, `jobserver`, `shlex`, `pkg-config`,
+  `xxhash-rust`, `flate2`, `bzip2`, `lzzzz`, `zstd`.
+- **External crates in the whole graph, including transitive: 42.** The gap between 12 and 42 is
+  almost entirely the zstd/lz4 build chain (`zstd-sys`, `cc`, `jobserver`, `shlex`, `pkg-config`,
   `find-msvc-tools`) plus RustCrypto internals (`digest`, `cipher`, `crypto-common`, …).
 - **`libc` is already in the graph**, pulled in transitively by the zstd build. It is a set of FFI
   declarations, not C code compiled into our binary, and we do not currently use it.
 
-So the honest starting position is not "zero dependencies". It is: one C library, twelve direct
+So the honest starting position is not "zero dependencies". It is: two C libraries, twelve direct
 crates, and a build chain that already drags a C toolchain onto the machine.
 
 ## The frontier, stated plainly
@@ -108,12 +108,12 @@ by construction.
 - C: none.
 - Crates: +20 or so.
 - Downside: a security-critical path on an experimental crypto provider. That is a worse trade than
-  one vendored C library.
+  two vendored C libraries.
 
 **Option D — no TLS.** Parity broken for https repositories, TLS protocol mode, S3, Azure.
 **Rejected.**
 
-**Recommendation: rustls + aws-lc-rs.** Accept that this is the second deliberate C dependency, and
+**Recommendation: rustls + aws-lc-rs.** Accept that this is the third deliberate C dependency, and
 say so in public rather than pretending otherwise. It is isolated, well-audited, and the alternative
 is either immaturity or OpenSSL everywhere.
 
@@ -183,14 +183,14 @@ Reading the three axes together:
 - **D1 rustix**: parity full, C unchanged, +4 to +6 crates. This is the highest-value dependency in
   the project, because it is what makes the storage layer a real replacement rather than a
   lookalike.
-- **D2 rustls + aws-lc-rs**: parity full, C goes from one library to two, +15 crates. Unavoidable
+- **D2 rustls + aws-lc-rs**: parity full, C goes from two libraries to three, +15 crates. Unavoidable
   for https and TLS protocol mode.
 - **D3 quick-xml**: parity full for XML surfaces, C unchanged, +2 crates.
 - **D4 russh**: parity full for sftp, C unchanged, +10 crates.
 - **D5 TZif reader**: parity full, no cost.
 - **D6 numeric IDs + passwd lookup**: parity full in practice, one documented edge case.
 
-If every recommendation is taken, the end state is roughly: **two C libraries (libzstd, AWS-LC),
+If every recommendation is taken, the end state is roughly: **three C libraries (libzstd, liblz4, AWS-LC),
 about 45 to 55 external crates in the graph, and complete one-for-one parity.** No C in code we
 own, no async runtime, no serde in the wire formats, and the compatibility surfaces still our own.
 

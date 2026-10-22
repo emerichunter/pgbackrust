@@ -1,16 +1,22 @@
 //! LZ4 filter — port of `src/common/compress/lz4/{compress.c,decompress.c}`.
 //!
-//! Upstream uses the LZ4 **frame** API (`LZ4F_compressFrame` / `LZ4F_decompress`), so the output
-//! is a standard LZ4 frame, not a bare block.
+//! Upstream uses the LZ4 **frame** API (`LZ4F_compressBegin` / `LZ4F_compressUpdate` /
+//! `LZ4F_compressEnd` and `LZ4F_decompress`), so the output is a standard LZ4 frame, not a bare
+//! block. The signed level range is -5..12; levels >= 3 select LZ4HC. Content checksum is enabled
+//! unless `raw`.
 //!
-//! ## Gaps
+//! The encoder is `lzzzz`, a binding to the vendored liblz4, because no pure-Rust lz4 crate
+//! exposes frame preferences with a signed level. Block mode (independent) and block size are the
+//! values our previous encoder emitted: the size is selected from the first write exactly as
+//! before, so swapping the codec does not change the block layout.
 //!
-//! - Compression **level is ignored**: `lz4_flex` exposes no level control. The range -5..12 is
-//!   validated and the parameter is carried on the wire, but the encoder always uses its default.
-//! - Decompression **buffers**: `lz4_flex`'s frame decoder is read-side only, so compressed input
-//!   is accumulated and decoded on flush instead of streaming.
+//! Decompression still buffers the frame and decodes it on flush. liblz4 reads every valid frame,
+//! including LZ4HC frames written by pgBackRest and frames written by the previous `lz4_flex`
+//! encoder.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
+
+use lzzzz::lz4f::{BlockMode, BlockSize, ContentChecksum, PreferencesBuilder, WriteCompressor};
 
 use crate_types::Buffer;
 
@@ -22,10 +28,23 @@ pub const LZ4_COMPRESS_FILTER_TYPE: u64 = 0x103436e068c1;
 /// `STRID6("lz4-dcmp", 0x40d0c46e068c1)`.
 pub const LZ4_DECOMPRESS_FILTER_TYPE: u64 = 0x40d0c46e068c1;
 
+/// Block size for the first write, matching the selection the previous encoder made.
+fn block_size_for(first_write: usize) -> BlockSize {
+    if first_write > 256 * 1024 {
+        BlockSize::Max4MB
+    } else if first_write > 64 * 1024 {
+        BlockSize::Max256KB
+    } else {
+        BlockSize::Max64KB
+    }
+}
+
 /// LZ4 compressing filter.
 #[derive(Debug)]
 pub struct Lz4Compress {
-    encoder: Option<lz4_flex::frame::FrameEncoder<Vec<u8>>>,
+    encoder: Option<WriteCompressor<Vec<u8>>>,
+    level: i32,
+    raw: bool,
     pump: OutputPump,
     param: Vec<u8>,
     finished: bool,
@@ -38,11 +57,34 @@ impl Lz4Compress {
     /// CompressionError when the parameter pack cannot be built.
     pub fn new(level: i32, raw: bool) -> crate::Result<Self> {
         Ok(Self {
-            encoder: Some(lz4_flex::frame::FrameEncoder::new(Vec::new())),
+            encoder: None,
+            level,
+            raw,
             pump: OutputPump::default(),
             param: compress_param_list(level, raw)?,
             finished: false,
         })
+    }
+
+    /// Open the frame once the first non-empty input is known, so the block size matches the
+    /// previous encoder's automatic choice.
+    fn open(&mut self, first_write: usize) {
+        if self.encoder.is_none() {
+            let mut builder = PreferencesBuilder::new();
+            builder
+                .compression_level(self.level)
+                .block_size(block_size_for(first_write))
+                .block_mode(BlockMode::Independent)
+                .content_checksum(if self.raw {
+                    ContentChecksum::Disabled
+                } else {
+                    ContentChecksum::Enabled
+                });
+            self.encoder = Some(
+                WriteCompressor::new(Vec::new(), builder.build())
+                    .expect("lz4 compression context cannot fail"),
+            );
+        }
     }
 }
 
@@ -58,16 +100,24 @@ impl Filter for Lz4Compress {
     fn process_in_out(&mut self, input: Option<&Buffer>, output: &mut Buffer) {
         match input {
             Some(input) => {
-                let encoder = self.encoder.as_mut().expect("encoder open");
-                encoder
-                    .write_all(input.bytes())
-                    .expect("in-memory compression cannot fail");
-                let produced = encoder.get_mut();
-                self.pump.take(produced);
+                let bytes = input.bytes();
+                if self.encoder.is_none() && !bytes.is_empty() {
+                    self.open(bytes.len());
+                }
+                if let Some(encoder) = self.encoder.as_mut() {
+                    encoder
+                        .write_all(bytes)
+                        .expect("in-memory compression cannot fail");
+                    let produced = encoder.get_mut();
+                    self.pump.take(produced);
+                }
             }
             None if !self.finished => {
+                if self.encoder.is_none() {
+                    self.open(0);
+                }
                 let encoder = self.encoder.take().expect("encoder open");
-                let mut produced = encoder.finish().expect("lz4 frame finish");
+                let mut produced = encoder.into_inner();
                 self.pump.take(&mut produced);
                 self.finished = true;
             }
@@ -120,10 +170,8 @@ impl Filter for Lz4Decompress {
         match input {
             Some(input) => self.input.extend_from_slice(input.bytes()),
             None if !self.finished => {
-                let mut decoder = lz4_flex::frame::FrameDecoder::new(self.input.as_slice());
                 let mut decoded = Vec::new();
-                decoder
-                    .read_to_end(&mut decoded)
+                lzzzz::lz4f::decompress_to_vec(self.input.as_slice(), &mut decoded)
                     .expect("lz4 frame decode of buffered input");
                 self.pump.sync(&decoded);
                 self.finished = true;

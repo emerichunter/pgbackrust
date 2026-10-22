@@ -183,6 +183,84 @@ fn round_trip_at_level_extremes() {
 }
 
 #[test]
+fn lz4_level_12_differs_from_level_1_and_both_round_trip() {
+    let data = lz4_level_payload();
+
+    let mut level_1 = CompressType::Lz4.compress_filter(1, false).unwrap();
+    let one = run(&mut *level_1, &data);
+    let mut level_12 = CompressType::Lz4.compress_filter(12, false).unwrap();
+    let twelve = run(&mut *level_12, &data);
+
+    assert_ne!(
+        one, twelve,
+        "level 12 must not be silently identical to level 1"
+    );
+
+    let mut decode_1 = CompressType::Lz4.decompress_filter(false).unwrap();
+    assert_eq!(run(&mut *decode_1, &one), data, "level 1 round-trip");
+    let mut decode_12 = CompressType::Lz4.decompress_filter(false).unwrap();
+    assert_eq!(run(&mut *decode_12, &twelve), data, "level 12 round-trip");
+}
+
+#[test]
+fn lz4_minimum_level_is_accepted_and_does_not_compress_harder() {
+    let data = lz4_level_payload();
+
+    let mut level_min = CompressType::Lz4.compress_filter(-5, false).unwrap();
+    let minimum = run(&mut *level_min, &data);
+    let mut level_1 = CompressType::Lz4.compress_filter(1, false).unwrap();
+    let one = run(&mut *level_1, &data);
+
+    assert!(
+        minimum.len() >= one.len(),
+        "-5 must not compress harder than level 1 ({} < {})",
+        minimum.len(),
+        one.len()
+    );
+
+    let mut decode = CompressType::Lz4.decompress_filter(false).unwrap();
+    assert_eq!(run(&mut *decode, &minimum), data, "level -5 round-trip");
+}
+
+#[test]
+fn lz4_reads_a_frame_written_by_the_previous_encoder() {
+    // Generated 2026-10-22 by lz4_flex 0.14.0 FrameEncoder::new (default frame info) over
+    // b"pgbackrust lz4_flex compatibility\n".repeat(100), then removed from the tree.
+    const FIXTURE_HEX: &str = "04224d186040823b000000ff1370676261636b72757374206c7a345f666c657820636f6d7061746962696c6974790a2200ffffffffffffffffffffffffff1a60696c6974790a00000000";
+    let fixture: Vec<u8> = (0..FIXTURE_HEX.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&FIXTURE_HEX[i..i + 2], 16).unwrap())
+        .collect();
+
+    let expected = b"pgbackrust lz4_flex compatibility\n".repeat(100);
+    let mut decoder = CompressType::Lz4.decompress_filter(false).unwrap();
+    assert_eq!(run(&mut *decoder, &fixture), expected);
+}
+
+/// Data with enough varied repetition that LZ4HC and the fast encoder cannot plausibly emit the
+/// same frame, plus an incompressible tail.
+fn lz4_level_payload() -> Vec<u8> {
+    let mut data = Vec::with_capacity(512 * 1024);
+    let mut seed = 0x1234_5678u32;
+    let mut dictionary = [0u8; 512];
+    for byte in &mut dictionary {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (seed >> 24) as u8;
+    }
+
+    for i in 0..512usize * 1024 {
+        if i % 4096 < 3072 {
+            let offset = (i.wrapping_mul(31) / 7) % dictionary.len();
+            data.push(dictionary[offset]);
+        } else {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.push((seed >> 24) as u8);
+        }
+    }
+    data
+}
+
+#[test]
 fn round_trip_empty_and_large_inputs() {
     for compress_type in [
         CompressType::Gz,
