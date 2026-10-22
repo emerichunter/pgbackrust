@@ -55,7 +55,7 @@ pub struct StorageInfo {
     pub time_modified: i64,
     /// Version id when versioning is enabled.
     pub version_id: Option<String>,
-    /// POSIX mode bits. **Gap**: approximated from `Permissions.readonly()`.
+    /// POSIX mode bits (real `stat` permission bits via `PermissionsExt::mode()`).
     pub mode: u32,
     /// Numeric user id. **Gap**: always `0` (std does not expose uid).
     pub user_id: u32,

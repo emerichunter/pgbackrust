@@ -15,6 +15,7 @@
     clippy::too_many_arguments
 )]
 
+use crate_crypto::hash::{HASH_TYPE_SHA1, hash_one};
 use crate_error::{Error, Result, error_type};
 use crate_format::format::PROJECT_VERSION;
 use crate_storage::posix::PosixStorage;
@@ -2424,6 +2425,18 @@ fn manifest_build_info(
                     }
                 }
 
+                // Compute the source SHA-1 checksum. This is the same hash the copy phase records
+                // as `checksum` (SHA-1 of the unmodified file content), so it is deterministic and
+                // matches an oracle-written manifest regardless of the compress implementation.
+                if entry_size != 0 {
+                    let content_path = format!("{}/{}", pg_path, entry_name);
+                    if let Ok(content) = storage.open_read(&content_path, 0, None) {
+                        if let Ok(digest) = hash_one(HASH_TYPE_SHA1, &content) {
+                            file.checksum_sha1 = Some(digest);
+                        }
+                    }
+                }
+
                 manifest.file_add(&file);
             }
 
@@ -2730,7 +2743,7 @@ pub fn manifest_new_build(
         .group
         .clone()
         .map(|g| String::from_bytes(g.as_bytes()));
-    this.file_mode_default = base_info.mode & (0o700 | 0o040 | 0o040); // S_IRUSR | S_IWUSR | S_IRGRP = 0o640
+    this.file_mode_default = base_info.mode & 0o640; // S_IRUSR | S_IWUSR | S_IRGRP = 0o640
 
     this.path_add(&pg_data_path);
 

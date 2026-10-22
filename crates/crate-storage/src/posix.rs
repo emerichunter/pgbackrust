@@ -591,15 +591,12 @@ pub fn storage_write_posix_new(
     }
 }
 
-/// Approximate POSIX mode from `Permissions`. Only `readonly()` is available from std.
-fn mode_from_permissions(p: std::fs::Permissions, is_dir: bool) -> u32 {
-    let mut m = 0_u32;
-    if p.readonly() {
-        m |= 0o444;
-    }
-    m = m | (m >> 3) | (m >> 6);
-    if is_dir {
-        m |= 0o111;
-    }
-    m & 0o777
+/// The POSIX permission bits from `Permissions`.
+///
+/// `std::os::unix::fs::PermissionsExt::mode()` exposes the full `st_mode`, so the real
+/// user/group/other + setuid/setgid/sticky bits are read exactly, matching upstream
+/// `storageInfo`'s `stat.mode & (S_IRWXU | S_IRWXG | S_IRWXO | S_ISUID | S_ISGID | S_ISVTX)`.
+fn mode_from_permissions(p: std::fs::Permissions, _is_dir: bool) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    p.mode() & 0o7777
 }
