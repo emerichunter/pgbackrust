@@ -274,6 +274,26 @@ Operational facts, from herdr 0.9.5 on this host:
 - `herdr server stop` kills every non-agent process in every pane. Close workspaces individually
   (`herdr workspace close wN`), and never stop the server mid-round.
 
+## 12a. Model tiering and key routing (cost)
+
+Model choice is per role, not per round, and the runner asserts the choice on every pane.
+
+- **Implementation: `deepseek/deepseek-flash`.** Porting is volume work — hundreds of mechanical
+  lines traced from a C reference. Running Pro for that is what cost ~$9.40 on 2026-10-21 and
+  again on 2026-10-22, roughly ten times what the work needed.
+- **Review: `deepseek/deepseek-v4-pro`.** Judgement over a finished diff, one prompt per round,
+  so the expensive model is used where the tokens are few.
+- Prices on 2026-10-22: Pro $0.443/M prompt and $0.885/M completion; Flash $0.091/M and $0.182/M.
+  A round that consumed 273K tokens on Pro cost $3.31; the same volume on Flash is about $0.35.
+- **Keys.** OpenRouter traffic is bound to the OpenHands key, which had $0 of its $10 daily limit
+  used while the local Hermes key carried $213 of lifetime usage and was capped daily. Direct
+  DeepSeek is primary because it has no daily ceiling; OpenRouter is the fallback.
+- **Enforcement.** After starting a pane the runner reads its banner and aborts unless the model
+  label matches what was requested (`Build auto · DeepSeek V4.1 Flash 1017`). A silent fallback to
+  Pro at Flash-tier volume is a 10x invoice surprise, not a rounding difference.
+- Every round appends `impl_model`, `review_model` and the pane's reported cost to
+  `rounds-herdr.csv`, so the ledger answers "what ran and what did it cost" without archaeology.
+
 ## 13. What this harness does not do
 
 - No OS-level isolation. Denies are enforced by the tool's permission layer, not the kernel.
