@@ -149,6 +149,33 @@ cluster's `archive_command` points at a different repository, so both binaries s
 timeout and T1 "failed" for a reason that had nothing to do with either implementation. Archive
 push is its own test; T1 measures written bytes.
 
+### D3 VERIFIED — differential and incremental backups (2026-10-22, `6349675`)
+
+A three-deep chain written by our binary, read as a chain by the oracle:
+
+```
+20261022-201823F                     1268 files  10,700 KB
+20261022-201823F_…_201854D              7 files   2,980 KB
+20261022-201823F_…_201922I             12 files   3,872 KB
+
+oracle info --output=json
+  full  ref=None                                            prior=None
+  diff  ref=['20261022-201823F']                             prior=20261022-201823F
+  incr  ref=['20261022-201823F','20261022-201823F_…D']       prior=…D
+oracle verify                                              rc=0
+```
+
+Only changed files are stored; every unchanged manifest entry carries `reference`; the directory
+naming `<full>_<own>D` / `I` matches upstream. `verify` passes across the whole chain, which is the
+part that would fail if a reference pointed at bytes that are not there.
+
+Round also produced `23d79c4`, a deterministic replacement for a flaky ciphertext-padding test
+(the old one relied on random padding failing to validate, roughly 1 run in 256).
+
+Harness correction: the review pane was told to review "the last commit", so it reviewed the
+crypto fix and never saw the backup-chain commit. The runner now records the round's base and
+passes `git diff <base>..HEAD` to the reviewer, with the reason stated.
+
 ## Phase E — the option matrix (~3–5 rounds)
 
 Compression per algorithm, encryption, differential and incremental (which needs `backup.info`
