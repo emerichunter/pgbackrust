@@ -19,6 +19,7 @@ members = [
     "crates/crate-storage",
     "crates/crate-info",
     "crates/crate-command",
+    "crates/crate-postgres",
     "crates/pgbackrust",
 ]
 
@@ -65,6 +66,7 @@ crate-pack = { path = "crates/crate-pack" }
 crate-crypto = { path = "crates/crate-crypto" }
 crate-io = { path = "crates/crate-io" }
 crate-system = { path = "crates/crate-system" }
+crate-postgres = { path = "crates/crate-postgres" }
 
 # Approved crypto dependencies for Round 3 crate-crypto port (AGENTS.md R8 exception).
 # All are pure-Rust crates from the RustCrypto family (no unsafe, no FFI, no openssl linkage):
