@@ -240,6 +240,14 @@ fn compare(oracle: &[u8], built: &[u8]) {
         normalised_seen.iter().collect::<Vec<_>>(),
     );
 
+    // A comparison that compared nothing must not pass. An empty directory, a wrong path or a
+    // builder that returns no targets would otherwise report success: this fixture has 963
+    // [file:...] sections, so a floor far below that still proves real work happened.
+    assert!(
+        file_compared >= 500,
+        "only {file_compared} [file:...] sections compared; the fixture has 963"
+    );
+
     if !diffs.is_empty() {
         eprintln!("{} differing lines/entries (first 40):", diffs.len());
         for (i, d) in diffs.iter().take(40).enumerate() {
