@@ -8,9 +8,11 @@
     clippy::if_same_then_else
 )]
 
+use crate_crypto::hash::{HASH_TYPE_MD5, HASH_TYPE_SHA1, HASH_TYPE_SHA256};
+use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_types::String;
-use crate_types::json::{JsonRead, JsonWrite};
+use crate_types::json::{JsonRead, JsonWrite, json_to_var};
 use crate_types::key_value::KeyValue;
 use crate_types::string_list::StringList;
 use crate_types::variant::{Variant, var_dup, var_kv};
@@ -123,6 +125,12 @@ pub struct InfoBackup {
     pub format: u32,
     pub backrest_version: String,
     pub updated: bool,
+    /// Cipher used for files that depend on this info file (the manifest and backup files).
+    ///
+    /// The info file itself is opened with the repository cipher pass; the `[cipher]` section
+    /// records the generated sub-passphrase that encrypted the manifest. `None` for an
+    /// unencrypted repository or an info file without a `[cipher]` section.
+    pub cipher_spec: Option<CipherSpec>,
 }
 
 // ── INI key names ────────────────────────────────────────────────────────
@@ -176,6 +184,7 @@ impl InfoBackup {
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
             updated: true,
+            cipher_spec: None,
         }
     }
 
@@ -583,7 +592,56 @@ pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
         format,
         backrest_version: version,
         updated: false,
+        cipher_spec: info_cipher_spec_from_sections(&sections, format),
     })
+}
+
+/// Extract the dependent-file cipher from the `[cipher]` section.
+///
+/// Format 5 stores one passphrase derived with SHA-1. Format 6 stores a map of key ids with their
+/// own digest and a `cipher-pass-current` pointer (info.c:221-279).
+pub fn info_cipher_spec_from_sections(sections: &[InfoSection], format: u32) -> Option<CipherSpec> {
+    let mut cipher_pass: Option<&String> = None;
+    let mut current_id: Option<String> = None;
+
+    for section in sections {
+        if !section.name.bytes().eq(b"cipher") {
+            continue;
+        }
+        for (key, value) in &section.entries {
+            if key.bytes().eq(b"cipher-pass") {
+                cipher_pass = Some(value);
+            } else if key.bytes().eq(b"cipher-pass-current") {
+                let mut reader = JsonRead::new(value);
+                current_id = reader.read_str();
+            }
+        }
+    }
+
+    let value = cipher_pass?;
+
+    if format < 6 {
+        let mut reader = JsonRead::new(value);
+        let pass = reader.read_str()?;
+        return CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, pass.bytes()).ok();
+    }
+
+    let value_var = json_to_var(value)?;
+    let map = var_kv(&value_var);
+    let id = current_id.or_else(|| map.key_list().first().map(|key| key.dup()))?;
+    let key_data_entry = map.get_var(&id)?;
+    let key_data_value = key_data_entry.as_ref()?;
+    let key_data = var_kv(key_data_value);
+    let key = key_data.get(&String::from_bytes(b"key"))?;
+    let digest_name = key_data.get(&String::from_bytes(b"digest"))?;
+    let digest = match digest_name.log_text().as_str() {
+        "md5" => HASH_TYPE_MD5,
+        "sha1" => HASH_TYPE_SHA1,
+        "sha256" => HASH_TYPE_SHA256,
+        _ => return None,
+    };
+
+    CipherSpec::new(CIPHER_TYPE_AES_256_CBC, digest, key.bytes()).ok()
 }
 
 /// Set the pg data. C equivalent: infoBackupPgSet

@@ -231,6 +231,44 @@ impl PgControl {
     }
 }
 
+/// Invalidate the checkpoint in a raw `pg_control` image and refresh its CRC.
+///
+/// Parity: `pgControlCheckpointInvalidate()` (`src/postgres/interface.c:426`) and
+/// `PG_INTERFACE_CONTROL_CHECKPOINT_INVALIDATE` (`version.intern.h:97`). PostgreSQL skips the
+/// first WAL segment after a checkpoint at `PG_CONTROL_CHECKPOINT_INVALID` (`0xDEAD`), so an
+/// online restore cannot start from an untrusted checkpoint. The checkpoint field is at offset 32
+/// in every supported `ControlFileData` layout (after the 8-byte system id, two 4-byte versions,
+/// the 4-byte state and its 4-byte alignment padding, and the 8-byte pg_time_t).
+///
+/// # Errors
+/// Returns the same parse errors as [`PgControl::from_bytes`], or a length error when the buffer
+/// cannot contain the CRC.
+pub fn pg_control_checkpoint_invalidate(data: &mut [u8]) -> Result<(), String> {
+    const CHECKPOINT_OFFSET: usize = 32;
+    const PG_CONTROL_CHECKPOINT_INVALID: u64 = 0xDEAD;
+
+    let control = PgControl::from_bytes(data)?;
+    let layout = CONTROL_LAYOUTS
+        .iter()
+        .find(|layout| layout.pg_version == control.version)
+        .expect("parsed control version must have a layout");
+
+    if data.len() < layout.crc_offset + 4 {
+        return Err(format!(
+            "pg_control file too short for version {} layout (need {} bytes)",
+            pg_version_to_str(layout.pg_version),
+            layout.crc_offset + 4
+        ));
+    }
+
+    data[CHECKPOINT_OFFSET..CHECKPOINT_OFFSET + 8]
+        .copy_from_slice(&PG_CONTROL_CHECKPOINT_INVALID.to_le_bytes());
+    let crc = crc32c_one(&data[..layout.crc_offset]);
+    data[layout.crc_offset..layout.crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+
+    Ok(())
+}
+
 /// CRC32C lookup table from `crc32.c:9-43`.
 const CRC32C_LOOKUP: [u32; 256] = [
     0x00000000, 0xF26B8303, 0xE13B70F7, 0x1350F3F4, 0xC79A971F, 0x35F1141C, 0x26A1E7E8, 0xD4CA64EB,
@@ -322,6 +360,25 @@ mod tests {
     fn test_crc32c_one() {
         assert_eq!(crc32c_one(b""), 0x0000_0000);
         assert_eq!(crc32c_one(b"\x00\x00\x00\x00"), 0x4867_4BC7);
+    }
+
+    #[test]
+    fn test_checkpoint_invalidate_recomputes_crc() {
+        let mut data = [0u8; 512];
+        data[..8].copy_from_slice(&1u64.to_le_bytes());
+        data[8..12].copy_from_slice(&1300u32.to_le_bytes());
+        data[12..16].copy_from_slice(&202307071u32.to_le_bytes());
+        data[216..220].copy_from_slice(&8192u32.to_le_bytes());
+        data[228..232].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+        let crc = crc32c_one(&data[..288]);
+        data[288..292].copy_from_slice(&crc.to_le_bytes());
+
+        pg_control_checkpoint_invalidate(&mut data).expect("invalidate");
+        assert_eq!(u64::from_le_bytes(data[32..40].try_into().unwrap()), 0xDEAD);
+        assert_eq!(
+            u32::from_le_bytes(data[288..292].try_into().unwrap()),
+            crc32c_one(&data[..288])
+        );
     }
 
     #[test]

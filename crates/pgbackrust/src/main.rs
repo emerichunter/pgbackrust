@@ -31,6 +31,14 @@ fn main() {
         crate_config::load::cfg_load(&args);
         // Execute info command
         crate_command::info::cmd_info();
+    } else if parse_result.command == crate_config::ConfigCommand::Restore {
+        // Load configuration from args
+        crate_config::load::cfg_load(&args);
+        // Execute restore and report failures with the upstream error code.
+        if let Err(error) = crate_command::restore::cmd_restore() {
+            eprintln!("ERROR: [{}]: {}", error.code(), error.message());
+            process::exit(error.to_exit_status());
+        }
     } else if parse_result.command == crate_config::ConfigCommand::StanzaCreate {
         // Load configuration from args
         crate_config::load::cfg_load(&args);
