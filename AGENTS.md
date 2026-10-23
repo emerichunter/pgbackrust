@@ -87,12 +87,16 @@ synchronous and this is a deliberate match).
 - **Compression.** IO filter trait matching upstream filter chains. gz. bz2. lz4. zstd.
   Defaults identical to upstream (check current defaults at port time).
   **Approved dependency exception (user-approved 2026-10-17).** Compression primitives come from
-  `flate2` (zlib-rs backend), `bzip2` (pure-Rust libbz2-rs-sys), `lz4_flex` (frame) and `zstd`
-  (vendored libzstd). Rationale: compatibility for compressed data requires that each side can
-  decompress the other, not byte-identical streams, because block checksums are computed over the
-  raw block before compression (blockIncr.c:125) and manifest checksums over source data. Three of
-  the four are pure Rust; `zstd` is C because no pure-Rust zstd *encoder* exists at the levels
-  upstream exposes, and dropping zst writes would be a feature gap under R3. The compatibility
+  `flate2` (zlib-rs backend), `bzip2` (pure-Rust libbz2-rs-sys), `lzzzz` (frame, vendored liblz4)
+  and `zstd` (vendored libzstd). Rationale: compatibility for compressed data requires that each
+  side can decompress the other, not byte-identical streams, because block checksums are computed
+  over the raw block before compression (blockIncr.c:125) and manifest checksums over source data.
+  Two of the four are pure Rust; `lzzzz` and `zstd` are C because no pure-Rust crate exposes what
+  upstream needs — the lz4 filter passes a signed level in −5..12 to the LZ4 frame API
+  (`src/common/compress/lz4/compress.c`), where levels ≥ 3 select LZ4HC, and no pure-Rust lz4
+  implements HC at all. `lz4_flex` was in this list until 2026-10-22 and could not honour
+  `--compress-level`; the condition for replacing `lzzzz` with a pure-Rust crate is recorded in
+  README section "Watch item: lz4 compression levels". The compatibility
   surfaces stay our own code: filter type StringIds, `compressParamList`/`decompressParamList`
   packs, and the `raw` flag. Interop is proven against the real CLIs (gzip, bzip2, zstd) in
   crates/crate-io/tests/compression_interop.rs. The user retains the option to replace the C
