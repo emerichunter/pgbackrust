@@ -135,12 +135,22 @@ decimal places**, which is the part that matters for space parity.
 
 ### Three defects this measurement found
 
-1. **`--compress-level` does nothing for lz4.** Level 1 and level 12 produce byte-for-byte the
-   same repository size (16,080 KB) and the same CPU time (0.68 s), while the oracle drops from
-   16,048 KB to 14,052 KB and its CPU time rises from 0.76 s to 3.77 s. A maximum-compression run
-   that is *faster* than the default run is not compressing harder; it is ignoring the option.
-   This is the known "lz4 level control is a no-op" gap, now measured: 14.5% larger repository at
-   the level the user asked for.
+1. **`--compress-level` did nothing for lz4 — FIXED 2026-10-22 (`dde3d96`).** Level 1 and level 12
+   produced byte-for-byte the same repository (16,080 KB) and the same CPU time (0.68 s), while the
+   oracle dropped from 16,048 KB to 14,052 KB. A maximum-compression run that is *faster* than the
+   default is not compressing harder; it was ignoring the option. Cause: `lz4_flex` has no level
+   API. Replacement: `lzzzz`, which passes the signed level to the LZ4 frame API exactly as
+   upstream does. Measured after the swap, three runs each:
+
+   | level | wall (median) | CPU (median) | repository | oracle repository |
+   |-------|---------------|--------------|------------|-------------------|
+   | 1     | 3.53 s        | 0.93 s       | 16,060 KB  | 16,048 KB         |
+   | 12    | 6.43 s        | 3.90 s       | 14,084 KB  | 14,052 KB         |
+   | −5    | —             | —            | 16,784 KB  | 16,7xx KB         |
+
+   Level 12 is now slower than level 1 and 0.2% from the oracle's size: the signature of a real
+   HC encoder. `-5` produces a *larger* repository than level 1, which is the correct direction for
+   the fast end of the range. `--compress-level=13` exits 32 with upstream's message and hint.
 2. **zstd level 22 is slow — and that is not our defect.** Corrected: I first recorded this as
    pathological after killing a run at 400 s. Measured properly, the oracle needs 690.79 s for the
    same backup and ours needs 737.09 s, +6.7%. Level 22 on 30 MB with two vCPU is simply an
