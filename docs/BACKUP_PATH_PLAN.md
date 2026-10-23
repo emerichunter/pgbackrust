@@ -176,6 +176,40 @@ Harness correction: the review pane was told to review "the last commit", so it 
 crypto fix and never saw the backup-chain commit. The runner now records the round's base and
 passes `git diff <base>..HEAD` to the reviewer, with the reason stated.
 
+### D4 VERIFIED (content) — `restore` reproduces the oracle's tree byte-for-byte (2026-10-23, `eea111d`)
+
+`scripts/t2-restore-parity.sh` restores the same repository twice — once with pgBackRest, once with
+ours — and compares. Three repositories, all `--type=none` on both sides:
+
+```
+1. full backup we wrote          1294 entries   trees byte-identical
+2. our full → diff → incr chain  1294 entries   trees byte-identical   (reference resolution)
+3. full backup the oracle wrote  1294 entries   trees byte-identical   (read compatibility)
+```
+
+Case 2 is the one that matters most: restoring the incr pulls unchanged files through `reference`
+back to the full, and a wrong reference yields either a missing file or a wrong one. Case 3 is the
+migration promise — a user switching binaries can restore what pgBackRest wrote.
+
+`diff -r --no-dereference` is empty for all three, and the entry count is asserted above 200 so
+two empty trees cannot pass.
+
+**Two known gaps, both stated rather than papered over:**
+
+1. **Directory mtimes are not restored.** 26 of the 1,294 entries differ, all directories, plus
+   their `%T@` fractions. File contents, modes and file mtimes match exactly. Upstream applies
+   directory timestamps after populating them; we set them at creation and the children then move
+   them. Cosmetic for PostgreSQL, but it is a real difference and the next round closes it.
+2. **Recovery configuration is not implemented.** `restore` refuses with
+   `ERROR: [67]: restore recovery configuration is not implemented yet; use --type=none` rather
+   than writing a `postgresql.auto.conf` it would have to guess at. Deliberate: a wrong recovery
+   config produces a cluster that starts and then does the wrong thing, which is worse than an
+   error. This is the next round, along with `--delta` and tablespace remapping.
+
+Measured speed (`--type=none`, 3 runs, same repo): median 2.56 s against the oracle's 2.94 s,
+peak RSS 14.8 MB against 19.3 MB. Ours is faster partly because it does not write recovery
+configuration — the comparison becomes honest once gap 2 is closed.
+
 ## Phase E — the option matrix (~3–5 rounds)
 
 Compression per algorithm, encryption, differential and incremental (which needs `backup.info`

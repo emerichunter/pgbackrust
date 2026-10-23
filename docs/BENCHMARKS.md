@@ -185,3 +185,26 @@ fiction; the three reported medians elsewhere in this file are medians of their 
 this one.
 
 `scripts/t1-backup-compat.sh` passes both directions at this commit.
+
+### 2026-10-23 — restore, axis 9.5 speed (partial)
+
+- PgBackRust `eea111d` release build against pgBackRest 2.60.0dev, same repository
+  (`/tmp/t2-full/repo`), `restore --type=none`, fresh target directory per run, 3 runs.
+
+| run | ours | oracle |
+|-----|------|--------|
+| 1 | 2.22 s / 14,780 KB | 6.61 s / 19,328 KB |
+| 2 | 2.60 s / 14,960 KB | 2.94 s / 19,328 KB |
+| 3 | 2.56 s / 14,748 KB | 2.45 s / 19,456 KB |
+| **median** | **2.56 s / 14,780 KB** | **2.94 s / 19,328 KB** |
+
+Reliability, partially: the restored trees are byte-identical to the oracle's for a full backup, a
+diff/incr chain and an oracle-written repository (`scripts/t2-restore-parity.sh`). Directory
+timestamps differ on 26 of 1,294 entries.
+
+**This is not the full 9.5.** The reliability protocol requires a restore that is then *started* as
+a separate cluster instance with `pg_checksums` and per-table verification, and a cross-binary
+restore count. None of that is possible until recovery configuration exists — the restored
+directory is a file tree, not yet a cluster. The speed figure is also flattered by that gap, since
+we skip the recovery-config write the oracle performs. Both are recorded here so the number is not
+quoted as parity later.
