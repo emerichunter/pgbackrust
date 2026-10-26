@@ -3,6 +3,26 @@
 Measured 2026-10-20 at `8f87654`. Every number below is from `wc -l` on `/root/pgbackrest`, not an
 estimate.
 
+## Encryption prerequisites (recorded 2026-10-26, not started)
+
+Backup encryption is not implemented, and three requirements are now on record so the work cannot
+be declared done without them. They come from upstream's passphrase-redaction change
+(`7320d787e91e`) and from the shape of our own manifests:
+
+1. **Write a `[cipher]` section into every manifest.** Our `manifest_save` emits none today, so an
+   upstream `restore` of a PgBackRust-written encrypted backup would find no sub-passphrase for the
+   data files. Encryption without this is a round-trip failure that only shows up when someone
+   tries to restore with the other binary.
+2. **Redact the passphrase where it outlives the backup.** `backup.history` entries and the
+   PGDATA `backup.manifest` copy must be written with the cipher spec cleared, exactly as
+   `manifestCipherSpecSet(manifest, NULL)` does upstream.
+3. **Keep the in-memory spec a distinct object from the saved one.** Upstream takes
+   `cipherSpecDupP` at load precisely so clearing the copy cannot free the spec still needed to
+   decrypt. A shared reference here is a use-after-free in C and a logic bug in Rust.
+
+A manifest without `[cipher]` also means our `info` output for encrypted repositories is
+incomplete today — recorded in `docs/FEATURE_PARITY.md` rather than discovered later.
+
 ## What exists today
 
 `info` is complete: five repository shapes byte-identical, one accepted gap (G1). That is the read
