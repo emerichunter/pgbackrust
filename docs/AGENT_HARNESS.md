@@ -271,6 +271,10 @@ Operational facts, from herdr 0.9.5 on this host:
 - The first prompt after `agent start` can be swallowed before the TUI is ready. Check
   `agent read --source visible`; an empty input box means retrying is safe.
 - `blocked` does not mean an approval dialog. Read it before reacting, and never auto-answer one.
+- **A read wider than the pane returns empty, not an error.** `herdr agent read --lines 40` on a
+  29-row pane yields no output at all, which is indistinguishable from "the agent rendered nothing".
+  It aborted two healthy rounds at the model assertion before the cause was found. Ask for fewer
+  lines than the viewport has rows (20 on this host) and fall back to a bare read.
 - `herdr server stop` kills every non-agent process in every pane. Close workspaces individually
   (`herdr workspace close wN`), and never stop the server mid-round.
 
