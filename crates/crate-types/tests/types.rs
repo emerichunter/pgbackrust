@@ -108,6 +108,14 @@ fn hex_decode_reports_first_invalid_position() {
     assert_eq!(error.message(), "hex invalid character found at position 1");
 }
 
+#[test]
+fn hex_decode_rejects_high_bit_char() {
+    // Upstream indexes the hex decode table with uint8_t (01c269c922ec) so a byte at or above
+    // 0x80 can never be read out of the table and must be reported as an invalid character.
+    let error = decode_hex(&[0x63, 0xc3]).expect_err("0xc3 must be invalid");
+    assert_eq!(error.message(), "hex invalid character found at position 1");
+}
+
 // -------------------------------------------------------------------------------
 // Full encode API tests (encodeTest.c)
 // -------------------------------------------------------------------------------
@@ -254,6 +262,18 @@ fn base64_decode_invalid_char() {
     assert_eq!(
         err.message(),
         "base64 invalid character found at position 2"
+    );
+}
+
+#[test]
+fn base64_decode_rejects_high_bit_char() {
+    // Upstream indexes the decode table with uint8_t (01c269c922ec) so a byte at or above 0x80
+    // can never be read out of the table and must be reported as an invalid character.
+    let err = decode_to_bin(EncodingType::Base64, &[0x63, 0xc3, 0xa9, 0x3d])
+        .expect_err("0xc3 must be invalid");
+    assert_eq!(
+        err.message(),
+        "base64 invalid character found at position 1"
     );
 }
 

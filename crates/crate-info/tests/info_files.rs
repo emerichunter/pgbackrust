@@ -7,6 +7,8 @@
     clippy::manual_find
 )]
 
+use crate_crypto::cipher_block::{CipherBlockHeader, decrypt_one_shot, encrypt_one_shot};
+use crate_crypto::hash::{HASH_TYPE_SHA1, HASH_TYPE_SHA256};
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};
 use crate_info::info_archive::InfoArchive;
 use crate_info::info_archive::{
@@ -26,10 +28,9 @@ use crate_info::info_pg::{
     pg_version_to_str,
 };
 use crate_info::{InfoSection, build_info_bytes, compute_info_checksum, encode_hex_sha1};
-use crate_types::Buffer;
-use crate_types::String;
 use crate_types::json::JsonRead;
 use crate_types::key_value::KeyValue;
+use crate_types::{Buffer, EncodingType, String, encode_to_str};
 
 fn s(text: &str) -> String {
     String::from_bytes(text.as_bytes())
@@ -869,4 +870,132 @@ fn test_info_pg_round_trip() {
     assert_eq!(info_pg2.data_current().id, 2);
     assert_eq!(info_pg2.data(1).id, 1);
     assert_eq!(info_pg2.data(1).version, PG_VERSION_96);
+}
+
+// ---------------------------------------------------------------------------
+// Repository format 6 cipher keys (upstream 528a84366a15)
+// ---------------------------------------------------------------------------
+
+/// Build a format-6 info file with a `[db]`, `[db:history]` and `[cipher]` section.
+fn build_format_6_info_with_cipher(cipher_entries: &[(&str, &str)]) -> String {
+    let mut sections: Vec<InfoSection> = Vec::new();
+    sections.push(InfoSection {
+        name: s("db"),
+        entries: vec![
+            (s("db-catalog-version"), s("201608131")),
+            (s("db-control-version"), s("960")),
+            (s("db-id"), s("1")),
+            (s("db-system-id"), s("6569239123849665679")),
+            (s("db-version"), s("\"9.6\"")),
+        ],
+    });
+    sections.push(InfoSection {
+        name: s("db:history"),
+        entries: vec![(
+            s("1"),
+            s("{\"db-catalog-version\":201608131,\"db-control-version\":960,\"db-system-id\":6569239123849665679,\"db-version\":\"9.6\"}"),
+        )],
+    });
+    let cipher_entries: Vec<(String, String)> =
+        cipher_entries.iter().map(|(k, v)| (s(k), s(v))).collect();
+    sections.push(InfoSection {
+        name: s("cipher"),
+        entries: cipher_entries,
+    });
+    build_info_bytes(&sections, 6, &s(PROJECT_VERSION))
+}
+
+#[test]
+fn format_6_key_is_base64_decoded_before_derivation() {
+    // A format-6 subkey is 256 random bits stored as base64 in the info file. The key is derived
+    // from the decoded bytes, not from the base64 text (info.c, 528a84366a15).
+    let key_bytes: [u8; 32] = [
+        0x93, 0xd8, 0x6a, 0x1e, 0x5f, 0x0c, 0x2b, 0x44, 0x7a, 0x11, 0x9e, 0x30, 0x6d, 0x52, 0x88,
+        0x04, 0x1b, 0x63, 0xa7, 0xdf, 0x02, 0xe9, 0x44, 0x9c, 0x5d, 0x37, 0xf1, 0xbb, 0x08, 0x0a,
+        0xd6, 0x2e,
+    ];
+    let key_b64 = encode_to_str(EncodingType::Base64, &key_bytes);
+    let cipher_pass = format!(
+        "{{\"key1\":{{\"digest\":\"sha256\",\"key\":\"{}\"}}}}",
+        key_b64.log_text()
+    );
+    let bytes = build_format_6_info_with_cipher(&[
+        ("cipher-pass-current", "\"key1\""),
+        ("cipher-pass", &cipher_pass),
+    ]);
+
+    let ib = InfoBackup::load_from_bytes(bytes.bytes()).expect("format-6 info must load");
+    let cipher_spec = ib
+        .cipher_spec
+        .expect("format-6 cipher spec must be present");
+    assert_eq!(cipher_spec.digest(), HASH_TYPE_SHA256);
+    assert_eq!(cipher_spec.pass(), key_bytes.as_slice());
+
+    // Encrypt with the 32 decoded bytes as the passphrase: only a spec derived from the decoded
+    // bytes (not the base64 text) can decrypt this.
+    let payload = b"pgBackRest format 6 subkey payload";
+    let encrypted = encrypt_one_shot(
+        &key_bytes,
+        HASH_TYPE_SHA256,
+        CipherBlockHeader::Magic,
+        payload,
+    )
+    .expect("encrypt must succeed");
+    let decrypted = decrypt_one_shot(cipher_spec.pass(), cipher_spec.digest(), &encrypted)
+        .expect("loaded spec must decrypt with the decoded key bytes");
+    assert_eq!(decrypted, payload);
+}
+
+#[test]
+fn format_6_sha1_key_stays_text() {
+    // A key that derives with SHA-1 was migrated from format 5 and is stored as its original
+    // text, not base64 encoded (info.c, 528a84366a15).
+    let pass_text = "format-5-migrated-passphrase-0123456789";
+    let cipher_pass = format!(
+        "{{\"key1\":{{\"digest\":\"sha1\",\"key\":\"{}\"}}}}",
+        pass_text
+    );
+    let bytes = build_format_6_info_with_cipher(&[
+        ("cipher-pass-current", "\"key1\""),
+        ("cipher-pass", &cipher_pass),
+    ]);
+
+    let ib = InfoBackup::load_from_bytes(bytes.bytes()).expect("format-6 info must load");
+    let cipher_spec = ib
+        .cipher_spec
+        .expect("format-6 cipher spec must be present");
+    assert_eq!(cipher_spec.digest(), HASH_TYPE_SHA1);
+    assert_eq!(cipher_spec.pass(), pass_text.as_bytes());
+
+    let payload = b"migrated format 5 payload";
+    let encrypted = encrypt_one_shot(
+        pass_text.as_bytes(),
+        HASH_TYPE_SHA1,
+        CipherBlockHeader::Magic,
+        payload,
+    )
+    .expect("encrypt must succeed");
+    let decrypted = decrypt_one_shot(cipher_spec.pass(), cipher_spec.digest(), &encrypted)
+        .expect("sha1 key text stays the passphrase");
+    assert_eq!(decrypted, payload);
+}
+
+#[test]
+fn format_6_invalid_base64_key_is_an_error() {
+    // A malformed base64 key must be an error, never a silent fallback to using the text.
+    let bytes = build_format_6_info_with_cipher(&[
+        ("cipher-pass-current", "\"key1\""),
+        (
+            "cipher-pass",
+            "{\"key1\":{\"digest\":\"sha256\",\"key\":\"###not-base64###\"}}",
+        ),
+    ]);
+
+    let err = InfoBackup::load_from_bytes(bytes.bytes())
+        .expect_err("invalid base64 key must be an error");
+    assert!(
+        err.message().contains("base64 invalid character"),
+        "unexpected message: {}",
+        err.message()
+    );
 }

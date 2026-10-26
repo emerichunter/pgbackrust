@@ -11,11 +11,11 @@
 use crate_crypto::hash::{HASH_TYPE_MD5, HASH_TYPE_SHA1, HASH_TYPE_SHA256};
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, Result, error_type};
-use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite, json_to_var};
 use crate_types::key_value::KeyValue;
 use crate_types::string_list::StringList;
 use crate_types::variant::{Variant, var_dup, var_kv};
+use crate_types::{EncodingType, String, decode_to_bin};
 
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType};
 use super::{InfoSection, build_info_bytes, info_decrypt_file, parse_info_bytes};
@@ -592,15 +592,22 @@ pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
         format,
         backrest_version: version,
         updated: false,
-        cipher_spec: info_cipher_spec_from_sections(&sections, format),
+        cipher_spec: info_cipher_spec_from_sections(&sections, format)?,
     })
 }
 
 /// Extract the dependent-file cipher from the `[cipher]` section.
 ///
 /// Format 5 stores one passphrase derived with SHA-1. Format 6 stores a map of key ids with their
-/// own digest and a `cipher-pass-current` pointer (info.c:221-279).
-pub fn info_cipher_spec_from_sections(sections: &[InfoSection], format: u32) -> Option<CipherSpec> {
+/// own digest and a `cipher-pass-current` pointer (info.c:221-279). A format-6 key that derives
+/// with SHA-1 was migrated from format 5 and stays as its text; any other format-6 key is 256
+/// random bits stored as base64 and decoded before key derivation (upstream 528a84366a15).
+/// A base64 decode failure is an error — falling back to the text would silently derive the wrong
+/// key.
+pub fn info_cipher_spec_from_sections(
+    sections: &[InfoSection],
+    format: u32,
+) -> Result<Option<CipherSpec>> {
     let mut cipher_pass: Option<&String> = None;
     let mut current_id: Option<String> = None;
 
@@ -618,30 +625,68 @@ pub fn info_cipher_spec_from_sections(sections: &[InfoSection], format: u32) -> 
         }
     }
 
-    let value = cipher_pass?;
+    let value = match cipher_pass {
+        Some(value) => value,
+        None => return Ok(None),
+    };
 
     if format < 6 {
         let mut reader = JsonRead::new(value);
-        let pass = reader.read_str()?;
-        return CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, pass.bytes()).ok();
+        let pass = match reader.read_str() {
+            Some(pass) => pass,
+            None => return Ok(None),
+        };
+        return Ok(CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, pass.bytes()).ok());
     }
 
-    let value_var = json_to_var(value)?;
+    let value_var = match json_to_var(value) {
+        Some(var) => var,
+        None => return Ok(None),
+    };
     let map = var_kv(&value_var);
-    let id = current_id.or_else(|| map.key_list().first().map(|key| key.dup()))?;
-    let key_data_entry = map.get_var(&id)?;
-    let key_data_value = key_data_entry.as_ref()?;
+    let id = match current_id {
+        Some(id) => id,
+        None => match map.key_list().first() {
+            Some(key) => key.dup(),
+            None => return Ok(None),
+        },
+    };
+    let key_data_entry = match map.get_var(&id) {
+        Some(entry) => entry,
+        None => return Ok(None),
+    };
+    let key_data_value = match key_data_entry.as_ref() {
+        Some(value) => value,
+        None => return Ok(None),
+    };
     let key_data = var_kv(key_data_value);
-    let key = key_data.get(&String::from_bytes(b"key"))?;
-    let digest_name = key_data.get(&String::from_bytes(b"digest"))?;
+    let key = match key_data.get(&String::from_bytes(b"key")) {
+        Some(key) => key,
+        None => return Ok(None),
+    };
+    let digest_name = match key_data.get(&String::from_bytes(b"digest")) {
+        Some(digest) => digest,
+        None => return Ok(None),
+    };
     let digest = match digest_name.log_text().as_str() {
         "md5" => HASH_TYPE_MD5,
         "sha1" => HASH_TYPE_SHA1,
         "sha256" => HASH_TYPE_SHA256,
-        _ => return None,
+        _ => return Ok(None),
     };
 
-    CipherSpec::new(CIPHER_TYPE_AES_256_CBC, digest, key.bytes()).ok()
+    // digest == hashTypeSha1 ? BUFSTR(key) : bufNewDecode(encodingBase64, key)
+    // (info.c, upstream 528a84366a15)
+    let pass: Vec<u8> = if digest == HASH_TYPE_SHA1 {
+        key.bytes().to_vec()
+    } else {
+        match decode_to_bin(EncodingType::Base64, key.bytes()) {
+            Ok(decoded) => decoded,
+            Err(err) => return Err(Error::throw(error_type("format"), err.message())),
+        }
+    };
+
+    Ok(CipherSpec::new(CIPHER_TYPE_AES_256_CBC, digest, &pass).ok())
 }
 
 /// Set the pg data. C equivalent: infoBackupPgSet

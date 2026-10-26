@@ -371,12 +371,12 @@ fn load_manifest(
             Ok(manifest) => {
                 // The manifest's own `[cipher]` section names the passphrase that encrypted the
                 // backup files. It is generated per backup and is not the info file's passphrase.
-                let data_cipher =
-                    crate_info::parse_info_bytes(&bytes)
-                        .ok()
-                        .and_then(|(sections, format, _)| {
-                            info_cipher_spec_from_sections(&sections, format)
-                        });
+                // A format-6 key is base64-decoded before derivation and a decode failure is an
+                // error, mirroring the upstream loader (528a84366a15).
+                let data_cipher = match crate_info::parse_info_bytes(&bytes) {
+                    Ok((sections, format, _)) => info_cipher_spec_from_sections(&sections, format)?,
+                    Err(_) => None,
+                };
                 return Ok((manifest, data_cipher));
             }
             Err(error) => last_error = Some(error),
