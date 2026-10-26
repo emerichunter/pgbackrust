@@ -176,65 +176,69 @@ pub fn info_archive_id_history_match(
 
 /// Load archive info from a file on disk, optionally decrypting with the given passphrase.
 /// C equivalent: infoArchiveLoadFile
-/// Uses std::fs for file operations. Tries file then file.copy.
+///
+/// Tries `file_name` then `file_name.copy`. A failed attempt is recorded with its actual error
+/// type (so a wrong passphrase surfaces as CryptoError, never as a missing file) and the next
+/// attempt is tried; the aggregated error is rethrown with the same type when both fail.
 pub fn info_archive_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Result<InfoArchive> {
-    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
-    let mut last_err: Option<Error> = None;
+    let file_name_path = file_name.to_string();
+    let mut result: Option<InfoArchive> = None;
 
-    for i in 0..paths.len() {
-        let path = &paths[i];
-        if let Ok(bytes) = std::fs::read(path.clone()) {
-            let data = if let Some(pass) = cipher_pass {
-                match info_decrypt_file(&bytes, pass) {
-                    Ok(decrypted) => decrypted,
-                    Err(err) => {
-                        last_err = Some(Error::throw(
-                            error_type("crypto"),
-                            err.message().to_string(),
-                        ));
-                        continue;
-                    }
-                }
+    super::info::info_load(
+        &format!(
+            "unable to load info file '{file_name_path}' or '{file_name_path}.copy'"
+        ),
+        &mut |try_no| {
+            if try_no >= 2 {
+                return Ok(false);
+            }
+
+            // Construct filename based on try.
+            let path = if try_no == 0 {
+                file_name_path.clone()
             } else {
-                bytes
+                format!("{file_name_path}.copy")
             };
-            let result = info_archive_new_load(&data);
-            if result.is_ok() {
-                return result;
-            }
-            last_err = Some(result.err().unwrap());
-        } else {
-            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err_no == 2 {
-                last_err = Some(Error::throw(
-                    error_type("file-missing"),
-                    format!("unable to open missing file '{}' for read", *path),
-                ));
-            } else {
-                last_err = Some(Error::throw(
-                    error_type("file-open"),
-                    format!("unable to open file '{}' for read", *path),
-                ));
-            }
-        }
-    }
 
-    let err_msg = if last_err.is_some() {
-        last_err.unwrap().message().to_string()
-    } else {
-        "unable to load info file".to_string()
-    };
+            // Attempt to load the file.
+            let bytes = std::fs::read(&path).map_err(|error| {
+                let err_no = error.raw_os_error().unwrap_or(0);
+                if err_no == 2 {
+                    Error::throw(
+                        error_type("file-missing"),
+                        format!("unable to open missing file '{path}' for read"),
+                    )
+                } else {
+                    Error::throw(
+                        error_type("file-open"),
+                        format!("unable to open file '{path}' for read"),
+                    )
+                }
+            })?;
 
-    let msg = format!(
-        "unable to load info file '{0}' or '{0}.copy':\n{1}\n\
-HINT: archive.info cannot be opened but is required to push/get WAL segments.\n\
+            let data = match cipher_pass {
+                Some(pass) => info_decrypt_file(&bytes, pass)?,
+                None => bytes,
+            };
+
+            result = Some(info_archive_new_load(&data)?);
+            Ok(true)
+        },
+    )
+    .map_err(|err| {
+        Error::throw(
+            err.error_type(),
+            format!(
+                "{}\nHINT: archive.info cannot be opened but is required to push/get WAL segments.\n\
 HINT: is archive_command configured correctly in postgresql.conf?\n\
 HINT: has a stanza-create been performed?\n\
 HINT: use --no-archive-check to disable archive checks during backup if you have an alternate archiving scheme.",
-        file_name, err_msg
-    );
+                err.message()
+            ),
+        )
+    })?;
 
-    Err(Error::throw(error_type("file-missing"), msg))
+    Ok(result.expect("info_load only returns Ok after a successful load"))
 }
 
 /// Save archive info through a storage writer, writing both `file` and `file.copy`.

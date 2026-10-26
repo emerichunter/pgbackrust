@@ -8,14 +8,13 @@
     clippy::if_same_then_else
 )]
 
-use crate_crypto::hash::{HASH_TYPE_MD5, HASH_TYPE_SHA1, HASH_TYPE_SHA256};
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, Result, error_type};
-use crate_types::json::{JsonRead, JsonWrite, json_to_var};
+use crate_types::String;
+use crate_types::json::{JsonRead, JsonWrite};
 use crate_types::key_value::KeyValue;
 use crate_types::string_list::StringList;
 use crate_types::variant::{Variant, var_dup, var_kv};
-use crate_types::{EncodingType, String, decode_to_bin};
 
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType};
 use super::{InfoSection, build_info_bytes, info_decrypt_file, parse_info_bytes};
@@ -599,94 +598,25 @@ pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
 /// Extract the dependent-file cipher from the `[cipher]` section.
 ///
 /// Format 5 stores one passphrase derived with SHA-1. Format 6 stores a map of key ids with their
-/// own digest and a `cipher-pass-current` pointer (info.c:221-279). A format-6 key that derives
-/// with SHA-1 was migrated from format 5 and stays as its text; any other format-6 key is 256
-/// random bits stored as base64 and decoded before key derivation (upstream 528a84366a15).
-/// A base64 decode failure is an error — falling back to the text would silently derive the wrong
-/// key.
+/// own digest and a `cipher-pass-current` pointer (info.c:221-279). The key selected is the one a
+/// dependent file with no key id in its header was encrypted with: the key with no id
+/// (`"0"`), falling back to the current key id and then to the single key when there is exactly
+/// one.
+///
+/// A format-6 key that derives with SHA-1 was migrated from format 5 and stays as its text. For
+/// any other digest both schemes this checkout must read are accepted: a key that decodes to
+/// exactly 32 (256-bit) bytes is the v2.61 raw-key scheme and the decoded bytes are the pass,
+/// while a key that decodes to anything else is the older text-pass scheme and the text is the
+/// pass. A base64 decode failure is an error — falling back to the text would silently derive the
+/// wrong key.
 pub fn info_cipher_spec_from_sections(
     sections: &[InfoSection],
     format: u32,
 ) -> Result<Option<CipherSpec>> {
-    let mut cipher_pass: Option<&String> = None;
-    let mut current_id: Option<String> = None;
+    let (cipher_spec_map, _) =
+        super::info::info_cipher_spec_map_from_sections(sections, format, CIPHER_TYPE_AES_256_CBC)?;
 
-    for section in sections {
-        if !section.name.bytes().eq(b"cipher") {
-            continue;
-        }
-        for (key, value) in &section.entries {
-            if key.bytes().eq(b"cipher-pass") {
-                cipher_pass = Some(value);
-            } else if key.bytes().eq(b"cipher-pass-current") {
-                let mut reader = JsonRead::new(value);
-                current_id = reader.read_str();
-            }
-        }
-    }
-
-    let value = match cipher_pass {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-
-    if format < 6 {
-        let mut reader = JsonRead::new(value);
-        let pass = match reader.read_str() {
-            Some(pass) => pass,
-            None => return Ok(None),
-        };
-        return Ok(CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, pass.bytes()).ok());
-    }
-
-    let value_var = match json_to_var(value) {
-        Some(var) => var,
-        None => return Ok(None),
-    };
-    let map = var_kv(&value_var);
-    let id = match current_id {
-        Some(id) => id,
-        None => match map.key_list().first() {
-            Some(key) => key.dup(),
-            None => return Ok(None),
-        },
-    };
-    let key_data_entry = match map.get_var(&id) {
-        Some(entry) => entry,
-        None => return Ok(None),
-    };
-    let key_data_value = match key_data_entry.as_ref() {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-    let key_data = var_kv(key_data_value);
-    let key = match key_data.get(&String::from_bytes(b"key")) {
-        Some(key) => key,
-        None => return Ok(None),
-    };
-    let digest_name = match key_data.get(&String::from_bytes(b"digest")) {
-        Some(digest) => digest,
-        None => return Ok(None),
-    };
-    let digest = match digest_name.log_text().as_str() {
-        "md5" => HASH_TYPE_MD5,
-        "sha1" => HASH_TYPE_SHA1,
-        "sha256" => HASH_TYPE_SHA256,
-        _ => return Ok(None),
-    };
-
-    // digest == hashTypeSha1 ? BUFSTR(key) : bufNewDecode(encodingBase64, key)
-    // (info.c, upstream 528a84366a15)
-    let pass: Vec<u8> = if digest == HASH_TYPE_SHA1 {
-        key.bytes().to_vec()
-    } else {
-        match decode_to_bin(EncodingType::Base64, key.bytes()) {
-            Ok(decoded) => decoded,
-            Err(err) => return Err(Error::throw(error_type("format"), err.message())),
-        }
-    };
-
-    Ok(CipherSpec::new(CIPHER_TYPE_AES_256_CBC, digest, &pass).ok())
+    Ok(super::info::info_cipher_spec_from_map(&cipher_spec_map))
 }
 
 /// Set the pg data. C equivalent: infoBackupPgSet
@@ -761,62 +691,65 @@ pub fn info_backup_data_to_log(data: &InfoBackupData) -> String {
 
 /// Load backup info from a file on disk, optionally decrypting with the given passphrase.
 /// C equivalent: infoBackupLoadFile
+///
+/// Tries `file_name` then `file_name.copy`. A failed attempt is recorded with its actual error
+/// type (so a wrong passphrase surfaces as CryptoError, never as a missing file) and the next
+/// attempt is tried; the aggregated error is rethrown with the same type when both fail.
 pub fn info_backup_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Result<InfoBackup> {
-    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
-    let mut last_err: Option<Error> = None;
+    let file_name_path = file_name.to_string();
+    let mut result: Option<InfoBackup> = None;
 
-    for i in 0..paths.len() {
-        let path = &paths[i];
-        if let Ok(bytes) = std::fs::read(path.clone()) {
-            let data = if let Some(pass) = cipher_pass {
-                match info_decrypt_file(&bytes, pass) {
-                    Ok(decrypted) => decrypted,
-                    Err(err) => {
-                        last_err = Some(Error::throw(
-                            error_type("crypto"),
-                            err.message().to_string(),
-                        ));
-                        continue;
-                    }
-                }
+    super::info::info_load(
+        &format!("unable to load info file '{file_name_path}' or '{file_name_path}.copy'"),
+        &mut |try_no| {
+            if try_no >= 2 {
+                return Ok(false);
+            }
+
+            // Construct filename based on try.
+            let path = if try_no == 0 {
+                file_name_path.clone()
             } else {
-                bytes
+                format!("{file_name_path}.copy")
             };
-            let result = info_backup_new_load(&data);
-            if result.is_ok() {
-                return result;
-            }
-            last_err = Some(result.err().unwrap());
-        } else {
-            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err_no == 2 {
-                last_err = Some(Error::throw(
-                    error_type("file-missing"),
-                    format!("unable to open missing file '{}' for read", *path),
-                ));
-            } else {
-                last_err = Some(Error::throw(
-                    error_type("file-open"),
-                    format!("unable to open file '{}' for read", *path),
-                ));
-            }
-        }
-    }
 
-    let err_msg = if last_err.is_some() {
-        last_err.unwrap().message().to_string()
-    } else {
-        "unable to load info file".to_string()
-    };
+            // Attempt to load the file.
+            let bytes = std::fs::read(&path).map_err(|error| {
+                let err_no = error.raw_os_error().unwrap_or(0);
+                if err_no == 2 {
+                    Error::throw(
+                        error_type("file-missing"),
+                        format!("unable to open missing file '{path}' for read"),
+                    )
+                } else {
+                    Error::throw(
+                        error_type("file-open"),
+                        format!("unable to open file '{path}' for read"),
+                    )
+                }
+            })?;
 
-    let msg = format!(
-        "unable to load info file '{0}' or '{0}.copy':\n{1}\n\
-HINT: backup.info cannot be opened and is required to perform a backup.\n\
+            let data = match cipher_pass {
+                Some(pass) => info_decrypt_file(&bytes, pass)?,
+                None => bytes,
+            };
+
+            result = Some(info_backup_new_load(&data)?);
+            Ok(true)
+        },
+    )
+    .map_err(|err| {
+        Error::throw(
+            err.error_type(),
+            format!(
+                "{}\nHINT: backup.info cannot be opened and is required to perform a backup.\n\
 HINT: has a stanza-create been performed?",
-        file_name, err_msg
-    );
+                err.message()
+            ),
+        )
+    })?;
 
-    Err(Error::throw(error_type("file-missing"), msg))
+    Ok(result.expect("info_load only returns Ok after a successful load"))
 }
 
 /// Load backup info and reconstruct it by cross-referencing manifests on disk.

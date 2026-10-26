@@ -44,13 +44,13 @@ use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
-use crate_error::{Error, Result, error_type};
+use crate_error::{Error, Result, error_instance_of, error_type};
 use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_cipher_spec_from_sections};
 use crate_info::manifest::{
     Manifest, ManifestFile, ManifestLink, manifest_load, manifest_path_pg, manifest_validate,
 };
 use crate_io::compress::CompressType;
-use crate_log::log_info;
+use crate_log::{log_info, log_warn};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
 use crate_types::Buffer;
 use crate_types::String as PgString;
@@ -100,6 +100,10 @@ pub fn cmd_restore() -> Result<()> {
     };
 
     let mut selected: Option<(usize, String, CipherSpec, String)> = None;
+    // The most recent backup.info load failure, so a wrong passphrase or a corrupt file is
+    // reported with its real error type instead of being swallowed into "no backup set found
+    // to restore" (round contract: a decryption failure must be loud).
+    let mut load_error: Option<crate_error::Error> = None;
 
     for repo_idx in repo_first..=repo_last {
         let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
@@ -108,9 +112,20 @@ pub fn cmd_restore() -> Result<()> {
         let pass = cipher_pass(&cipher);
 
         // A repository with no readable backup.info is skipped just as select.c.inc does, leaving
-        // the final "not valid"/"no backup set" error to the caller below.
-        let Ok(info) = info_backup_load_file(&info_path, pass) else {
-            continue;
+        // the final "not valid"/"no backup set" error to the caller below. The failure is logged
+        // with its real error type so a decryption error is never silent, mirroring the
+        // LOG_WARN_FMT in select.c.inc:104-108.
+        let info = match info_backup_load_file(&info_path, pass) {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = log_warn(
+                    "command/restore",
+                    "cmdRestore",
+                    &format!("repo{}: [{}] {}", repo_idx + 1, err.name(), err.message()),
+                );
+                load_error = Some(err);
+                continue;
+            }
         };
 
         let Some(label) = select_backup_label(&info, requested.as_deref()) else {
@@ -146,6 +161,14 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
     }
 
     let Some((repo_idx, repo_path, cipher, label)) = selected else {
+        // A load failure that is not a missing file is the real problem — a wrong passphrase
+        // must surface as the crypto error it is, never as "no backup set found to restore".
+        if let Some(err) = load_error {
+            if !error_instance_of(&err, error_type("file-missing")) {
+                return Err(err);
+            }
+        }
+
         return if let Some(requested) = requested {
             Err(Error::throw(
                 error_type("backup-set-invalid"),

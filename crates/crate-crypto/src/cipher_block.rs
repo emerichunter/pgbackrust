@@ -377,6 +377,20 @@ pub fn decrypt_one_shot(pass: &[u8], digest: u64, data: &[u8]) -> Result<Vec<u8>
     one_shot(&mut cipher, data)
 }
 
+/// Decrypt a whole buffer that begins with the salt instead of the magic.
+///
+/// This is the `cipherBlockHeaderNone` variant: the first eight bytes of `data` are the salt and
+/// everything after them is ciphertext. The repository format header takes the place of the magic
+/// (`PGBR<nnn><marker>`), so the salt still begins at offset 8 and the header itself is consumed
+/// by the caller before this is used.
+///
+/// # Errors
+/// CryptoError `cipher header missing` or `unable to flush`.
+pub fn decrypt_one_shot_raw(pass: &[u8], digest: u64, data: &[u8]) -> Result<Vec<u8>> {
+    let mut cipher = CipherBlock::new(CipherMode::Decrypt, pass, digest, CipherBlockHeader::None);
+    one_shot(&mut cipher, data)
+}
+
 fn one_shot(cipher: &mut CipherBlock, data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() + CIPHER_BLOCK_SIZE * 2);
     cipher.process(data, &mut out)?;

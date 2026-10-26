@@ -15,12 +15,12 @@
 //! - [`info_archive`] — `archive.info`: database history for WAL archiving
 //! - [`info_backup`] - `backup.info`: the list of backups with labels, types, sizes
 
+pub mod info;
 pub mod info_archive;
 pub mod info_backup;
 pub mod info_pg;
 pub mod manifest;
 
-use crate_crypto::cipher_block::decrypt_one_shot;
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_error::{Error, Result, error_type};
 use crate_storage::posix::PosixStorage;
@@ -312,17 +312,107 @@ pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String)
     result
 }
 
-/// Decrypt an info file that was written with format-5 block cipher (SHA-1 digest).
+/// Decrypt an info file, detecting the repository format from the bytes themselves.
 ///
-/// Format 5 encrypted files start with `Salted__` + salt, then AES-256-CBC ciphertext.
-/// This is the same format that `openssl enc -d -aes-256-cbc` reads.
+/// One of two layouts is accepted, and which one decides the digest the key derives with:
+///
+/// - **Format 5** — the file begins with `Salted__` (the cipher magic) and the key derives with
+///   SHA-1. This is the same format `openssl enc -d -aes-256-cbc` reads.
+/// - **Format >= 6** — the file begins with `PGBR<nnn><marker>`: the plaintext cipher format
+///   header from `src/common/format/cipherBlockFormat.c`. The header replaces the magic (both are
+///   exactly the same 8 bytes), so the salt still starts at offset 8 and everything behind the
+///   header is encrypted raw. The digest follows the format: SHA-256 at format 6.
+///
+/// The header is parsed by [`cipher_block_format_header_read`], which validates the format digits,
+/// rejects formats this version cannot read, and validates the marker.
 ///
 /// # Errors
-/// CryptoError `cipher header invalid` when the data does not begin with `Salted__`,
-/// or `unable to flush` when the passphrase is wrong (padding check fails).
+/// - `CryptoError` `cipher header missing` when the data is too short to hold a header, `cipher
+///   header invalid` when the first bytes are neither the magic nor a format header, or `unable to
+///   flush` when the passphrase is wrong (the padding check fails).
+/// - `FormatError` `invalid cipher header` when the header digits or marker are invalid, or when
+///   the header names a format this version cannot read.
 pub fn info_decrypt_file(data: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
-    decrypt_one_shot(passphrase, HASH_TYPE_SHA1, data)
-        .map_err(|err| Error::throw(error_type("crypto"), err.message()))
+    use crate_crypto::cipher_block::{CIPHER_BLOCK_MAGIC, decrypt_one_shot, decrypt_one_shot_raw};
+    use crate_crypto::hash::HASH_TYPE_SHA1;
+    use crate_format::cipher_block_format::{
+        CIPHER_BLOCK_FORMAT_HEADER_SIZE, CIPHER_BLOCK_FORMAT_MAGIC, CIPHER_BLOCK_FORMAT_MAGIC_SIZE,
+        CIPHER_BLOCK_FORMAT_MARKER_KEY, cipher_block_format_header_read,
+    };
+    use crate_format::format::repo_format_digest;
+
+    let crypto_error = |message: &str| Error::throw(error_type("crypto"), message.to_string());
+
+    // A file too short to hold a header cannot have one (cipherBlockFormat.c:265-267).
+    if data.len() < CIPHER_BLOCK_FORMAT_HEADER_SIZE {
+        return Err(crypto_error("cipher header missing"));
+    }
+
+    let header = &data[..CIPHER_BLOCK_FORMAT_HEADER_SIZE];
+
+    // A file that begins with the magic was written at format 5, the only format there was before
+    // the header (cipherBlockFormat.c:31-33). It derives with SHA-1 like every repository did then.
+    if header == CIPHER_BLOCK_MAGIC {
+        return decrypt_one_shot(passphrase, HASH_TYPE_SHA1, data).map_err(|err| {
+            crypto_error(&format!(
+                "{}\nHINT: is or was the repo encrypted?",
+                err.message()
+            ))
+        });
+    }
+
+    // Format >= 6 writes the header in place of the magic and encrypts the content behind it raw,
+    // so the header is consumed here and the salt follows it at the same offset as always.
+    if header[..CIPHER_BLOCK_FORMAT_MAGIC_SIZE] == *CIPHER_BLOCK_FORMAT_MAGIC {
+        let header_fixed: [u8; CIPHER_BLOCK_FORMAT_HEADER_SIZE] = header
+            .try_into()
+            .expect("header is exactly CIPHER_BLOCK_FORMAT_HEADER_SIZE bytes");
+        let format = cipher_block_format_header_read(&header_fixed)?;
+
+        // A key id in the header means the file was encrypted with a key stored in the info file's
+        // `[cipher]` map rather than the default key. This entry point has only the one passphrase,
+        // so the lookup fails exactly like cipherSpecMapGet against a map without the id
+        // (cipherBlockFormat.c:157-171). Info files themselves never carry a key id.
+        if header[CIPHER_BLOCK_FORMAT_HEADER_SIZE - 1] == CIPHER_BLOCK_FORMAT_MARKER_KEY {
+            let key_size = data[CIPHER_BLOCK_FORMAT_HEADER_SIZE] as usize;
+
+            // Marker indicates a key id but the length is zero (cipherBlockFormat.c:239-240).
+            if key_size == 0 {
+                return Err(Error::throw(error_type("format"), "invalid cipher header"));
+            }
+
+            // A file too short to hold the key id cannot have one (cipherBlockFormat.c:265-267).
+            if data.len() < CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1 + key_size {
+                return Err(crypto_error("cipher header missing"));
+            }
+
+            let key_id = String::from_bytes(
+                &data[CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1
+                    ..CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1 + key_size],
+            );
+
+            return Err(Error::throw(
+                error_type("crypto"),
+                format!("unable to find cipher key '{}'", key_id.log_text()),
+            ));
+        }
+
+        return decrypt_one_shot_raw(
+            passphrase,
+            repo_format_digest(format),
+            &data[CIPHER_BLOCK_FORMAT_HEADER_SIZE..],
+        )
+        .map_err(|err| {
+            crypto_error(&format!(
+                "{}\nHINT: is or was the repo encrypted?",
+                err.message()
+            ))
+        });
+    }
+
+    // Else the bytes must be the magic, since that is all a file with no header can begin with
+    // (cipherBlockFormat.c:132-133).
+    Err(crypto_error("cipher header invalid"))
 }
 
 /// Write an info file and its `.copy` companion through the storage writer.

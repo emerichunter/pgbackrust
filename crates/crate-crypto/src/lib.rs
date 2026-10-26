@@ -29,7 +29,7 @@ pub mod xxhash;
 pub use cipher_block::{
     CIPHER_BLOCK_MAGIC, CIPHER_BLOCK_MAGIC_SIZE, CipherBlock, CipherBlockHeader, CipherMode,
     PKCS5_SALT_LEN, cipher_block_filter_group_add, cipher_block_new_pack, decrypt_one_shot,
-    encrypt_one_shot, encrypt_one_shot_with_salt,
+    decrypt_one_shot_raw, encrypt_one_shot, encrypt_one_shot_with_salt,
 };
 pub use hash::{
     CryptoHash, HASH_TYPE_MD5, HASH_TYPE_MD5_SIZE, HASH_TYPE_SHA1, HASH_TYPE_SHA1_SIZE,
