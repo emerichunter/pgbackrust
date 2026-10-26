@@ -1,46 +1,258 @@
 {
-  "mapping": [
-    {"pattern": "src/command/stanza/", "crate": "crate-stanza", "status": "pending"},
-    {"pattern": "src/command/backup/", "crate": "crate-backup", "status": "pending"},
-    {"pattern": "src/command/restore/", "crate": "crate-restore", "status": "pending"},
-    {"pattern": "src/command/archive/", "crate": "crate-archive", "status": "pending"},
-    {"pattern": "src/command/expire/", "crate": "crate-expire", "status": "pending"},
-    {"pattern": "src/command/info/", "crate": "crate-info", "status": "pending"},
-    {"pattern": "src/command/verify/", "crate": "crate-verify", "status": "pending"},
-    {"pattern": "src/command/check/", "crate": "crate-check", "status": "pending"},
-    {"pattern": "src/command/annotate/", "crate": "crate-annotate", "status": "pending"},
-    {"pattern": "src/command/manifest/", "crate": "crate-manifest", "status": "pending"},
-    {"pattern": "src/command/repo/", "crate": "crate-repo", "status": "pending"},
-    {"pattern": "src/command/server/", "crate": "crate-server", "status": "pending"},
-    {"pattern": "src/command/control/", "crate": "crate-control", "status": "pending"},
-    {"pattern": "src/command/help/", "crate": "crate-help", "status": "pending"},
-    {"pattern": "src/command/local/", "crate": "crate-command-core", "status": "pending"},
-    {"pattern": "src/command/remote/", "crate": "crate-command-core", "status": "pending"},
-    {"pattern": "src/protocol/", "crate": "crate-protocol", "status": "pending"},
-    {"pattern": "src/storage/posix/", "crate": "crate-storage-posix", "status": "pending"},
-    {"pattern": "src/storage/remote/", "crate": "crate-storage-remote", "status": "pending"},
-    {"pattern": "src/storage/s3/", "crate": "crate-storage-s3", "status": "pending"},
-    {"pattern": "src/storage/gcs/", "crate": "crate-storage-gcs", "status": "pending"},
-    {"pattern": "src/storage/azure/", "crate": "crate-storage-azure", "status": "pending"},
-    {"pattern": "src/storage/sftp/", "crate": "crate-storage-sftp", "status": "pending"},
-    {"pattern": "src/storage/cifs/", "crate": "crate-storage-cifs", "status": "pending"},
-    {"pattern": "src/storage/", "crate": "crate-storage", "status": "pending"},
-    {"pattern": "build/config.yaml", "crate": "crate-config", "status": "ported"},
-    {"pattern": "src/config/", "crate": "crate-config", "status": "ported"},
-    {"pattern": "build/error.yaml", "crate": "crate-error", "status": "pending"},
-    {"pattern": "src/common/error/", "crate": "crate-error", "status": "pending"},
-    {"pattern": "src/common/type/", "crate": "crate-types", "status": "pending"},
-    {"pattern": "src/common/io/", "crate": "crate-io", "status": "pending"},
-    {"pattern": "src/common/compress/", "crate": "crate-io", "status": "pending"},
-    {"pattern": "src/common/crypto/", "crate": "crate-crypto", "status": "pending"},
-    {"pattern": "src/common/format/", "crate": "crate-crypto", "status": "pending"},
-    {"pattern": "src/common/", "crate": "crate-common", "status": "pending"},
-    {"pattern": "src/info/", "crate": "crate-info", "status": "pending"},
-    {"pattern": "src/db/", "crate": "crate-postgres", "status": "pending"},
-    {"pattern": "src/postgres/", "crate": "crate-postgres", "status": "pending"},
-    {"pattern": "test/fuzz/", "crate": "crate-fuzz", "status": "pending"},
-    {"pattern": "test/src/module/", "crate": "crate-tests", "status": "pending"}
-  ],
-  "security_patterns": ["crypto", "cipher", "protocol", "permission", "tls", "ssh", "lock", "walfile"],
-  "ignored_paths": ["^doc/", "^src/build/", "\\.md$", "^meson\\.", "^README", "^LICENSE", "^CONTRIBUTING"]
+ "mapping": [
+  {
+   "pattern": "src/command/info/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/stanza/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/backup/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/restore/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/help/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/local/",
+   "crate": "crate-command",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/command/remote/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/archive/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/expire/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/verify/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/check/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/annotate/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/manifest/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/repo/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/server/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/command/control/",
+   "crate": "crate-command",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/posix/",
+   "crate": "crate-storage",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/storage/s3/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/gcs/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/azure/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/sftp/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/cifs/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/remote/",
+   "crate": "crate-storage",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/storage/",
+   "crate": "crate-storage",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/type/",
+   "crate": "crate-types",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/io/",
+   "crate": "crate-io",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/compress/",
+   "crate": "crate-io",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/crypto/",
+   "crate": "crate-crypto",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/error/",
+   "crate": "crate-error",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/log/",
+   "crate": "crate-log",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/format/",
+   "crate": "crate-format",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/pack/",
+   "crate": "crate-pack",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/regExp/",
+   "crate": "crate-types",
+   "status": "pending"
+  },
+  {
+   "pattern": "src/common/encode.c",
+   "crate": "crate-types",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/string.c",
+   "crate": "crate-types",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/time.c",
+   "crate": "crate-system",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/exec.c",
+   "crate": "crate-system",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/",
+   "crate": "crate-common",
+   "status": "pending",
+   "planned": true
+  },
+  {
+   "pattern": "src/info/",
+   "crate": "crate-info",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/config/",
+   "crate": "crate-config",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/postgres/",
+   "crate": "crate-postgres",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/db/",
+   "crate": "crate-postgres",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/protocol/",
+   "crate": "crate-protocol",
+   "status": "pending",
+   "planned": true
+  },
+  {
+   "pattern": "build/config.yaml",
+   "crate": "crate-config",
+   "status": "ported"
+  },
+  {
+   "pattern": "test/src/module/",
+   "crate": "crate-tests",
+   "status": "pending",
+   "planned": true
+  },
+  {
+   "pattern": "test/fuzz/",
+   "crate": "crate-tests",
+   "status": "pending",
+   "planned": true
+  }
+ ],
+ "security_patterns": [
+  "crypto",
+  "cipher",
+  "protocol",
+  "permission",
+  "tls",
+  "ssh",
+  "lock",
+  "walfile"
+ ],
+ "ignored_paths": [
+  "^doc/",
+  "^src/build/",
+  "\\.md$",
+  "^meson\\.",
+  "^README",
+  "^LICENSE",
+  "^CONTRIBUTING"
+ ],
+ "_note": "Order matters: the classifier takes the first pattern that prefixes the path. Every crate must exist under crates/ unless planned=true, which scripts/upstream-sync.sh enforces."
 }

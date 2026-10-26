@@ -58,6 +58,25 @@ import json, subprocess, sys, os
 upstream, last, tip, modules_path, report_path = sys.argv[1:6]
 mod = json.load(open(modules_path))
 mapping = mod["mapping"]
+
+# A mapping that points at a crate which does not exist classifies every change under it as
+# PENDING, silently. That is how 38 of 40 patterns rotted. Refuse to classify instead.
+crate_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(modules_path))), "crates")
+existing = set(os.listdir(crate_root)) if os.path.isdir(crate_root) else set()
+broken = [m for m in mapping if m["crate"] not in existing and not m.get("planned")]
+if broken:
+    for m in broken:
+        print(f"MAPPING ERROR: {m['pattern']} -> {m['crate']} (no such crate, and not planned)",
+              file=sys.stderr)
+    print(f"{len(broken)} broken mapping entr(y/ies); classification aborted", file=sys.stderr)
+    sys.exit(3)
+
+def matched(f):
+    """First entry whose pattern prefixes the path. Order is specific-first by convention."""
+    for m in mapping:
+        if f.startswith(m["pattern"]):
+            return m
+    return None
 security_pat = mod.get("security_patterns", [])
 ignored_pat = mod.get("ignored_paths", [])
 import re
@@ -69,14 +88,15 @@ def classify(files):
         if any(r.search(f) for r in ignored_re):
             continue
         sec = any(p in f.lower() for p in security_pat)
-        crates = [m["crate"] for m in mapping if f.startswith(m["pattern"])]
-        if not crates and not sec:
+        hit = matched(f)
+        if not hit and not sec:
             continue
         if sec and best[0] != "SECURITY":
-            best = ("SECURITY", crates[0] if crates else None)
-        elif best[0] in ("INFRA",) and crates:
-            status = "PORTED" if any(m["crate"] == crates[0] and m["status"] == "ported" for m in mapping) else "PENDING"
-            best = (status, crates[0])
+            best = ("SECURITY", hit["crate"] if hit else None)
+        elif best[0] in ("INFRA",) and hit:
+            # The matched entry decides, not any entry that happens to share the crate name.
+            status = "PORTED" if hit["status"] == "ported" else "PENDING"
+            best = (status, hit["crate"])
     return best
 
 if not last:
