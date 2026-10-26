@@ -145,3 +145,29 @@ classification runs.
 ### Classification note (2026-10-26 — tooling, needs user approval to fix)
 
 The daily classifier reported PORTED: 0 for this batch. Three of the four PENDING commits touch ported crates. Cause: `.upstream/modules.json` statuses are stale (crate-info, crate-types, crate-io, crate-error, crate-crypto, crate-storage, crate-postgres all still say `pending` despite being ported in the ledger), and the command paths map to crate names that do not exist (`crate-backup`, `crate-restore`, `crate-stanza`), because backup/restore/stanza-create landed inside crate-command. Net effect: any change to a ported command, info file, type, IO, crypto or storage module is silently filed as PENDING and never surfaces a port plan. Fix is data-only: refresh the `status` fields and point the command patterns at `crate-command`. Not applied without approval.
+
+### Format 6 repository read (verified 2026-10-26, `1d6db10`)
+
+Format 6 changes three things at once, and only one of them was in the sync report:
+
+1. **Cipher header.** Encrypted files begin with `PGBR<nnn><marker>` instead of `Salted__` — the
+   header replaces the magic at the same 8 bytes, so the salt still starts at offset 8. Marker `_`
+   means the file uses the current key, `K` means a length byte and a key id follow.
+2. **Digest.** Format 6 derives with SHA-256; format 5 stays SHA-1. Proven by decrypting a real
+   repository's info file both ways: `-md sha256` yields `[backrest] backrest-format=6`, `-md sha1`
+   yields noise.
+3. **Subkeys** are 256 random bits stored as base64 and decoded before derivation (round 19).
+
+Verified against a repository written by pgBackRest 2.61-devel (`--repo1-format=6`, aes-256-cbc),
+not a synthetic fixture:
+
+- `info --output=json` is **byte-identical** to the devel binary's (`cmp`, no diff).
+- `restore --type=none` produces **1,294 entries, zero differences** (`diff -r --no-dereference`)
+  against the devel binary's restore of the same repository.
+- A wrong passphrase reports status code 99 and "other", as upstream does. The message text differs
+  (ours reports the padding failure, upstream reports the parse error the garbage decrypts into);
+  both are loud, neither degrades to `missing stanza data`. That degradation was a real bug fixed
+  in the same commit.
+
+Unencrypted format 6 already worked and still does. We do not write format 6: upstream reads
+format 5 indefinitely, and writing a development format would invite a rewrite at release.
