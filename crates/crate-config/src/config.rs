@@ -716,17 +716,36 @@ pub fn cfg_option_idx_set(
 
 // ──── Cipher spec ────────────────────────────────────────────────────
 
+/// Main (repository) cipher spec for a repo, mirroring `cfgCipherSpecMainIdx()`
+/// (config.c:1094-1128).
+///
+/// One spec per repo: each repo has its own cipher type and passphrase, so the spec is built on
+/// demand from `repo[N]-cipher-type` and `repo[N]-cipher-pass` and never shared. The digest is
+/// unset (`0`) because the format of the file this pass opens determines it — exactly what the C
+/// code does (the comment at config.c:1120).
+///
+/// # Panics
+/// When `repo_idx` is outside the repo group, or the cipher type is not `none` but no passphrase
+/// is configured (the config `depend` enforces this before `cfg_init` returns).
 #[must_use]
-pub fn cfg_cipher_spec_main_idx(_repo_idx: usize) -> Option<CipherSpec> {
-    None
-}
+pub fn cfg_cipher_spec_main_idx(repo_idx: usize) -> crate_crypto::CipherSpec {
+    assert!(
+        repo_idx < cfg_option_group_idx_total(ConfigOptionGroup::Repo),
+        "assertion 'repoIdx < cfgOptionGroupIdxTotal(cfgOptGrpRepo)' failed"
+    );
 
-/// Placeholder for CipherSpec.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct CipherSpec {
-    pub cipher_type: u64,
-    pub pass: Option<String>,
+    let cipher_type = cfg_option_idx_str_id(ConfigOption::RepoCipherType, repo_idx);
+
+    // No cipher type means the none spec, which encrypts nothing.
+    if cipher_type == crate_crypto::CIPHER_TYPE_NONE {
+        return crate_crypto::CipherSpec::none();
+    }
+
+    let pass = cfg_option_idx_str(ConfigOption::RepoCipherPass, repo_idx);
+
+    // The digest is deliberately unset: the format of the file this pass opens determines it.
+    crate_crypto::CipherSpec::new(cipher_type, 0, pass.as_bytes())
+        .unwrap_or_else(|err| panic!("cfgCipherSpecMainIdx: {}", err.message()))
 }
 
 // ──── Tests ──────────────────────────────────────────────────────────

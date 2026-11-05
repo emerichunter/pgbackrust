@@ -10,6 +10,7 @@
 use crate_crypto::cipher_block::{CipherBlockHeader, decrypt_one_shot, encrypt_one_shot};
 use crate_crypto::hash::{HASH_TYPE_SHA1, HASH_TYPE_SHA256};
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_5};
+use crate_info::info::info_cipher_spec_from_map;
 use crate_info::info_archive::InfoArchive;
 use crate_info::info_archive::{
     info_archive_cipher_rotate, info_archive_format_set, info_archive_id_history_match,
@@ -253,7 +254,12 @@ fn test_info_pg_data_to_log() {
 
 #[test]
 fn test_archive_info_new_save_roundtrip() {
-    let ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let ar = InfoArchive::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        REPOSITORY_FORMAT_5,
+        None,
+    );
     assert_eq!(ar.data_total(), 1);
     assert_eq!(ar.archive_id().bytes(), b"9.6-1");
 
@@ -292,7 +298,12 @@ fn test_info_archive_new_load() {
 
 #[test]
 fn test_info_archive_pg_set() {
-    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let mut ar = InfoArchive::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        REPOSITORY_FORMAT_5,
+        None,
+    );
     info_archive_pg_set(&mut ar, PG_VERSION_10, 6626363367545678089);
     assert_eq!(ar.info_pg.data_total(), 2);
     assert_eq!(ar.info_pg.current_data_id(), 2);
@@ -303,7 +314,12 @@ fn test_info_archive_pg_set() {
 
 #[test]
 fn test_info_archive_format_set() {
-    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let mut ar = InfoArchive::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        REPOSITORY_FORMAT_5,
+        None,
+    );
     assert_eq!(ar.format, REPOSITORY_FORMAT_5);
     info_archive_format_set(&mut ar, 6);
     assert_eq!(ar.format, 6);
@@ -311,11 +327,35 @@ fn test_info_archive_format_set() {
 
 #[test]
 fn test_info_archive_cipher_rotate() {
-    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
-    let cipher_spec =
-        crate_crypto::CipherSpec::new(crate_crypto::CIPHER_TYPE_NONE, 0, &[]).unwrap();
+    // Rotate at format 6: the first rotation adds key id "1", makes it current and sets the
+    // rotation time (infoArchiveCipherRotate, infoArchive.c:115-141).
+    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, 6, None);
+    let cipher_spec = crate_crypto::CipherSpec::new(
+        crate_crypto::CIPHER_TYPE_AES_256_CBC,
+        HASH_TYPE_SHA256,
+        b"subpass",
+    )
+    .unwrap();
     info_archive_cipher_rotate(&mut ar, &cipher_spec, 1700000000);
-    assert_eq!(ar.cipher_rotate_time(), 0);
+
+    assert_eq!(ar.cipher_spec_map.id_current().unwrap(), "1");
+    assert_eq!(ar.cipher_spec_map.len(), 1);
+    let stored = ar.cipher_spec_map.get("1").expect("key 1 must exist");
+    assert_eq!(stored.pass(), b"subpass");
+    assert_eq!(stored.digest(), HASH_TYPE_SHA256);
+    assert_eq!(ar.cipher_rotate_time(), 1700000000);
+
+    // A second rotation follows to id "2".
+    let cipher_spec2 = crate_crypto::CipherSpec::new(
+        crate_crypto::CIPHER_TYPE_AES_256_CBC,
+        HASH_TYPE_SHA256,
+        b"subpass2",
+    )
+    .unwrap();
+    info_archive_cipher_rotate(&mut ar, &cipher_spec2, 1700000100);
+    assert_eq!(ar.cipher_spec_map.id_current().unwrap(), "2");
+    assert_eq!(ar.cipher_spec_map.len(), 2);
+    assert_eq!(ar.cipher_rotate_time(), 1700000100);
 }
 
 #[test]
@@ -347,8 +387,13 @@ fn test_info_archive_load_file() {
     let _ = std::fs::create_dir_all(tmp_dir);
     let file_path = format!("{}/archive.info", tmp_dir);
 
-    let ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
-    let save_result = info_archive_save_file(&ar, &file_path);
+    let ar = InfoArchive::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        REPOSITORY_FORMAT_5,
+        None,
+    );
+    let save_result = info_archive_save_file(&ar, &file_path, &crate_crypto::CipherSpec::none());
     assert!(save_result.is_ok());
 
     let load_result = info_archive_load_file(&file_path, None);
@@ -376,6 +421,7 @@ fn test_backup_info_create() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     assert_eq!(ib.pg_data_total(), 1);
     assert_eq!(ib.backup_data_total(), 0);
@@ -397,6 +443,7 @@ fn test_backup_info_save_load_new() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let bytes = ib.save_to_bytes();
     assert!(find_byte(bytes.bytes(), b'[') >= 0);
@@ -554,6 +601,7 @@ fn test_info_backup_pg_set() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     assert_eq!(ib.pg_data_total(), 1);
     info_backup_pg_set(&mut ib, PG_VERSION_10, 6626363367545678089, 202201001);
@@ -569,6 +617,7 @@ fn test_info_backup_format_set() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     assert_eq!(ib.format, REPOSITORY_FORMAT_5);
     info_backup_format_set(&mut ib, 6);
@@ -583,6 +632,7 @@ fn test_info_backup_data_add() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b1 = make_test_backup_data("20240101-000001F", None, 1000, BackupType::Full);
     info_backup_data_add(&mut ib, &b1);
@@ -603,6 +653,7 @@ fn test_info_backup_data_annotation_set() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b = make_test_backup_data("20240101-000001F", None, 1000, BackupType::Full);
     info_backup_data_add(&mut ib, &b);
@@ -622,6 +673,7 @@ fn test_info_backup_data_delete() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b1 = make_test_backup_data("label1", None, 100, BackupType::Full);
     info_backup_data_add(&mut ib, &b1);
@@ -638,6 +690,7 @@ fn test_info_backup_data_dependent_list() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b1 = make_test_backup_data("full1", None, 100, BackupType::Full);
     let b2 = make_test_backup_data("incr1", Some("full1"), 200, BackupType::Incr);
@@ -656,6 +709,7 @@ fn test_info_backup_data_label_list() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b1 = make_test_backup_data("labelA", None, 100, BackupType::Full);
     let b2 = make_test_backup_data("labelB", None, 200, BackupType::Full);
@@ -688,8 +742,9 @@ fn test_info_backup_save_load_file() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
-    let save_result = info_backup_save_file(&mut ib, &file_path);
+    let save_result = info_backup_save_file(&mut ib, &file_path, &crate_crypto::CipherSpec::none());
     assert!(save_result.is_ok());
 
     let load_result = info_backup_load_file(&file_path, None);
@@ -778,6 +833,7 @@ fn test_backup_round_trip_full() {
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
+        None,
     );
     let b = InfoBackupData {
         backup_label: s("test-backup"),
@@ -830,7 +886,12 @@ fn test_backup_round_trip_full() {
 
 #[test]
 fn test_archive_round_trip_full() {
-    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, REPOSITORY_FORMAT_5);
+    let mut ar = InfoArchive::new(
+        PG_VERSION_96,
+        6569239123849665679,
+        REPOSITORY_FORMAT_5,
+        None,
+    );
     info_archive_pg_set(&mut ar, PG_VERSION_10, 6626363367545678089);
 
     let bytes = ar.save_to_bytes();
@@ -925,8 +986,7 @@ fn format_6_key_is_base64_decoded_before_derivation() {
     ]);
 
     let ib = InfoBackup::load_from_bytes(bytes.bytes()).expect("format-6 info must load");
-    let cipher_spec = ib
-        .cipher_spec
+    let cipher_spec = info_cipher_spec_from_map(&ib.cipher_spec_map)
         .expect("format-6 cipher spec must be present");
     assert_eq!(cipher_spec.digest(), HASH_TYPE_SHA256);
     assert_eq!(cipher_spec.pass(), key_bytes.as_slice());
@@ -961,8 +1021,7 @@ fn format_6_sha1_key_stays_text() {
     ]);
 
     let ib = InfoBackup::load_from_bytes(bytes.bytes()).expect("format-6 info must load");
-    let cipher_spec = ib
-        .cipher_spec
+    let cipher_spec = info_cipher_spec_from_map(&ib.cipher_spec_map)
         .expect("format-6 cipher spec must be present");
     assert_eq!(cipher_spec.digest(), HASH_TYPE_SHA1);
     assert_eq!(cipher_spec.pass(), pass_text.as_bytes());

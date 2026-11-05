@@ -21,8 +21,14 @@ pub mod info_backup;
 pub mod info_pg;
 pub mod manifest;
 
+use crate_crypto::cipher_block::{CipherBlockHeader, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
+use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
+use crate_format::cipher_block_format::{
+    CIPHER_BLOCK_FORMAT_HEADER_SIZE, CIPHER_BLOCK_FORMAT_MAGIC, CIPHER_BLOCK_FORMAT_MARKER_NONE,
+};
+use crate_format::format::{REPOSITORY_FORMAT_6, repo_format_digest};
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::write_options_default;
 use crate_types::String;
@@ -31,6 +37,50 @@ pub const INFO_SECTION_BACKREST: &[u8] = b"backrest";
 pub const INFO_KEY_FORMAT: &[u8] = b"backrest-format";
 pub const INFO_KEY_VERSION: &[u8] = b"backrest-version";
 pub const INFO_KEY_CHECKSUM: &[u8] = b"backrest-checksum";
+
+/// Encrypt an info file body for storage, mirroring the cipher block filter chain in
+/// `infoArchiveSaveFile()`/`infoBackupSaveFile()` (infoArchive.c:370-381).
+///
+/// At format 5 the output is `Salted__||salt||ciphertext` using SHA-1 (the historic default).
+/// At format >= 6 the output is `PGBR<nnn>_||salt||ciphertext` using the format's digest, with
+/// the cipher header replacing the magic so a reader can detect the format before decrypting.
+///
+/// When `cipher_spec` has `type == none` the plaintext is returned unchanged.
+///
+/// # Errors
+/// CryptoError from the cipher when encrypting.
+pub fn info_file_encrypt(data: &[u8], cipher_spec: &CipherSpec, format: u32) -> Result<Vec<u8>> {
+    if cipher_spec.cipher_type() == CIPHER_TYPE_NONE {
+        return Ok(data.to_vec());
+    }
+
+    let digest = if cipher_spec.digest() != 0 {
+        cipher_spec.digest()
+    } else {
+        repo_format_digest(format)
+    };
+
+    if format >= REPOSITORY_FORMAT_6 {
+        // Encrypt raw (salt only, no magic): the format header takes the place of the magic.
+        let salt_content =
+            encrypt_one_shot(cipher_spec.pass(), digest, CipherBlockHeader::None, data)?;
+
+        // Build the format header: PGBR<nnn>_ with the no-key-id marker.
+        let format_str = format!("{:03}", format % 1000);
+        let mut header = Vec::with_capacity(CIPHER_BLOCK_FORMAT_HEADER_SIZE);
+        header.extend_from_slice(CIPHER_BLOCK_FORMAT_MAGIC);
+        header.extend_from_slice(format_str.as_bytes());
+        header.push(CIPHER_BLOCK_FORMAT_MARKER_NONE);
+
+        let mut result = Vec::with_capacity(CIPHER_BLOCK_FORMAT_HEADER_SIZE + salt_content.len());
+        result.extend_from_slice(&header);
+        result.extend_from_slice(&salt_content);
+        Ok(result)
+    } else {
+        // Format 5: use the SSL magic (Salted__ + salt + ciphertext).
+        encrypt_one_shot(cipher_spec.pass(), digest, CipherBlockHeader::Magic, data)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct InfoSection {
@@ -418,23 +468,33 @@ pub fn info_decrypt_file(data: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
 /// Write an info file and its `.copy` companion through the storage writer.
 ///
 /// This is the production path used by commands that create repository artifacts. It mirrors
-/// `infoArchiveSaveFile()`/`infoBackupSaveFile()`: the same bytes are written twice, once to the
-/// file and once to `file.copy`, through a storage write that is atomic, fsyncs the file and the
-/// directory, and uses the repository file/path modes.
+/// `infoArchiveSaveFile()`/`infoBackupSaveFile()`: the same encrypted bytes are written twice,
+/// once to the file and once to `file.copy`, through a storage write that is atomic, fsyncs the
+/// file and the directory, and uses the repository file/path modes.
+///
+/// The plaintext `bytes` are encrypted here using `cipher_spec` and `format` so the same
+/// ciphertext (identical salt) goes to both destinations (infoArchive.c:375, upstream writes one
+/// buffer to both).
 ///
 /// # Errors
-/// Propagates any storage open/write/close error.
+/// Propagates any storage open/write/close error or a crypto error from the cipher.
 pub fn info_save_file_to_storage(
     storage: &PosixStorage,
     file_name: &str,
     bytes: &[u8],
+    cipher_spec: &CipherSpec,
+    format: u32,
 ) -> Result<()> {
+    // Encrypt once; the same ciphertext is written to the file and its copy so the salts match
+    // (infoArchive.c:373-380).
+    let encrypted = info_file_encrypt(bytes, cipher_spec, format)?;
+
     for path in [file_name.to_string(), format!("{file_name}.copy")] {
         let opts = write_options_default();
         let mut write = storage.new_write(&path, &opts);
         write.set_compression(None);
         write.open()?;
-        write.write(bytes)?;
+        write.write(&encrypted)?;
         write.close()?;
     }
     Ok(())

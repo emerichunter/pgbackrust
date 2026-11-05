@@ -205,7 +205,7 @@ fn backup_entry(
 }
 
 fn write_info(repo: &Path, full: &InfoBackupData, diff: &InfoBackupData) {
-    let mut info = InfoBackup::new(PG_VERSION, PG_SYSTEM_ID, PG_CATALOG_VERSION, 5);
+    let mut info = InfoBackup::new(PG_VERSION, PG_SYSTEM_ID, PG_CATALOG_VERSION, 5, None);
     info.data_add(full);
     info.data_add(diff);
     let bytes = info.save_to_bytes();

@@ -609,8 +609,18 @@ pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&st
                     json.key_z(item.id.as_bytes()).object_begin();
                     json.key_z(INFO_KEY_CIPHER_DIGEST)
                         .write_str(Some(&digest_name(item.cipher_spec.digest())));
-                    json.key_z(INFO_KEY_CIPHER_KEY)
-                        .write_z(Some(item.cipher_spec.pass()));
+
+                    // A key that derives with SHA-1 is from format 5 and is stored as its text.
+                    // Format 6 keys are stored as base64 and decoded to the bytes they derive with
+                    // (info.c:486-489, upstream 528a84366a15).
+                    let key_value = if item.cipher_spec.digest() == HASH_TYPE_SHA1 {
+                        item.cipher_spec.pass().to_vec()
+                    } else {
+                        crate_types::encode_to_str(EncodingType::Base64, item.cipher_spec.pass())
+                            .bytes()
+                            .to_vec()
+                    };
+                    json.key_z(INFO_KEY_CIPHER_KEY).write_z(Some(&key_value));
                     json.object_end();
                 }
 

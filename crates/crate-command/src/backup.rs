@@ -51,6 +51,7 @@ use crate_types::list::SortOrder;
 use crate_types::variant::{var_bool, var_uint_force};
 
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1, hash_one};
+use crate_crypto::spec::CipherSpec;
 use crate_system::time::epoch_to_parts;
 
 use crate::stanza::pg_control_from_path;
@@ -388,7 +389,7 @@ HINT: this may be a symptom of repository corruption!",
     if let Some(mut info) = archive {
         let path = format!("archive/{stanza}/{INFO_ARCHIVE}");
         info.format_set(info.format);
-        info_archive_save_to_storage(&info, &storage, &path)?;
+        info_archive_save_to_storage(&info, &storage, &path, &CipherSpec::none())?;
     }
 
     Ok(())
@@ -1285,7 +1286,7 @@ fn append_backup_info(
 
     info_backup.data_add(&entry);
     info_backup.format_set(manifest.format);
-    info_backup_save_to_storage(info_backup, storage, info_path)
+    info_backup_save_to_storage(info_backup, storage, info_path, &CipherSpec::none())
 }
 
 // ── WAL archive checking ────────────────────────────────────────────────

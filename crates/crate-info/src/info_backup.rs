@@ -10,6 +10,7 @@
 
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, Result, error_type};
+use crate_format::cipher_spec_map::{CipherSpecMap, cipher_spec_map_new};
 use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};
 use crate_types::key_value::KeyValue;
@@ -17,7 +18,7 @@ use crate_types::string_list::StringList;
 use crate_types::variant::{Variant, var_dup, var_kv};
 
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType};
-use super::{InfoSection, build_info_bytes, info_decrypt_file, parse_info_bytes};
+use super::{InfoSection, info_decrypt_file, parse_info_bytes};
 use crate_format::format::PROJECT_VERSION;
 
 // ── Backup type ──────────────────────────────────────────────────────────
@@ -124,12 +125,11 @@ pub struct InfoBackup {
     pub format: u32,
     pub backrest_version: String,
     pub updated: bool,
-    /// Cipher used for files that depend on this info file (the manifest and backup files).
-    ///
-    /// The info file itself is opened with the repository cipher pass; the `[cipher]` section
-    /// records the generated sub-passphrase that encrypted the manifest. `None` for an
-    /// unencrypted repository or an info file without a `[cipher]` section.
-    pub cipher_spec: Option<CipherSpec>,
+    /// Cipher keys for dependent files (manifests, backup data). Empty when unencrypted.
+    /// Mirrors the `Info.cipherSpecMap` upstream (info.rs, addendum 2026-11-05): a real map
+    /// keyed by id, not a flattened `Option<CipherSpec>`, so per-backup-set label keys can be
+    /// added later without restructuring.
+    pub cipher_spec_map: CipherSpecMap,
 }
 
 // ── INI key names ────────────────────────────────────────────────────────
@@ -169,7 +169,13 @@ const KEY_VERSION: &[u8] = b"backrest-version";
 // ── InfoBackup API ───────────────────────────────────────────────────────
 
 impl InfoBackup {
-    pub fn new(pg_version: u32, pg_system_id: u64, pg_catalog_version: u32, format: u32) -> Self {
+    pub fn new(
+        pg_version: u32,
+        pg_system_id: u64,
+        pg_catalog_version: u32,
+        format: u32,
+        cipher_spec: Option<&CipherSpec>,
+    ) -> Self {
         let mut info_pg = InfoPg::new();
         info_pg.set(
             pg_version,
@@ -177,13 +183,29 @@ impl InfoBackup {
             pg_catalog_version,
             InfoPgType::Backup,
         );
+
+        // Build the cipher spec map from the optional cipher spec, mirroring
+        // infoBackupNew → infoNew with cipherSpecSub → infoCipherSpecSet → map with default id.
+        let cipher_spec_map = match cipher_spec {
+            Some(spec) if spec.cipher_type() != crate_crypto::spec::CIPHER_TYPE_NONE => {
+                let mut map = cipher_spec_map_new();
+                crate_format::cipher_spec_map::cipher_spec_map_add(
+                    &mut map,
+                    crate_format::cipher_spec_map::CIPHER_SPEC_MAP_ID_DEFAULT,
+                    spec,
+                );
+                map
+            }
+            _ => cipher_spec_map_new(),
+        };
+
         Self {
             info_pg,
             backups: Vec::new(),
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
             updated: true,
-            cipher_spec: None,
+            cipher_spec_map,
         }
     }
 
@@ -195,7 +217,6 @@ impl InfoBackup {
         let mut sections: Vec<InfoSection> = Vec::new();
 
         // [backup:current] — upstream emits this section only when it has at least one backup.
-        // An empty stdout-style section with no entries is not written to the file.
         if !self.backups.is_empty() {
             let mut backup_entries: Vec<(String, String)> = Vec::new();
             for backup in &self.backups {
@@ -212,7 +233,35 @@ impl InfoBackup {
         sections.push(db_sec);
         sections.push(history_sec);
 
-        build_info_bytes(&sections, self.format, &self.backrest_version)
+        // Use the generic info_save engine which handles the [backrest] header, [cipher] section
+        // (from the map), checksum footer, and calls back for content sections. The cipher section
+        // sorts before [db] (cipher < db) so the engine writes it between the backrest header and
+        // the content sections.
+        let cipher_spec_map = &self.cipher_spec_map;
+        let cipher_rotate_time: i64 = 0; // backup.info does not rotate keys per current round.
+
+        let mut info_obj = super::info::info_new(self.format, None);
+        super::info::info_cipher_spec_map_set(&mut info_obj, Some(cipher_spec_map));
+        if cipher_rotate_time > 0 {
+            super::info::info_cipher_rotate_time_set(&mut info_obj, cipher_rotate_time);
+        }
+
+        super::info::info_save(&info_obj, &mut |save, section_next| {
+            if section_next.is_none() {
+                for sec in &sections {
+                    if super::info::info_save_section(save, &sec.name.log_text(), None) {
+                        for (key, value) in &sec.entries {
+                            super::info::info_save_value(
+                                save,
+                                &sec.name.log_text(),
+                                &key.log_text(),
+                                &value.log_text(),
+                            );
+                        }
+                    }
+                }
+            }
+        })
     }
 
     // ── Accessors ──────────────────────────────────────────────────────
@@ -585,13 +634,19 @@ pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
 
     backups.sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
 
+    let (cipher_spec_map, _) = super::info::info_cipher_spec_map_from_sections(
+        &sections,
+        format,
+        CIPHER_TYPE_AES_256_CBC,
+    )?;
+
     Ok(InfoBackup {
         info_pg,
         backups,
         format,
         backrest_version: version,
         updated: false,
-        cipher_spec: info_cipher_spec_from_sections(&sections, format)?,
+        cipher_spec_map,
     })
 }
 
@@ -786,40 +841,50 @@ pub fn info_backup_load_file_reconstruct(
 
 /// Save backup info through a storage writer, writing both `file` and `file.copy`.
 ///
-/// This is the repository write path. The bytes come from [`InfoBackup::save_to_bytes`], so the
-/// storage layer never assembles or alters info content.
+/// This is the repository write path. The plaintext is encrypted via [`super::info_file_encrypt`]
+/// so the same ciphertext is written to both destinations (identical salt).
 ///
 /// # Errors
-/// Propagates any storage open/write/close error.
+/// Propagates any storage open/write/close error or a crypto error from the cipher.
 pub fn info_backup_save_to_storage(
     info_backup: &InfoBackup,
     storage: &crate_storage::posix::PosixStorage,
     file_name: &str,
+    cipher_spec: &CipherSpec,
 ) -> Result<()> {
     let bytes = info_backup.save_to_bytes();
-    super::info_save_file_to_storage(storage, file_name, bytes.bytes())
+    super::info_save_file_to_storage(
+        storage,
+        file_name,
+        bytes.bytes(),
+        cipher_spec,
+        info_backup.format,
+    )
 }
 
 /// Save backup info to a file on disk (only if updated).
 /// C equivalent: infoBackupSaveFile
-pub fn info_backup_save_file(info_backup: &mut InfoBackup, file_name: &str) -> Result<()> {
+pub fn info_backup_save_file(
+    info_backup: &mut InfoBackup,
+    file_name: &str,
+    cipher_spec: &CipherSpec,
+) -> Result<()> {
     if !info_backup.updated {
         return Ok(());
     }
 
     let bytes = info_backup.save_to_bytes();
+    let encrypted = super::info_file_encrypt(bytes.bytes(), cipher_spec, info_backup.format)?;
 
     let paths = [file_name.to_string(), format!("{}.copy", file_name)];
-    for i in 0..paths.len() {
-        let path = &paths[i];
+    for path in &paths {
         let tmp_path = format!("{}.pgbackrust.tmp", *path);
-        let write_result = std::fs::write(tmp_path.clone(), bytes.bytes());
-        if write_result.is_err() {
-            return Err(Error::throw(
+        std::fs::write(&tmp_path, &encrypted).map_err(|_| {
+            Error::throw(
                 error_type("file-write"),
                 format!("unable to write file '{}'", *path),
-            ));
-        }
+            )
+        })?;
         let _ = std::fs::rename(tmp_path, path.clone());
     }
 

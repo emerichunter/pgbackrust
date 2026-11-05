@@ -108,6 +108,8 @@ fn full_backup_writes_a_verifiable_layout_and_releases_the_backup_point() {
         "repo1",
         repo.to_str().unwrap(),
         REPO_FORMAT,
+        0,
+        &crate_command::stanza::RepoCipher::none(),
     )
     .expect("stanza-create");
 

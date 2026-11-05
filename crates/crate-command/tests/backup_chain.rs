@@ -59,6 +59,8 @@ fn make_repo(root: &Path, repo: &Path, log: &Path) -> PathBuf {
         "repo1",
         repo.to_str().unwrap(),
         REPO_FORMAT,
+        0,
+        &crate_command::stanza::RepoCipher::none(),
     )
     .expect("stanza-create");
 

@@ -45,6 +45,7 @@ use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_instance_of, error_type};
+use crate_info::info::info_cipher_spec_from_map;
 use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_cipher_spec_from_sections};
 use crate_info::manifest::{
     Manifest, ManifestFile, ManifestLink, manifest_load, manifest_path_pg, manifest_validate,
@@ -155,7 +156,8 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
 
         // The info file is opened with the repository cipher pass, but dependent files use the
         // generated sub-passphrase recorded in `[cipher]` (or the repository pass when unencrypted).
-        let manifest_cipher = info.cipher_spec.clone().unwrap_or_else(|| cipher.clone());
+        let manifest_cipher =
+            info_cipher_spec_from_map(&info.cipher_spec_map).unwrap_or_else(|| cipher.clone());
         selected = Some((repo_idx, repo_path, manifest_cipher, label));
         break;
     }

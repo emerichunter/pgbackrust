@@ -2,6 +2,8 @@
 //!
 //! # Parity
 //! - `cmdStanzaCreate` — create an empty stanza (`create.c`).
+//! - `cipherSpecGen` — generate a sub passphrase for a new stanza (`common.c`).
+//! - `cipherPassGenerated` — the format-6 "looks generated" passphrase check (`create.c`).
 //! - `pgValidate` — read the cluster identifier from `pg_control` (`common.c`).
 //!
 //! This round covers local repositories only. Remote storage is deliberately not implied here:
@@ -11,12 +13,14 @@
 use std::path::Path;
 
 use crate_config::config::{
-    cfg_option_group_idx_total, cfg_option_group_name, cfg_option_idx_str, cfg_option_idx_uint,
-    cfg_option_str,
+    cfg_cipher_spec_main_idx, cfg_option_group_idx_total, cfg_option_group_name,
+    cfg_option_idx_str, cfg_option_idx_uint, cfg_option_str,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_crypto::common::crypto_random_bytes;
+use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
-use crate_format::format::REPOSITORY_FORMAT_MIN;
+use crate_format::format::{REPOSITORY_FORMAT_6, REPOSITORY_FORMAT_MIN, repo_format_digest};
 use crate_info::info_archive::{InfoArchive, info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_backup_save_to_storage};
 use crate_info::info_pg::pg_version_to_str;
@@ -26,12 +30,67 @@ use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
     InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
 };
+use crate_types::{EncodingType, decode_to_bin, encode_to_str};
 
 const ARCHIVE_PATH: &str = "archive";
 const BACKUP_PATH: &str = "backup";
 const INFO_ARCHIVE_FILE: &str = "archive.info";
 const INFO_BACKUP_FILE: &str = "backup.info";
 const INFO_COPY_EXT: &str = "copy";
+
+/// Bytes the passphrase check requires the decoded key to be, i.e. 256 bits (create.c:34-35).
+pub const CIPHER_PASS_GENERATED_SIZE_MIN: usize = 32;
+
+/// Distinct byte values and distinct differences between adjacent bytes the decoded key must
+/// contain (create.c:38-39).
+pub const CIPHER_PASS_GENERATED_DISTINCT_MIN: usize = 16;
+
+/// Prefix of the passphrase examples in the documentation (create.c:42).
+pub const CIPHER_PASS_EXAMPLE_PREFIX: &str = "zWaf6XtpjIVZC5444yXB+cgFDFl7MxGlgkZSaoPvTGi";
+
+/// The encodings the passphrase check tries, in order. A hex passphrase may also be valid base64
+/// (create.c:44).
+const CIPHER_PASS_GENERATED_ENCODINGS: [EncodingType; 3] = [
+    EncodingType::Hex,
+    EncodingType::Base64,
+    EncodingType::Base64Url,
+];
+
+/// Cipher settings for one repository: the `repo[N]-cipher-type`/`repo[N]-cipher-pass` pair.
+///
+/// Carried separately from the global config so `stanza_create_repo` is testable without a
+/// configured repository; the command entry point fills it from [`cfg_cipher_spec_main_idx`],
+/// which is built from exactly those two option values (config.c:1118-1122).
+#[derive(Debug, Clone)]
+pub struct RepoCipher {
+    /// `repo[N]-cipher-type` StringId.
+    pub cipher_type: u64,
+    /// `repo[N]-cipher-pass` text. Empty when the repo is not encrypted.
+    pub pass: String,
+}
+
+impl RepoCipher {
+    /// A repository with no encryption.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            cipher_type: CIPHER_TYPE_NONE,
+            pass: String::new(),
+        }
+    }
+
+    /// A spec for this repo's cipher, mirroring `cfgCipherSpecMainIdx()`: the digest is unset
+    /// because the format of the file this pass opens determines it.
+    #[must_use]
+    pub fn to_spec(&self) -> CipherSpec {
+        if self.cipher_type == CIPHER_TYPE_NONE {
+            return CipherSpec::none();
+        }
+
+        CipherSpec::new(self.cipher_type, 0, self.pass.as_bytes())
+            .unwrap_or_else(|err| panic!("cfgCipherSpecMainIdx: {}", err.message()))
+    }
+}
 
 /// Execute `stanza-create` using the loaded configuration.
 ///
@@ -40,8 +99,7 @@ const INFO_COPY_EXT: &str = "copy";
 /// a non-empty stanza directory, an incomplete info pair, or mismatched/invalid info files.
 pub fn cmd_stanza_create() -> Result<()> {
     let stanza = cfg_option_str(ConfigOption::Stanza);
-    let pg_path = cfg_option_str(ConfigOption::PgPath);
-    let pg_control = pg_control_from_path(&pg_path)?;
+    let pg_control = pg_validate()?;
 
     let repo_total = cfg_option_group_idx_total(ConfigOptionGroup::Repo);
     for repo_idx in 0..repo_total {
@@ -49,16 +107,154 @@ pub fn cmd_stanza_create() -> Result<()> {
         let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
         let format = cfg_option_idx_uint(ConfigOption::RepoFormat, repo_idx);
 
+        // The repo cipher is the two option values cfgCipherSpecMainIdx builds its spec from.
+        let repo_spec = cfg_cipher_spec_main_idx(repo_idx);
+        let repo_cipher = RepoCipher {
+            cipher_type: repo_spec.cipher_type(),
+            pass: String::from_utf8_lossy(repo_spec.pass()).into_owned(),
+        };
+
         let _ = log_info(
             "command/stanza/create",
             "cmdStanzaCreate",
             &format!("stanza-create for stanza '{stanza}' on {repo_name}"),
         );
 
-        stanza_create_repo(&stanza, &pg_control, &repo_name, &repo_path, format)?;
+        stanza_create_repo(
+            &stanza,
+            &pg_control,
+            &repo_name,
+            &repo_path,
+            format,
+            repo_idx,
+            &repo_cipher,
+        )?;
     }
 
     Ok(())
+}
+
+/// Validate and return database information, mirroring `pgValidate()` (common.c:53-80).
+///
+/// Reads `pg_control` from the configured `pg-path`. The online path (SQL session) is not
+/// ported in this round; our `pg_control_from_path` mirrors the offline path exactly.
+///
+/// # Errors
+/// `file-open`, `version-not-supported`, `checksum`, or `format` — same as `pg_control_from_path`.
+pub fn pg_validate() -> Result<PgControl> {
+    let pg_path = cfg_option_str(ConfigOption::PgPath);
+    pg_control_from_path(&pg_path)
+}
+
+/// Generate a sub passphrase for a file at this format, mirroring `cipherSpecGen()`
+/// (common.c:19-50).
+///
+/// No cipher type returns the none spec. Format >= 6 uses 256 random bits as the pass. Earlier
+/// formats use the base64 text of 48 random bytes, which those formats store and derive the key
+/// from. The digest is set to the repository format's digest so a reader derives the same key.
+///
+/// # Errors
+/// CryptoError when the OS entropy source cannot be read.
+pub fn cipher_spec_gen(cipher_type: u64, format: u32) -> Result<CipherSpec> {
+    if cipher_type == CIPHER_TYPE_NONE {
+        return Ok(CipherSpec::none());
+    }
+
+    let pass: Vec<u8> = if format >= REPOSITORY_FORMAT_6 {
+        // Format >= 6 uses 256 random bits as the pass (common.c:25-33).
+        let mut bytes = [0u8; 32];
+        crypto_random_bytes(&mut bytes)?;
+        bytes.to_vec()
+    } else {
+        // Format < 6: the pass is the base64 text of 48 random bytes (common.c:35-44).
+        let mut bytes = [0u8; 48];
+        crypto_random_bytes(&mut bytes)?;
+        encode_to_str(EncodingType::Base64, &bytes).bytes().to_vec()
+    };
+
+    Ok(
+        CipherSpec::new(cipher_type, repo_format_digest(format), &pass)
+            .unwrap_or_else(|err| panic!("cipherSpecGen: {}", err.message())),
+    )
+}
+
+/// Does the passphrase look randomly generated? Must be hex, base64, or unpadded base64url that
+/// decodes to at least 256 bits, the decoded bytes must not all be text, and there must be enough
+/// distinct byte values and differences between adjacent bytes. Mirrors `cipherPassGenerated()`
+/// (create.c:48-119).
+#[must_use]
+pub fn cipher_pass_generated(cipher_spec: &CipherSpec) -> bool {
+    assert!(
+        cipher_spec.cipher_type() != CIPHER_TYPE_NONE,
+        "assertion 'cipherSpecType(cipherSpec) != cipherTypeNone' failed"
+    );
+
+    let pass = cipher_spec.pass();
+    let mut key: Option<Vec<u8>> = None;
+
+    // Decode with the first encoding the passphrase is valid in (create.c:46).
+    for encoding in CIPHER_PASS_GENERATED_ENCODINGS {
+        if let Ok(decoded) = decode_to_bin(encoding, pass) {
+            key = Some(decoded);
+            break;
+        }
+    }
+
+    let Some(key) = key else {
+        return false;
+    };
+
+    if key.len() < CIPHER_PASS_GENERATED_SIZE_MIN {
+        return false;
+    }
+
+    let mut text = true;
+    let mut byte_found = [false; 256];
+    let mut byte_distinct: u32 = 0;
+    let mut delta_found = [false; 256];
+    let mut delta_distinct: u32 = 0;
+
+    for (key_idx, &byte) in key.iter().enumerate() {
+        // A byte that is neither printable ASCII nor a tab, LF, or CR means the key is not text
+        // (create.c:100-102).
+        if !(b' '..=b'~').contains(&byte) && byte != b'\t' && byte != b'\n' && byte != b'\r' {
+            text = false;
+        }
+
+        // Count each byte value the first time it is seen (create.c:105-109).
+        if !byte_found[byte as usize] {
+            byte_found[byte as usize] = true;
+            byte_distinct += 1;
+        }
+
+        // Count each difference from the prior byte the first time it is seen (create.c:112-119).
+        if key_idx > 0 {
+            let delta = byte.wrapping_sub(key[key_idx - 1]);
+            if !delta_found[delta as usize] {
+                delta_found[delta as usize] = true;
+                delta_distinct += 1;
+            }
+        }
+    }
+
+    !text
+        && byte_distinct >= CIPHER_PASS_GENERATED_DISTINCT_MIN as u32
+        && delta_distinct >= CIPHER_PASS_GENERATED_DISTINCT_MIN as u32
+}
+
+/// The option name for `repo[N]-cipher-pass`, for use in error messages.
+///
+/// Computed from the config when available; uses a typical `repo{N}` pattern otherwise so
+/// `stanza_create_repo` can be tested without a configured repository.
+fn cipher_pass_option_name(repo_idx: usize) -> String {
+    if crate_config::config::cfg_inited() {
+        crate_config::config::cfg_option_idx_name(
+            crate_config::ConfigOption::RepoCipherPass,
+            repo_idx,
+        )
+    } else {
+        format!("repo{}-cipher-pass", repo_idx + 1)
+    }
 }
 
 /// Read `pg_control` directly from the configured PostgreSQL data directory.
@@ -101,20 +297,23 @@ pub fn pg_control_from_path(pg_path: &str) -> Result<PgControl> {
 ///
 /// Mirrors the per-repository body of `cmdStanzaCreate()`:
 ///
-/// 1. If none of the four info files exist and the stanza directories are empty, write
-///    `archive.info` and `backup.info` (each with its `.copy`).
+/// 1. If none of the four info files exist and the stanza directories are empty, check the
+///    passphrase rules, then write `archive.info` and `backup.info` (each with its `.copy`).
 /// 2. If both info pairs are present, validate them against each other and the current cluster,
 ///    then restore a missing member of either pair.
 /// 3. Anything else is repository corruption and is reported with upstream's message.
 ///
 /// # Errors
-/// `path-not-empty`, `file-missing`, `file-invalid`, or a storage/info writer error.
+/// `path-not-empty`, `option-invalid-value`, `file-missing`, `file-invalid`, or a storage/info
+/// writer or crypto error.
 pub fn stanza_create_repo(
     stanza: &str,
     pg_control: &PgControl,
     repo_name: &str,
     repo_path: &str,
     format: u32,
+    repo_idx: usize,
+    repo_cipher: &RepoCipher,
 ) -> Result<()> {
     if format < REPOSITORY_FORMAT_MIN {
         return Err(Error::throw(
@@ -163,16 +362,90 @@ pub fn stanza_create_repo(
             return Err(Error::throw(error_type("path-not-empty"), message));
         }
 
-        let archive = InfoArchive::new(pg_control.version, pg_control.system_id, format);
-        info_archive_save_to_storage(&archive, &storage, &archive_file)?;
+        // ── Passphrase checks (create.c:177-205) ─────────────────────────────────────────────
+        if repo_cipher.cipher_type != CIPHER_TYPE_NONE {
+            let option_name = cipher_pass_option_name(repo_idx);
+
+            // Error when the passphrase is a documentation example (create.c:180-187).
+            if repo_cipher.pass.starts_with(CIPHER_PASS_EXAMPLE_PREFIX) {
+                return Err(Error::throw(
+                    error_type("option-invalid-value"),
+                    format!(
+                        "option '{}' must not be the example passphrase from the documentation\n\
+HINT: generate a passphrase with 'openssl rand -base64 32'.",
+                        option_name
+                    ),
+                ));
+            }
+
+            // Format >= 6 requires the passphrase to look generated (create.c:190-202).
+            if format >= REPOSITORY_FORMAT_6 {
+                let spec = repo_cipher.to_spec();
+                if !cipher_pass_generated(&spec) {
+                    return Err(Error::throw(
+                        error_type("option-invalid-value"),
+                        format!(
+                            "option '{}' must be at least 256 random bits encoded as hex, base64, \
+or base64url to create a stanza at repository format {REPOSITORY_FORMAT_6} or higher\n\
+HINT: generate a passphrase with 'openssl rand -base64 32'.",
+                            option_name
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // ── Generate cipher sub-keys for dependent files ────────────────────────────────────
+        let cipher_type = repo_cipher.cipher_type;
+
+        // If the repo is encrypted, generate a cipher passphrase for encrypting archive files.
+        // Format >= 6 adds it by rotating to the first key id and earlier formats store it as the
+        // default key with no id (create.c:83-101).
+        let cipher_spec_archive = cipher_spec_gen(cipher_type, format)?;
+        let mut cipher_spec_map_archive = crate_format::cipher_spec_map::cipher_spec_map_new();
+
+        if cipher_type != CIPHER_TYPE_NONE && format < REPOSITORY_FORMAT_6 {
+            crate_format::cipher_spec_map::cipher_spec_map_add(
+                &mut cipher_spec_map_archive,
+                crate_format::cipher_spec_map::CIPHER_SPEC_MAP_ID_DEFAULT,
+                &cipher_spec_archive,
+            );
+        }
+
+        // Create and save archive info (create.c:91-96).
+        let mut archive = InfoArchive::new(
+            pg_control.version,
+            pg_control.system_id,
+            format,
+            Some(&cipher_spec_map_archive),
+        );
+
+        if cipher_type != CIPHER_TYPE_NONE && format >= REPOSITORY_FORMAT_6 {
+            crate_info::info_archive::info_archive_cipher_rotate(
+                &mut archive,
+                &cipher_spec_archive,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            );
+        }
+
+        let repo_spec = repo_cipher.to_spec();
+        info_archive_save_to_storage(&archive, &storage, &archive_file, &repo_spec)?;
+
+        // If the repo is encrypted, generate a cipher passphrase for encrypting subsequent
+        // manifests (create.c:99-106).
+        let cipher_spec_manifest = cipher_spec_gen(cipher_type, format)?;
 
         let backup = InfoBackup::new(
             pg_control.version,
             pg_control.system_id,
             pg_control.catalog_version,
             format,
+            Some(&cipher_spec_manifest),
         );
-        info_backup_save_to_storage(&backup, &storage, &backup_file)?;
+        info_backup_save_to_storage(&backup, &storage, &backup_file, &repo_spec)?;
 
         return Ok(());
     }
@@ -180,15 +453,23 @@ pub fn stanza_create_repo(
     if (archive_exists || archive_copy_exists) && (backup_exists || backup_copy_exists) {
         let archive_path = Path::new(repo_path).join(&archive_file);
         let backup_path = Path::new(repo_path).join(&backup_file);
+
+        // The cipher pass for loading an existing encrypted stanza — None when unencrypted.
+        let cipher_pass: Option<Vec<u8>> = if repo_cipher.cipher_type != CIPHER_TYPE_NONE {
+            Some(repo_cipher.pass.as_bytes().to_vec())
+        } else {
+            None
+        };
+
         let archive = info_archive_load_file(
             archive_path
                 .to_str()
                 .expect("repo path must be valid UTF-8"),
-            None,
+            cipher_pass.as_deref(),
         )?;
         let backup = info_backup_load_file(
             backup_path.to_str().expect("repo path must be valid UTF-8"),
-            None,
+            cipher_pass.as_deref(),
         )?;
 
         check_stanza_info(repo_name, &archive, &backup)?;

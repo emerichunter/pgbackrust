@@ -10,7 +10,7 @@ Upstream reference: /root/pgbackrest.
 
 | Command | C source | Crate | Status |
 |---|---|---|---|
-| stanza-create | src/command/stanza/create.c | crate-command | ported (round 13: local repository only. Writes archive.info/archive.info.copy and backup.info/backup.info.copy through crate-info storage writers with upstream modes, atomic publish and fsync; reads system-id/catalog-version from pg_control; validates existing stanzas and reports corruption with upstream messages. Integration test asserts exact on-disk surface, round-trip through crate-info, pg_control identity, idempotent second run and corruption/not-empty errors. Oracle info and verify accept the written stanza; t1 still stops at backup) |
+| stanza-create | src/command/stanza/create.c | crate-command | ported (round 13: local repository only. Writes archive.info/archive.info.copy and backup.info/backup.info.copy through crate-info storage writers with upstream modes, atomic publish and fsync; reads system-id/catalog-version from pg_control; validates existing stanzas and reports corruption with upstream messages. Integration test asserts exact on-disk surface, round-trip through crate-info, pg_control identity, idempotent second run and corruption/not-empty errors. Oracle info and verify accept the written stanza; t1 still stops at backup. round 21B: encrypted stanzas — repo `[cipher]` sub-keys are generated and the info files are written encrypted (format 6 `PGBR006_`, shared/rotated keys), with the 92d0a5ed7bcc passphrase policy (example-prefix rejection at every format, generated-passphrase requirement at format >= 6) verified against the oracle at exit code 32) |
 | stanza-delete | src/command/stanza/delete.c | crate-stanza | not-started |
 | stanza-upgrade | src/command/stanza/upgrade.c | crate-stanza | not-started |
 | backup | src/command/backup/ | crate-command | ported for local online full/diff/incr with defaults (rounds 14-15): start/stop backup point through crate-postgres, manifest build from PGDATA with upstream exclusions, gz copy with raw `checksum` and repo `rck`, prior-backup selection, delta reference logic, manifest/.copy/history/latest, append to backup.info, archive-check/archive-timeout and the post-backup WAL range check. Round 15 adds diff/incr: last full/last-any prior, `<full>_<own>D`/`I` labels, unchanged entries carry `reference`, and backup.info records `backup-type`/`backup-prior`/`backup-reference`. Integration tests cover the full→diff→incr chain and oracle `info`/`verify` accept the repository. bundle, block-incremental, resume and offline/copy backups remain not-started |
@@ -41,7 +41,7 @@ Upstream reference: /root/pgbackrest.
 | Tablespaces | src/command/restore/tablespace | remap + links parity | not-started |
 | Backup-standby | src/command/backup/db.c.inc | standby discovery parity | not-started |
 | Retention policies | src/command/expire | same retention math | not-started |
-| Encryption | src/common/format/cipherBlockFormat.c | decrypt upstream repos | ported (round 6. format detection + filter integration. round 20: `info_decrypt_file` reads the format header — `Salted__` (format 5, SHA-1) or `PGBR<nnn><marker>` (format >= 6, digest by format, SHA-256 at 6) — and decrypts the content raw behind the 8-byte header; key ids in the header select the map key. The `[cipher]` subkey for dependent files is the text scheme this checkout's oracle writes (base64 text of 48 bytes derived as text) and, for a 32-byte decoded key, the v2.61 256-bit scheme; `info_cipher_spec_from_sections`/`info_new_load` build the full key map with `cipher-pass-current`/`cipher-pass-rotate`. Verified byte-identical against the oracle on a real format-6 encrypted repository (`info` JSON+text and `restore --type=none` tree) |
+| Encryption | src/common/format/cipherBlockFormat.c | decrypt upstream repos | ported (round 6. format detection + filter integration. round 20: `info_decrypt_file` reads the format header — `Salted__` (format 5, SHA-1) or `PGBR<nnn><marker>` (format >= 6, digest by format, SHA-256 at 6) — and decrypts the content raw behind the 8-byte header; key ids in the header select the map key. The `[cipher]` subkey for dependent files is the text scheme this checkout's oracle writes (base64 text of 48 bytes derived as text) and, for a 32-byte decoded key, the v2.61 256-bit scheme; `info_cipher_spec_from_sections`/`info_new_load` build the full key map with `cipher-pass-current`/`cipher-pass-rotate`. round 21B: **write path** — `info_file_encrypt` produces `PGBR<nnn>_`/`Salted__` files, `info_archive`/`info_backup` render `[cipher]` (base64 keys at format >= 6) and are encrypted with the repo spec, and `stanza-create` enforces the format-6 generated-passphrase policy. Verified byte-identical against the oracle on a real format-6 encrypted repository (`info` JSON+text and `restore --type=none` tree) and in both write directions (oracle reads our stanza; our `info --output=json` on an oracle stanza is `cmp`-identical). Backup-data/WAL encryption and per-backup-set manifest keys remain not-started) |
 | Format constants + format validation | src/common/format/format.c | repoFormatValidate, repoFormatDigest | ported (round 6. 2 tests) |
 | Cipher spec map | src/common/format/cipherSpecMap.c | key-id → CipherSpec, pack round-trip | ported (round 6. pack round-trip, log redaction. 4 tests) |
 | Compression 4 codecs | src/common/compress | cross-decompress | not-started |
@@ -177,5 +177,56 @@ not a synthetic fixture:
   both are loud, neither degrades to `missing stanza data`. That degradation was a real bug fixed
   in the same commit.
 
-Unencrypted format 6 already worked and still does. We do not write format 6: upstream reads
-format 5 indefinitely, and writing a development format would invite a rewrite at release.
+Unencrypted format 6 already worked and still does. Round 21B makes `stanza-create` write format 6
+repositories too: the info files are now encrypted (header + repo pass), so both directions of the
+format-6 write/read surface are covered for the stanza lifecycle. Dependent-file encryption
+(backup data, WAL) and the 2.61.0 per-backup-set manifest keys remain not-started.
+
+## Round 21B (2026-11-05) — encrypted stanza creation (upstream 92d0a5ed7bcc)
+
+### crate-command (row: Commands)
+
+- `cipher_spec_gen` (mirrors `src/command/stanza/common.c:19-50`): no cipher type → none spec; format >= 6
+  uses 256 random bits as the pass; format < 6 uses the base64 text of 48 random bytes. Digest is
+  `repo_format_digest(format)`.
+- `cipher_pass_generated` (create.c:48-119) + the `stanza-create` passphrase policy (create.c:177-205):
+  an encrypted stanza refuses the documentation example passphrase at every format, and at format >= 6
+  refuses any passphrase that does not decode (hex, then base64, then base64url — the base64url path
+  depends on round A) to >= 32 bytes of non-text bytes with >= 16 distinct byte values and >= 16
+  distinct adjacent-byte deltas. The checks run after the not-empty-directory check and before any
+  spec is generated, so a rejected stanza leaves the repo untouched. Messages and exit code 32
+  (`OptionInvalidValueError`) match the oracle byte-for-byte.
+- `pg_validate` (common.c:53-80) reads `pg_control` from `pg-path` (offline path).
+- Differential (oracle `840ffebf`, 2.61.0dev): ours `stanza-create` → oracle `info` + `verify` exit 0;
+  oracle `stanza-create` → our `info --output=json` byte-identical (`cmp`); `12345678`/`x` rejected
+  with exit 32 at format 6 and accepted at format 5, example prefix rejected with exit 32 at both
+  formats, empty repo directories after every rejection.
+
+### crate-config (row: Core subsystems)
+
+- `cfg_cipher_spec_main_idx(repo_idx)` (config.c:1094-1128) returns a `crate_crypto::CipherSpec` built
+  from `repo[N]-cipher-type` / `repo[N]-cipher-pass` with digest **0** (the file's format decides the
+  digest). No cipher type → none spec. One spec per repo; no global sharing. The `CipherSpec`
+  placeholder in crate-config is deleted; crate-config gained a workspace-internal dependency on
+  crate-crypto.
+
+### crate-info (row: Core subsystems)
+
+- cipher-aware write path: `InfoArchive`/`InfoBackup` carry a real `CipherSpecMap` (addendum
+  2026-11-05 — the `[cipher]` section IS a map keyed by id at format >= 6, so the state is stored as
+  a map, never a flattened `Option<CipherSpec>`). `save_to_bytes` renders `[cipher]` through the
+  shared `info_save` engine: plain `cipher-pass` string before format 6 (exactly one key, digest
+  sha1), `{"<id>":{"digest":"<name>","key":"<base64>"}}` + `cipher-pass-current` (+
+  `cipher-pass-rotate`) at format >= 6, non-SHA-1 keys base64-encoded on write and decoded on load
+  (info.c:482-489 / :240-254, upstream 528a84366a15). The saved bytes are encrypted with the repo
+  spec (`PGBR<nnn>_` header, salt at offset 8, digest by format; `Salted__` at format 5) and the
+  **same ciphertext** is written to `file` and `file.copy` (infoArchive.c:375-380). `info_archive_cipher_rotate`
+  adds the next key id at format >= 6 and sets the rotation time. Key rotation beyond the first
+  (expire/backup call sites) is not wired in this round.
+- **NOT DONE (addendum, user-approved 2026-11-05):** label-keyed resolution and per-backup-set key
+  generation (upstream `00fa22131a3e`, 2.61.0dev) — each full backup set carries its own manifest
+  key by label prefix and `stanza-create` at format >= 6 no longer creates a shared key. Our
+  format-6 writer emits the shared `"0"` key for the manifest; post-`00fa22131a3e` upstream reads
+  that repository correctly (no label key found, `"0"` present, fallback to it). Per-backup-set key
+  separation is a security property we do not have yet; it lands with backup encryption. Read-side
+  label resolution is a separate round (needs a multi-set fixture from an oracle at `65a32af7`).

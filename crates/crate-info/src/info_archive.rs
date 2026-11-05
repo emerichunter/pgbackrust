@@ -8,30 +8,53 @@
     clippy::if_same_then_else
 )]
 
+use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
+use crate_format::cipher_spec_map::{CipherSpecMap, cipher_spec_map_dup, cipher_spec_map_new};
+use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_6};
 use crate_types::String;
 
+use super::info::{
+    info_cipher_rotate_time_set, info_cipher_spec_map_from_sections, info_cipher_spec_map_set,
+    info_new, info_save, info_save_section, info_save_value,
+};
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType, info_pg_archive_id, pg_version_to_str};
-use super::{build_info_bytes, info_decrypt_file, parse_info_bytes};
-use crate_format::format::PROJECT_VERSION;
 
 /// Archive info object — holds the database history from `archive.info`.
+///
+/// Mirrors `struct InfoArchive` (infoArchive.h). The `[cipher]` section and rotation time
+/// live in the inner `Info` (see info.rs); here they are stored directly for convenience.
 #[derive(Debug)]
 pub struct InfoArchive {
     pub info_pg: InfoPg,
     pub format: u32,
     pub backrest_version: String,
+    /// Cipher keys for dependent files.
+    pub cipher_spec_map: CipherSpecMap,
+    /// Time of the last cipher key rotation, zero when none.
+    pub cipher_rotate_time: i64,
 }
 
 impl InfoArchive {
-    /// Create a new archive info with one history entry.
-    pub fn new(pg_version: u32, pg_system_id: u64, format: u32) -> Self {
+    /// Create a new archive info with one history entry, mirroring `infoArchiveNew()`
+    /// (infoArchive.c:61-89).
+    ///
+    /// `cipher_spec_map` holds the keys for dependent files. Pass `None` when the repository is
+    /// not encrypted.
+    pub fn new(
+        pg_version: u32,
+        pg_system_id: u64,
+        format: u32,
+        cipher_spec_map: Option<&CipherSpecMap>,
+    ) -> Self {
         let mut info_pg = InfoPg::new();
         info_pg.set(pg_version, pg_system_id, 0, InfoPgType::Archive);
         Self {
             info_pg,
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
+            cipher_spec_map: cipher_spec_map.map_or_else(cipher_spec_map_new, |m| m.clone()),
+            cipher_rotate_time: 0,
         }
     }
 
@@ -40,10 +63,39 @@ impl InfoArchive {
         info_archive_new_load(bytes)
     }
 
-    /// Save to bytes (full file with header and checksum).
+    /// Save to bytes (full file with header, checksum and `[cipher]` section).
+    ///
+    /// Returns the PLAINTEXT. The caller must encrypt via [`super::info_file_encrypt`] before
+    /// writing to storage, or use the higher-level save functions.
     pub fn save_to_bytes(&self) -> String {
+        // Build [db] and [db:history] sections.
         let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Archive);
-        build_info_bytes(&[db_sec, history_sec], self.format, &self.backrest_version)
+
+        // Use the generic info_save engine which handles the [backrest] header, [cipher] section
+        // (from the map), checksum footer, and calls back for content sections.
+        let mut info_obj = info_new(self.format, None);
+        info_cipher_spec_map_set(&mut info_obj, Some(&self.cipher_spec_map));
+        if self.cipher_rotate_time > 0 {
+            info_cipher_rotate_time_set(&mut info_obj, self.cipher_rotate_time);
+        }
+
+        info_save(&info_obj, &mut |save, section_next| {
+            // Write [db] and [db:history] when the engine asks for remaining sections.
+            if section_next.is_none() {
+                for section in [&db_sec, &history_sec] {
+                    if info_save_section(save, &section.name.log_text(), None) {
+                        for (key, value) in &section.entries {
+                            info_save_value(
+                                save,
+                                &section.name.log_text(),
+                                &key.log_text(),
+                                &value.log_text(),
+                            );
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// Current archive id string (e.g. "9.6-1").
@@ -73,35 +125,33 @@ impl InfoArchive {
         self.format = format;
     }
 
-    /// Rotate cipher key. The next key id follows the current key id or is 1 when there is no
-    /// current key.
-    /// Note: This is a simplified implementation that does not use the full CipherSpec/CipherSpecMap
-    /// infrastructure. The `cipher_rotate_time` field is tracked for parity.
+    /// Rotation time (zero when none).
     pub fn cipher_rotate_time(&self) -> i64 {
-        0
+        self.cipher_rotate_time
     }
 }
 
 /// Load archive info from bytes.
 /// C equivalent: infoArchiveNewLoad
 pub fn info_archive_new_load(bytes: &[u8]) -> Result<InfoArchive> {
-    let parse = parse_info_bytes(bytes);
-    if parse.is_err() {
-        return Err(parse.err().unwrap());
-    }
-    let (sections, format, version) = parse.ok().unwrap();
+    let (sections, format, version) = super::parse_info_bytes(bytes)?;
 
     let info_pg = InfoPg::new_load_to_sections(&sections, InfoPgType::Archive)?;
+
+    // Extract the cipher map and rotate time from the [cipher] section.
+    let (cipher_spec_map, cipher_rotate_time) =
+        info_cipher_spec_map_from_sections(&sections, format, CIPHER_TYPE_AES_256_CBC)?;
 
     Ok(InfoArchive {
         info_pg,
         format,
         backrest_version: version,
+        cipher_spec_map,
+        cipher_rotate_time,
     })
 }
 
 /// Set the pg data in an archive info.
-/// C equivalent: infoArchivePgSet
 pub fn info_archive_pg_set(info_archive: &mut InfoArchive, pg_version: u32, pg_system_id: u64) {
     info_archive
         .info_pg
@@ -109,25 +159,57 @@ pub fn info_archive_pg_set(info_archive: &mut InfoArchive, pg_version: u32, pg_s
 }
 
 /// Set the format in an archive info.
-/// C equivalent: infoArchiveFormatSet
 pub fn info_archive_format_set(info_archive: &mut InfoArchive, format: u32) {
     info_archive.format = format;
 }
 
-/// Rotate cipher key (stub — no CipherSpecMap dependency; stores rotate time).
-/// C equivalent: infoArchiveCipherRotate
+/// Rotate cipher key, mirroring `infoArchiveCipherRotate()` (infoArchive.c:115-141).
+///
+/// Adds a new key with the next id (following `cipher-pass-current`, or id `"1"` when there is
+/// none) and sets the rotation time. The info file must already be at format >= 6.
+///
+/// # Panics
+/// When the format is < 6, or the cipher spec has type none or digest 0.
 pub fn info_archive_cipher_rotate(
-    _info_archive: &mut InfoArchive,
-    _cipher_spec: &crate_crypto::CipherSpec,
-    _rotate_time: i64,
+    info_archive: &mut InfoArchive,
+    cipher_spec: &CipherSpec,
+    rotate_time: i64,
 ) {
-    // In the full C implementation this adds a new key to the CipherSpecMap.
-    // Without crate-cipher map infrastructure, this is a no-op for now.
+    assert!(
+        info_archive.format >= REPOSITORY_FORMAT_6,
+        "assertion 'infoArchiveFormat(this) >= REPOSITORY_FORMAT_6' failed"
+    );
+    assert!(
+        cipher_spec.cipher_type() != CIPHER_TYPE_NONE,
+        "assertion 'cipherSpecType(cipherSpec) != cipherTypeNone' failed"
+    );
+    assert!(
+        cipher_spec.digest() != 0,
+        "assertion 'cipherSpecDigest(cipherSpec) != 0' failed"
+    );
+
+    // The next key id follows the current key id, or is the first key id when there is no current
+    // key (infoArchive.c:130-131).
+    let id_current = info_archive.cipher_spec_map.id_current();
+    let next: u32 = match id_current {
+        None => 1,
+        Some(id) => id.parse::<u32>().unwrap_or(0) + 1,
+    };
+    let id = next.to_string();
+
+    // infoCipherSpecAdd(info, id, cipherSpec) — adds the key under the id and makes it current.
+    info_cipher_spec_add_indirect(&mut info_archive.cipher_spec_map, &id, cipher_spec);
+    info_archive.cipher_rotate_time = rotate_time;
+}
+
+/// Add a key to the cipher map, mirroring `infoCipherSpecAdd()` (info.c:599-626).
+fn info_cipher_spec_add_indirect(map: &mut CipherSpecMap, id: &str, cipher_spec: &CipherSpec) {
+    let mut new_map = cipher_spec_map_dup(map);
+    crate_format::cipher_spec_map::cipher_spec_map_add(&mut new_map, id, cipher_spec);
+    *map = new_map;
 }
 
 /// Match a system identifier against the archive history.
-/// C equivalent: infoArchiveIdHistoryMatch
-/// Returns the archive id string on match, or throws ArchiveMismatchError on failure.
 pub fn info_archive_id_history_match(
     info_archive: &InfoArchive,
     history_id: u32,
@@ -137,7 +219,6 @@ pub fn info_archive_id_history_match(
     let info_pg = &info_archive.info_pg;
     let mut archive_id: Option<String> = None;
 
-    // First pass — exact match on id, system_id, version
     for pg_idx in 0..info_pg.history.len() {
         let pg_data = &info_pg.history[pg_idx];
         if history_id == pg_data.id
@@ -149,7 +230,6 @@ pub fn info_archive_id_history_match(
         }
     }
 
-    // Second pass — loose match on system_id + version
     if archive_id.is_none() {
         for pg_idx in 0..info_pg.history.len() {
             let pg_data = &info_pg.history[pg_idx];
@@ -175,11 +255,6 @@ pub fn info_archive_id_history_match(
 }
 
 /// Load archive info from a file on disk, optionally decrypting with the given passphrase.
-/// C equivalent: infoArchiveLoadFile
-///
-/// Tries `file_name` then `file_name.copy`. A failed attempt is recorded with its actual error
-/// type (so a wrong passphrase surfaces as CryptoError, never as a missing file) and the next
-/// attempt is tried; the aggregated error is rethrown with the same type when both fail.
 pub fn info_archive_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Result<InfoArchive> {
     let file_name_path = file_name.to_string();
     let mut result: Option<InfoArchive> = None;
@@ -193,14 +268,12 @@ pub fn info_archive_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Re
                 return Ok(false);
             }
 
-            // Construct filename based on try.
             let path = if try_no == 0 {
                 file_name_path.clone()
             } else {
                 format!("{file_name_path}.copy")
             };
 
-            // Attempt to load the file.
             let bytes = std::fs::read(&path).map_err(|error| {
                 let err_no = error.raw_os_error().unwrap_or(0);
                 if err_no == 2 {
@@ -217,7 +290,7 @@ pub fn info_archive_load_file(file_name: &str, cipher_pass: Option<&[u8]>) -> Re
             })?;
 
             let data = match cipher_pass {
-                Some(pass) => info_decrypt_file(&bytes, pass)?,
+                Some(pass) => super::info_decrypt_file(&bytes, pass)?,
                 None => bytes,
             };
 
@@ -243,38 +316,41 @@ HINT: use --no-archive-check to disable archive checks during backup if you have
 
 /// Save archive info through a storage writer, writing both `file` and `file.copy`.
 ///
-/// This is the repository write path. The bytes come from [`InfoArchive::save_to_bytes`], so the
-/// storage layer never assembles or alters info content.
-///
-/// # Errors
-/// Propagates any storage open/write/close error.
+/// The same encrypted bytes are written to both destinations (identical salt).
 pub fn info_archive_save_to_storage(
     info_archive: &InfoArchive,
     storage: &crate_storage::posix::PosixStorage,
     file_name: &str,
+    cipher_spec: &CipherSpec,
 ) -> Result<()> {
     let bytes = info_archive.save_to_bytes();
-    super::info_save_file_to_storage(storage, file_name, bytes.bytes())
+    super::info_save_file_to_storage(
+        storage,
+        file_name,
+        bytes.bytes(),
+        cipher_spec,
+        info_archive.format,
+    )
 }
 
 /// Save archive info to a file on disk (without crate-storage dependency).
-/// C equivalent: infoArchiveSaveFile
-/// Writes to file and file.copy.
-pub fn info_archive_save_file(info_archive: &InfoArchive, file_name: &str) -> Result<()> {
+pub fn info_archive_save_file(
+    info_archive: &InfoArchive,
+    file_name: &str,
+    cipher_spec: &CipherSpec,
+) -> Result<()> {
     let bytes = info_archive.save_to_bytes();
+    let encrypted = super::info_file_encrypt(bytes.bytes(), cipher_spec, info_archive.format)?;
 
-    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
-    for i in 0..paths.len() {
-        let path = &paths[i];
-        let tmp_path = format!("{}.pgbackrust.tmp", *path);
-        let write_result = std::fs::write(tmp_path.clone(), bytes.bytes());
-        if write_result.is_err() {
-            return Err(Error::throw(
+    for path in [file_name.to_string(), format!("{}.copy", file_name)] {
+        let tmp_path = format!("{}.pgbackrust.tmp", path);
+        std::fs::write(&tmp_path, &encrypted).map_err(|_| {
+            Error::throw(
                 error_type("file-write"),
-                format!("unable to write file '{}'", *path),
-            ));
-        }
-        let _ = std::fs::rename(tmp_path, path.clone());
+                format!("unable to write file '{}'", path),
+            )
+        })?;
+        let _ = std::fs::rename(tmp_path.as_str(), path.as_str());
     }
 
     Ok(())

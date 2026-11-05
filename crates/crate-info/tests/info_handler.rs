@@ -381,12 +381,14 @@ fn info_save_matches_build_info_bytes() {
 /// round-trips through the loader.
 #[test]
 fn info_save_cipher_section_round_trip() {
-    let spec = CipherSpec::new(
-        CIPHER_TYPE_AES_256_CBC,
-        HASH_TYPE_SHA256,
-        SUBKEY_TEXT_48.as_bytes(),
-    )
-    .unwrap();
+    // A real format-6 sub-key: 256 random bits, base64-encoded on write and decoded on load
+    // (cipherSpecGen, common.c:25-33).
+    let key: [u8; 32] = [
+        0x14, 0xde, 0x67, 0x44, 0x77, 0x9b, 0x2d, 0x22, 0xef, 0x7c, 0x6a, 0xe9, 0x6e, 0x9a, 0x05,
+        0x28, 0x2c, 0x1c, 0x53, 0xa8, 0x4c, 0x4b, 0xfd, 0x78, 0x37, 0xa0, 0x6b, 0x8b, 0xab, 0x95,
+        0x80, 0xc6,
+    ];
+    let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, &key).unwrap();
     let mut info = info_new(6, None);
     info_cipher_spec_add(&mut info, "0", &spec);
 
@@ -407,15 +409,25 @@ fn info_save_cipher_section_round_trip() {
         }
     });
 
-    // The written file must contain the cipher-pass map with the digest and key.
+    // The written file must contain the cipher-pass map with the digest and key. Since round
+    // 21B the format-6 writer base64-encodes non-SHA-1 keys on write (info.c:482-489, upstream
+    // 528a84366a15), so the stored key is base64 of the pass bytes, not the bytes themselves.
     let text = written.log_text();
-    assert!(text.contains("cipher-pass={\"0\":{\"digest\":\"sha256\",\"key\":\"FteZ0RH3"));
+    let key_b64 = crate_types::encode_to_str(EncodingType::Base64, &key);
+    assert!(
+        text.contains(&format!(
+            "cipher-pass={{\"0\":{{\"digest\":\"sha256\",\"key\":\"{}\"}}}}",
+            key_b64.log_text()
+        )),
+        "written cipher map must base64-encode the key: {text}"
+    );
 
-    // And it must parse back to the same key.
+    // And it must parse back to the same key (the loader decodes the 32-byte base64).
     let ib = InfoBackup::load_from_bytes(written.bytes()).expect("written info must load");
-    let cipher_spec = ib.cipher_spec.expect("cipher spec must be present");
+    let cipher_spec = crate_info::info::info_cipher_spec_from_map(&ib.cipher_spec_map)
+        .expect("cipher spec must be present");
     assert_eq!(cipher_spec.digest(), HASH_TYPE_SHA256);
-    assert_eq!(cipher_spec.pass(), SUBKEY_TEXT_48.as_bytes());
+    assert_eq!(cipher_spec.pass(), key.as_slice());
 }
 
 // ──── info_load aggregation ────────────────────────────────────────────

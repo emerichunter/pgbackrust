@@ -1580,14 +1580,19 @@ mod tests {
         let system_id: u64 = 7696811664993587904;
         let format = crate_format::format::REPOSITORY_FORMAT_5;
 
-        let archive = InfoArchive::new(PG_VERSION_16, system_id, format);
-        info_archive_save_file(&archive, archive_dir.join("archive.info").to_str().unwrap())
-            .expect("save archive.info");
+        let archive = InfoArchive::new(PG_VERSION_16, system_id, format, None);
+        info_archive_save_file(
+            &archive,
+            archive_dir.join("archive.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
+        )
+        .expect("save archive.info");
 
-        let mut backup = InfoBackup::new(PG_VERSION_16, system_id, 202309051, format);
+        let mut backup = InfoBackup::new(PG_VERSION_16, system_id, 202309051, format, None);
         info_backup_save_file(
             &mut backup,
             backup_dir.join("backup.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save backup.info");
     }
@@ -1748,10 +1753,12 @@ mod tests {
         let pg_catalog_version: u32 = 202309051;
 
         // Write archive.info (same as no-backup case).
-        let archive = crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format);
+        let archive =
+            crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format, None);
         crate_info::info_archive::info_archive_save_file(
             &archive,
             archive_dir.join("archive.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save archive.info");
 
@@ -1761,6 +1768,7 @@ mod tests {
             system_id,
             pg_catalog_version,
             format,
+            None,
         );
 
         let backup_data = crate_info::info_backup::InfoBackupData {
@@ -1801,6 +1809,7 @@ mod tests {
         info_backup_save_file(
             &mut backup,
             backup_dir.join("backup.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save backup.info");
     }
@@ -1871,10 +1880,12 @@ mod tests {
         let pg_catalog_version: u32 = 202309051;
 
         // Write archive.info.
-        let archive = crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format);
+        let archive =
+            crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format, None);
         crate_info::info_archive::info_archive_save_file(
             &archive,
             archive_dir.join("archive.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save archive.info");
 
@@ -1884,6 +1895,7 @@ mod tests {
             system_id,
             pg_catalog_version,
             format,
+            None,
         );
 
         // Full backup: 20261020-191955F
@@ -1966,6 +1978,7 @@ mod tests {
         info_backup_save_file(
             &mut backup,
             backup_dir.join("backup.info").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save backup.info");
     }
@@ -2087,7 +2100,8 @@ mod tests {
         let pg_catalog_version: u32 = 202309051;
 
         // Write archive.info encrypted.
-        let archive = crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format);
+        let archive =
+            crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format, None);
         let archive_bytes = archive.save_to_bytes().bytes().to_vec();
         let enc_archive = encrypt_one_shot(
             cipher_pass.as_bytes(),
@@ -2106,6 +2120,7 @@ mod tests {
             system_id,
             pg_catalog_version,
             format,
+            None,
         );
 
         let backup_data = crate_info::info_backup::InfoBackupData {
@@ -2161,11 +2176,13 @@ mod tests {
         info_archive_save_file(
             &archive,
             archive_dir.join("archive.info.plain").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save archive.info plain");
         info_backup_save_file(
             &mut backup,
             backup_dir.join("backup.info.plain").to_str().unwrap(),
+            &crate_crypto::spec::CipherSpec::none(),
         )
         .expect("save backup.info plain");
     }
