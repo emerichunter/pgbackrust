@@ -19,6 +19,7 @@ Start here: [AGENTS.md](AGENTS.md) — the operating manual, and mandatory readi
 - [Performance and efficiency](docs/PERFORMANCE_AND_EFFICIENCY.md) — where a rewrite can win, the kernel features worth waiting for, and the cost model behind both
 - [Benchmarks](docs/BENCHMARKS.md) — the measurement protocol results, once a command runs end to end
 - [Upstream sync](docs/UPSTREAM_SYNC.md) — the daily duty of tracking upstream changes
+- [Security policy](docs/SECURITY.md) — how to report a vulnerability privately, and what is in scope
 
 ## Status
 
