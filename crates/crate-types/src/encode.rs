@@ -11,7 +11,8 @@
 //! - **Base64** (`encodingBase64`): standard alphabet `A-Za-z0-9+/` with `=` padding.
 //!   Error messages match upstream exactly.
 //! - **Base64Url** (`encodingBase64Url`): URL-safe alphabet `A-Za-z0-9-_` without padding.
-//!   Decode is unsupported upstream (throws `"unsupported"`).
+//!   Decode accepts unpadded input whose length mod 4 is 0, 2 or 3; error messages are
+//!   `"base64url size N is not valid"` and `"base64url invalid character found at position N"`.
 
 use crate::String;
 use std::fmt;
@@ -322,6 +323,81 @@ fn b64url_encode(dest: &mut Vec<u8>, source: &[u8]) {
     }
 }
 
+// Base64Url decode: same unpadded rules as upstream `decodeToBinBase64Url`, which validates the
+// whole string before writing anything, so a bad character leaves the destination untouched.
+fn b64url_value(byte: u8) -> i32 {
+    if byte.is_ascii_uppercase() {
+        return (byte - b'A') as i32;
+    }
+    if byte.is_ascii_lowercase() {
+        return (byte - b'a' + 26) as i32;
+    }
+    if byte.is_ascii_digit() {
+        return (byte - b'0' + 52) as i32;
+    }
+    if byte == b'-' {
+        return 62;
+    }
+    if byte == b'_' {
+        return 63;
+    }
+    -1
+}
+
+fn b64url_validate(source: &[u8]) -> Result<(), EncodeError> {
+    let slen = source.len();
+
+    // A final group without padding has two or three characters, so a remainder of 1 is invalid
+    if slen % 4 == 1 {
+        return Err(EncodeError::from_fmt(format!(
+            "base64url size {slen} is not valid",
+        )));
+    }
+
+    for (pos, byte) in source.iter().enumerate() {
+        if b64url_value(*byte) == -1 {
+            return Err(EncodeError::from_fmt(format!(
+                "base64url invalid character found at position {pos}",
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn b64url_decode_size(source: &[u8]) -> Result<usize, EncodeError> {
+    b64url_validate(source)?;
+
+    // Three bytes from each 4 character group, two from 3 characters, one from 2 characters
+    let slen = source.len();
+    Ok(slen / 4 * 3 + if slen % 4 == 0 { 0 } else { slen % 4 - 1 })
+}
+
+fn b64url_decode(dest: &mut Vec<u8>, source: &[u8]) -> Result<(), EncodeError> {
+    b64url_validate(source)?;
+
+    let mut i = 0;
+    while i < source.len() {
+        let group_size = std::cmp::min(4, source.len() - i);
+        let mut value = [0u32; 4];
+        for (idx, byte) in source[i..i + group_size].iter().enumerate() {
+            value[idx] = b64url_value(*byte) as u32;
+        }
+
+        dest.push((value[0] << 2 | value[1] >> 4) as u8);
+        if group_size > 2 {
+            dest.push((value[1] << 4 | value[2] >> 2) as u8);
+        }
+        if group_size > 3 {
+            dest.push((value[2] << 6 | value[3]) as u8);
+        }
+
+        i += 4;
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Public API matching encode.h
 // ---------------------------------------------------------------------------
@@ -355,7 +431,7 @@ pub fn encode_to_str(_type: EncodingType, source: &[u8]) -> String {
 pub fn decode_to_bin_size(_type: EncodingType, source: &[u8]) -> Result<usize, EncodeError> {
     match _type {
         EncodingType::Base64 => b64_decode_size(source),
-        EncodingType::Base64Url => Err(EncodeError::from_str("unsupported")),
+        EncodingType::Base64Url => b64url_decode_size(source),
         EncodingType::Hex => hex_decode_size(source),
     }
 }
@@ -368,7 +444,10 @@ pub fn decode_to_bin(_type: EncodingType, source: &[u8]) -> Result<Vec<u8>, Enco
             b64_decode(&mut buf, source)?;
             Ok(buf)
         }
-        EncodingType::Base64Url => Err(EncodeError::from_str("unsupported")),
+        EncodingType::Base64Url => {
+            b64url_decode(&mut buf, source)?;
+            Ok(buf)
+        }
         EncodingType::Hex => {
             hex_decode(source, &mut buf)?;
             Ok(buf)

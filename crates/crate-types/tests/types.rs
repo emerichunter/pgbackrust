@@ -366,11 +366,118 @@ fn base64url_encode_full_with_crlf_and_null() {
 }
 
 #[test]
-fn base64url_decode_unsupported() {
-    let err = decode_to_bin_size(EncodingType::Base64Url, b"c3").expect_err("unsupported");
-    assert_eq!(err.message(), "unsupported");
-    let err = decode_to_bin(EncodingType::Base64Url, b"c3").expect_err("unsupported");
-    assert_eq!(err.message(), "unsupported");
+fn base64url_decode_full_with_crlf_and_null() {
+    let enc = b"c3RyaW5nX3RvX2VuY29kZQ0KAA";
+    let decoded = decode_to_bin(EncodingType::Base64Url, enc).expect("decode");
+    assert_eq!(decoded, TEST_ENCODE_STR_WITH_NULL);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, enc).expect("size"),
+        TEST_ENCODE_STR_WITH_NULL.len(),
+    );
+}
+
+#[test]
+fn base64url_decode_full_with_crlf() {
+    let enc = b"c3RyaW5nX3RvX2VuY29kZQ0K";
+    let decoded = decode_to_bin(EncodingType::Base64Url, enc).expect("decode");
+    assert_eq!(decoded, TEST_ENCODE_STR);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, enc).expect("size"),
+        TEST_ENCODE_STR.len(),
+    );
+}
+
+#[test]
+fn base64url_decode_two_char_group() {
+    let decoded = decode_to_bin(EncodingType::Base64Url, b"c3Q").expect("decode");
+    assert_eq!(decoded, &TEST_ENCODE_STR[..2]);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, b"c3Q").expect("size"),
+        2
+    );
+}
+
+#[test]
+fn base64url_decode_one_char_group() {
+    let decoded = decode_to_bin(EncodingType::Base64Url, b"cw").expect("decode");
+    assert_eq!(decoded, &TEST_ENCODE_STR[..1]);
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, b"cw").expect("size"),
+        1
+    );
+}
+
+#[test]
+fn base64url_decode_empty() {
+    assert_eq!(
+        decode_to_bin(EncodingType::Base64Url, b"").expect("decode"),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, b"").expect("size"),
+        0
+    );
+}
+
+#[test]
+fn base64url_decode_url_alphabet() {
+    assert_eq!(
+        decode_to_bin(EncodingType::Base64Url, b"-_-_").expect("decode"),
+        &[0xfb, 0xff, 0xbf],
+    );
+    assert_eq!(
+        decode_to_bin_size(EncodingType::Base64Url, b"-_-_").expect("size"),
+        3
+    );
+}
+
+#[test]
+fn base64url_decode_size_not_valid() {
+    let err = decode_to_bin(EncodingType::Base64Url, b"c3Ryc").expect_err("size");
+    assert_eq!(err.message(), "base64url size 5 is not valid");
+    let err = decode_to_bin_size(EncodingType::Base64Url, b"c3Ryc").expect_err("size");
+    assert_eq!(err.message(), "base64url size 5 is not valid");
+}
+
+#[test]
+fn base64url_decode_invalid_character_padding() {
+    let err = decode_to_bin(EncodingType::Base64Url, b"cw==").expect_err("padding");
+    assert_eq!(
+        err.message(),
+        "base64url invalid character found at position 2"
+    );
+}
+
+#[test]
+fn base64url_decode_invalid_character_standard_alphabet() {
+    let err = decode_to_bin(EncodingType::Base64Url, b"c+/").expect_err("plus slash");
+    assert_eq!(
+        err.message(),
+        "base64url invalid character found at position 1"
+    );
+}
+
+#[test]
+fn base64url_decode_invalid_character_non_ascii() {
+    let err = decode_to_bin(EncodingType::Base64Url, b"c\xc3\xa9").expect_err("non ascii");
+    assert_eq!(
+        err.message(),
+        "base64url invalid character found at position 1"
+    );
+}
+
+#[test]
+fn base64url_round_trip() {
+    for len in 0..=TEST_ENCODE_STR_WITH_NULL.len() {
+        let source = &TEST_ENCODE_STR_WITH_NULL[..len];
+        let enc = encode_to_str(EncodingType::Base64Url, source);
+        let decoded = decode_to_bin(EncodingType::Base64Url, enc.bytes()).expect("round trip");
+        assert_eq!(decoded, source, "round trip at length {len}");
+        assert_eq!(
+            decode_to_bin_size(EncodingType::Base64Url, enc.bytes()).expect("size"),
+            len,
+        );
+    }
 }
 
 // -------------------------------------------------------------------------------
