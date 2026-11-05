@@ -201,6 +201,11 @@ format-6 write/read surface are covered for the stanza lifecycle. Dependent-file
   oracle `stanza-create` → our `info --output=json` byte-identical (`cmp`); `12345678`/`x` rejected
   with exit 32 at format 6 and accepted at format 5, example prefix rejected with exit 32 at both
   formats, empty repo directories after every rejection.
+- **Console-text residual:** the error *message text* and exit code match the oracle
+  byte-for-byte, but our binary renders errors as `ERROR: {message}` on stderr while upstream emits
+  `P00   ERROR: [032]: {message}` on **stdout** through its log system. The command-layer
+  renderer (round 9a) is out of scope for this round; the differential comparison above asserts
+  message text and exit code.
 
 ### crate-config (row: Core subsystems)
 
