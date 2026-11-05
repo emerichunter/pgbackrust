@@ -161,11 +161,6 @@
    "status": "ported"
   },
   {
-   "pattern": "src/common/regExp/",
-   "crate": "crate-types",
-   "status": "pending"
-  },
-  {
    "pattern": "src/common/encode.c",
    "crate": "crate-types",
    "status": "ported"
@@ -182,6 +177,21 @@
   },
   {
    "pattern": "src/common/exec.c",
+   "crate": "crate-system",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/ini",
+   "crate": "crate-config",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/log",
+   "crate": "crate-log",
+   "status": "ported"
+  },
+  {
+   "pattern": "src/common/regExp/",
    "crate": "crate-system",
    "status": "ported"
   },
