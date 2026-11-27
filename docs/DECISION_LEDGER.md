@@ -86,7 +86,7 @@ the workspace stays free of both `unsafe` and platform branching.
 
 ### D2. TLS — needed at the protocol round, not before
 
-**Option A — `rustls` with the default `aws-lc-rs` provider (recommended).**
+**Option A — `rustls` with the default `aws-lc-rs` provider (fallback).**
 
 - Parity: full (TLS 1.2/1.3, client and server).
 - C: **+1** (AWS-LC, C and assembly), plus its build chain.
@@ -113,9 +113,20 @@ by construction.
 **Option D — no TLS.** Parity broken for https repositories, TLS protocol mode, S3, Azure.
 **Rejected.**
 
-**Recommendation: rustls + aws-lc-rs.** Accept that this is the third deliberate C dependency, and
-say so in public rather than pretending otherwise. It is isolated, well-audited, and the alternative
-is either immaturity or OpenSSL everywhere.
+**Decision (user, 2026-11-27): Option B, the `openssl` crate, with Option A as the fallback.**
+
+The deciding fact is `tls-cipher-12` / `tls-cipher-13`. Upstream applies them through
+`SSL_CTX_set_cipher_list()` and `SSL_CTX_set_ciphersuites()` (`src/common/io/tls/common.c:263-277`):
+they are OpenSSL cipher strings. rustls does not accept them — its TLS 1.2 suites are a fixed set
+and it exposes no equivalent — so choosing rustls would force a documented deviation in
+`docs/COMPATIBILITY_CONTRACT.md` on two operator-visible options. `openssl` is the same stack as
+upstream, so the cipher-list semantics and their quirks agree by construction.
+
+Accepted cost, recorded rather than softened: the **third** C dependency, and a **system** OpenSSL
+rather than a vendored one, which brings version drift across distributions. Option A
+(`rustls` + `aws-lc-rs`) stays as the fallback if that system dependency proves unworkable; it is
+isolated and well-audited and would buy FIPS-capable crypto, at the price of the documented
+deviation above.
 
 ### D3. XML — decided, wiring pending
 
@@ -183,16 +194,17 @@ Reading the three axes together:
 - **D1 rustix**: parity full, C unchanged, +4 to +6 crates. This is the highest-value dependency in
   the project, because it is what makes the storage layer a real replacement rather than a
   lookalike.
-- **D2 rustls + aws-lc-rs**: parity full, C goes from two libraries to three, +15 crates. Unavoidable
-  for https and TLS protocol mode.
+- **D2 openssl (rustls + aws-lc-rs as fallback)**: parity full, including the `tls-cipher-12` /
+  `tls-cipher-13` cipher-string options. C goes from two libraries to three (OpenSSL or AWS-LC) and
+  a system library enters the graph. Unavoidable for https and TLS protocol mode.
 - **D3 quick-xml**: parity full for XML surfaces, C unchanged, +2 crates.
 - **D4 russh**: parity full for sftp, C unchanged, +10 crates.
 - **D5 TZif reader**: parity full, no cost.
 - **D6 numeric IDs + passwd lookup**: parity full in practice, one documented edge case.
 
-If every recommendation is taken, the end state is roughly: **three C libraries (libzstd, liblz4, AWS-LC),
-about 45 to 55 external crates in the graph, and complete one-for-one parity.** No C in code we
-own, no async runtime, no serde in the wire formats, and the compatibility surfaces still our own.
+If every recommendation is taken, the end state is roughly: **three C libraries (libzstd, liblz4, and
+OpenSSL), a few dozen external crates in the graph, and complete one-for-one parity.** No C in code
+we own, no async runtime, no serde in the wire formats, and the compatibility surfaces still our own.
 
 The alternative end state, with zero C and near-zero crates, is a backup tool missing zst
 repositories, https repositories, TLS protocol mode, S3, Azure, sftp, `flock` safety and mtime
@@ -204,6 +216,7 @@ Decisions are made when the round needs them, never in advance, and never silent
 
 - **D1** — next storage round, this week. Blocks real posix parity.
 - **D3** — when xml output or the S3 backend is ported.
-- **D2** — protocol round. Requires a deliberate approval, because it is the second C dependency.
+- **D2** — protocol round. Decided 2026-11-27 (openssl, rustls + aws-lc-rs as fallback). It is the
+  third C dependency and a system-library dependency, so the choice is recorded rather than assumed.
 - **D4** — sftp backend round.
 - **D5, D6** — whenever the affected output is first rendered.
