@@ -243,6 +243,50 @@ pub fn cipher_pass_generated(cipher_spec: &CipherSpec) -> bool {
         && delta_distinct >= CIPHER_PASS_GENERATED_DISTINCT_MIN as u32
 }
 
+/// Error message when the passphrase is a documentation example (action is `Some`).
+#[must_use]
+pub fn example_pass_error_msg(option_name: &str) -> String {
+    format!(
+        "option '{}' must not be the example passphrase from the documentation\n\
+        HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+        option_name,
+    )
+}
+
+/// Warning message when the passphrase is a documentation example (action is `None`).
+#[must_use]
+pub fn example_pass_warn_msg(option_name: &str) -> String {
+    format!(
+        "option '{}' should not be the example passphrase from the documentation\n\
+        HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+        change it with stanza-rekey.",
+        option_name,
+    )
+}
+
+/// Error message when the passphrase is not generated at format >= 6 (action is `Some`).
+#[must_use]
+pub fn generated_pass_error_msg(option_name: &str, action: &str) -> String {
+    format!(
+        "option '{}' must be at least 256 random bits encoded as hex, base64, or base64url to {} at \
+        repository format {REPOSITORY_FORMAT_6} or higher\n\
+        HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+        option_name, action,
+    )
+}
+
+/// Warning message when the passphrase is not generated at format >= 6 (action is `None`).
+#[must_use]
+pub fn generated_pass_warn_msg(option_name: &str) -> String {
+    format!(
+        "option '{}' should be at least 256 random bits encoded as hex, base64, or base64url at \
+        repository format {REPOSITORY_FORMAT_6} or higher\n\
+        HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+        change it with stanza-rekey.",
+        option_name,
+    )
+}
+
 /// Validate the passphrase of an encrypted repository. Errors when the passphrase is a
 /// documentation example or, at Format >= 6, does not look generated. The `action` parameter
 /// completes the error message, e.g. `"create a stanza"`. When `action` is `None`, warn instead
@@ -269,23 +313,14 @@ pub fn stanza_cipher_pass_check(
                 Some(_) => {
                     return Err(Error::throw(
                         error_type("option-invalid-value"),
-                        format!(
-                            "option '{}' must not be the example passphrase from the documentation\n\
-                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
-                            option_name,
-                        ),
+                        example_pass_error_msg(option_name),
                     ));
                 }
                 None => {
                     log_warn(
                         "command/stanza/common",
                         "stanzaCipherPassCheck",
-                        &format!(
-                            "option '{}' should not be the example passphrase from the documentation\n\
-                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
-                            change it with stanza-rekey.",
-                            option_name,
-                        ),
+                        &example_pass_warn_msg(option_name),
                     )?;
                 }
             }
@@ -298,25 +333,14 @@ pub fn stanza_cipher_pass_check(
                 Some(action_str) => {
                     return Err(Error::throw(
                         error_type("option-invalid-value"),
-                        format!(
-                            "option '{}' must be at least 256 random bits encoded as hex, base64, or base64url to {} at \
-                            repository format {REPOSITORY_FORMAT_6} or higher\n\
-                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
-                            option_name, action_str,
-                        ),
+                        generated_pass_error_msg(option_name, action_str),
                     ));
                 }
                 None => {
                     log_warn(
                         "command/stanza/common",
                         "stanzaCipherPassCheck",
-                        &format!(
-                            "option '{}' should be at least 256 random bits encoded as hex, base64, or base64url at \
-                            repository format {REPOSITORY_FORMAT_6} or higher\n\
-                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
-                            change it with stanza-rekey.",
-                            option_name,
-                        ),
+                        &generated_pass_warn_msg(option_name),
                     )?;
                 }
             }
@@ -656,6 +680,206 @@ HINT: did an error occur during stanza-upgrade?",
 
 #[cfg(test)]
 mod tests {
+    use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CIPHER_TYPE_NONE, CipherSpec};
+
+    use super::{
+        CIPHER_PASS_EXAMPLE_PREFIX, REPOSITORY_FORMAT_6, example_pass_error_msg,
+        example_pass_warn_msg, generated_pass_error_msg, generated_pass_warn_msg,
+        stanza_cipher_pass_check,
+    };
+
+    const OPTION_NAME: &str = "repo1-cipher-pass";
+
+    // Verify every message function produces the exact expected bytes (trailing punctuation
+    // included). The warn messages end with `, and change it with stanza-rekey.`
+
+    #[test]
+    fn example_pass_error_msg_bytes() {
+        assert_eq!(
+            example_pass_error_msg(OPTION_NAME),
+            "option 'repo1-cipher-pass' must not be the example passphrase from the documentation\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+        );
+    }
+
+    #[test]
+    fn example_pass_warn_msg_bytes() {
+        assert_eq!(
+            example_pass_warn_msg(OPTION_NAME),
+            "option 'repo1-cipher-pass' should not be the example passphrase from the documentation\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+            change it with stanza-rekey.",
+        );
+    }
+
+    #[test]
+    fn generated_pass_error_msg_bytes() {
+        assert_eq!(
+            generated_pass_error_msg(OPTION_NAME, "create a stanza"),
+            "option 'repo1-cipher-pass' must be at least 256 random bits encoded as hex, base64, or base64url to \
+            create a stanza at repository format 6 or higher\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+        );
+    }
+
+    #[test]
+    fn generated_pass_warn_msg_bytes() {
+        assert_eq!(
+            generated_pass_warn_msg(OPTION_NAME),
+            "option 'repo1-cipher-pass' should be at least 256 random bits encoded as hex, base64, or base64url at \
+            repository format 6 or higher\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+            change it with stanza-rekey.",
+        );
+    }
+
+    // ─── warn path: action = None → Ok(()) ─────────────────────────────────────────
+
+    #[test]
+    fn warn_path_example_pass_format_5() {
+        assert!(
+            stanza_cipher_pass_check(
+                CIPHER_TYPE_AES_256_CBC,
+                5,
+                None,
+                CIPHER_PASS_EXAMPLE_PREFIX,
+                OPTION_NAME,
+                None,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn warn_path_example_pass_format_6() {
+        assert!(
+            stanza_cipher_pass_check(
+                CIPHER_TYPE_AES_256_CBC,
+                REPOSITORY_FORMAT_6,
+                None,
+                CIPHER_PASS_EXAMPLE_PREFIX,
+                OPTION_NAME,
+                None,
+            )
+            .is_ok()
+        );
+    }
+
+    /// A non-generated passphrase at format 6 with action = None returns Ok(()) — warn only.
+    #[test]
+    fn warn_path_non_generated_pass_format_6() {
+        assert!(
+            stanza_cipher_pass_check(
+                CIPHER_TYPE_AES_256_CBC,
+                REPOSITORY_FORMAT_6,
+                None,
+                "12345678",
+                OPTION_NAME,
+                Some(&CipherSpec::new(CIPHER_TYPE_AES_256_CBC, 0, "12345678".as_bytes(),).unwrap()),
+            )
+            .is_ok()
+        );
+    }
+
+    /// A generated-looking passphrase at format 6 with action = None returns Ok(()) — no warn.
+    #[test]
+    fn warn_path_generated_pass_format_6() {
+        assert!(
+            stanza_cipher_pass_check(
+                CIPHER_TYPE_AES_256_CBC,
+                REPOSITORY_FORMAT_6,
+                None,
+                "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=",
+                OPTION_NAME,
+                Some(
+                    &CipherSpec::new(
+                        CIPHER_TYPE_AES_256_CBC,
+                        0,
+                        "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=".as_bytes(),
+                    )
+                    .unwrap()
+                ),
+            )
+            .is_ok()
+        );
+    }
+
+    /// cipher_type = none → always Ok(()) regardless of passphrase
+    #[test]
+    fn warn_path_cipher_none_format_any() {
+        for format in [0, 5, REPOSITORY_FORMAT_6] {
+            assert!(
+                stanza_cipher_pass_check(
+                    CIPHER_TYPE_NONE,
+                    format,
+                    None,
+                    CIPHER_PASS_EXAMPLE_PREFIX,
+                    OPTION_NAME,
+                    None,
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn warn_path_cipher_none_example_format_6() {
+        let cipher_spec = CipherSpec::new(
+            CIPHER_TYPE_AES_256_CBC,
+            0,
+            CIPHER_PASS_EXAMPLE_PREFIX.as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            stanza_cipher_pass_check(
+                CIPHER_TYPE_NONE,
+                REPOSITORY_FORMAT_6,
+                None,
+                CIPHER_PASS_EXAMPLE_PREFIX,
+                OPTION_NAME,
+                Some(&cipher_spec),
+            )
+            .is_ok()
+        );
+    }
+
+    // ─── error path: action = Some(...) → Err with class option-invalid-value ─────────
+
+    #[test]
+    fn error_path_example_pass_format_6() {
+        let err = stanza_cipher_pass_check(
+            CIPHER_TYPE_AES_256_CBC,
+            REPOSITORY_FORMAT_6,
+            Some("create a stanza"),
+            CIPHER_PASS_EXAMPLE_PREFIX,
+            OPTION_NAME,
+            None,
+        )
+        .expect_err("example passphrase must be rejected");
+        assert_eq!(err.error_type(), super::error_type("option-invalid-value"));
+        assert_eq!(err.message(), example_pass_error_msg(OPTION_NAME));
+    }
+
+    #[test]
+    fn error_path_non_generated_pass_format_6() {
+        let err = stanza_cipher_pass_check(
+            CIPHER_TYPE_AES_256_CBC,
+            REPOSITORY_FORMAT_6,
+            Some("create a stanza"),
+            "12345678",
+            OPTION_NAME,
+            Some(&CipherSpec::new(CIPHER_TYPE_AES_256_CBC, 0, "12345678".as_bytes()).unwrap()),
+        )
+        .expect_err("non-generated passphrase must be rejected");
+        assert_eq!(err.error_type(), super::error_type("option-invalid-value"));
+        assert_eq!(
+            err.message(),
+            generated_pass_error_msg(OPTION_NAME, "create a stanza"),
+        );
+    }
+
+    // ─── format_error_info_is_available (existing guard) ─────────────────────────────
+
     #[test]
     fn format_error_info_is_available() {
         // Guard against a deleted error-table entry used by the mismatch path.
