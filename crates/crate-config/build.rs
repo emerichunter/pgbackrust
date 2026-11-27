@@ -1,8 +1,8 @@
 //! Build script for crate-config.
 //!
 //! Reads the upstream pgBackRest `build/config.yaml` and generates:
-//! - `ConfigCommand` enum (all 22 command variants)
-//! - `ConfigOption` enum (all 202 option variants)
+//! - `ConfigCommand` enum (all 23 command variants)
+//! - `ConfigOption` enum (all 208 option variants)
 //! - A const array of `OptionMeta` carrying type, default, min/max per option
 //! - A sorted static name table behind `OPTION_MAP` for option-name lookup
 //!
@@ -518,7 +518,7 @@ fn main() {
     let opt_node = root.get("option").expect("root.option must exist");
 
     let command_names: Vec<String> = cmd_node.keys().iter().map(|k| (*k).to_string()).collect();
-    assert_eq!(command_names.len(), 22, "expected 22 commands");
+    assert_eq!(command_names.len(), 23, "expected 23 commands");
 
     let option_names: Vec<String> = opt_node.keys().iter().map(|k| (*k).to_string()).collect();
     let option_count = option_names.len();

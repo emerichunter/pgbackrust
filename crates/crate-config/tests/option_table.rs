@@ -3,13 +3,14 @@
 //!
 //! The test parses `/root/pgbackrest/src/config/config.auto.h` to extract
 //! option names (`CFGOPT_*` defines) and command names (`CFGCMD_*` defines),
-//! then cross-checks every entry in the generated tables. All 202 options and
-//! 22 commands are verified — not a sample. If the header cannot be parsed
+//! then cross-checks every entry in the generated tables. All 208 options and
+//! 23 commands are verified — not a sample. If the header cannot be parsed
 //! the test panics rather than skipping.
 
 use crate_config::options::{COMMANDS, OPTIONS, OptionDef};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Command;
 
 // ---------------------------------------------------------------------------
 // Parse config.auto.h — extract option and command names
@@ -271,18 +272,32 @@ fn clean_default(raw: &str) -> String {
 
 #[test]
 fn test_option_count() {
-    assert_eq!(OPTIONS.len(), 202, "expected 202 options");
-    assert_eq!(COMMANDS.len(), 22, "expected 22 commands");
+    assert_eq!(OPTIONS.len(), 208, "expected 208 options");
+    assert_eq!(COMMANDS.len(), 23, "expected 23 commands");
+}
+
+fn read_upstream_auto_h() -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg("/root/pgbackrest")
+        .arg("show")
+        .arg("8a4119022064:src/config/config.auto.h")
+        .output()
+        .expect("FAIL: cannot run `git show` to read upstream config.auto.h");
+
+    if !output.status.success() {
+        panic!("FAIL: `git show 8a4119022064:src/config/config.auto.h` failed");
+    }
+
+    String::from_utf8(output.stdout).expect("auto.h from git is not valid UTF-8")
 }
 
 #[test]
 fn test_option_names_contain_auto_h() {
-    let auto_h_path = Path::new("/root/pgbackrest/src/config/config.auto.h");
-    let auto_h = std::fs::read_to_string(auto_h_path)
-        .expect("FAIL: cannot read config.auto.h — test must fail, not skip");
+    let auto_h = read_upstream_auto_h();
 
     let header_opts = parse_header_option_names(&auto_h);
-    // config.auto.h has ~103 option defines; the Rust table has 202 because
+    // config.auto.h has ~103 option defines; the Rust table has 208 because
     // many options (e.g. repo1-host, pg1-path) are generated from the YAML
     // with per-index variants that don't get their own #define.
     assert!(
@@ -460,15 +475,52 @@ fn test_well_known_options() {
     assert_eq!(archive_timeout.allow_range, Some("[100ms, 1d]"));
 }
 
+/// Verify the six options added in upstream commit 8a4119022 are present with the expected type.
+///
+/// Types are read directly from the vendored config.yaml (crates/crate-config/spec/config.yaml).
+/// `repo-gcs-kms-key-name` has no explicit `type` because it inherits from `repo-gcs-bucket`;
+/// its generated entry will have an empty string type. Options with `inherit` resolve type
+/// at the C build system level, not in the YAML itself.
+#[test]
+fn test_new_options_from_8a4119022() {
+    let find = |name: &str| -> &OptionDef {
+        OPTIONS
+            .iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("option '{}' not found", name))
+    };
+
+    let opts: &[(&str, &str)] = &[
+        ("pg-io-mode", "string-id"),
+        ("repo-cipher-pass-old", "string"),
+        ("repo-gcs-kms-key-name", ""), // inherits from repo-gcs-bucket, no explicit type
+        ("repo-io-mode", "string-id"),
+        ("repo-s3-kms-context", "hash"),
+        ("tls-min-version", "string"),
+    ];
+
+    for (name, expected_type) in opts {
+        let opt = find(name);
+        let actual = opt.opt_type.to_string();
+        assert_eq!(
+            actual,
+            expected_type.to_string(),
+            "type mismatch for new option '{}': expected {:?}, got {:?}",
+            name,
+            expected_type,
+            actual
+        );
+    }
+}
+
 #[test]
 fn test_command_names_match_auto_h() {
-    let auto_h_path = Path::new("/root/pgbackrest/src/config/config.auto.h");
-    let auto_h = std::fs::read_to_string(auto_h_path).expect("FAIL: cannot read config.auto.h");
+    let auto_h = read_upstream_auto_h();
 
     let header_cmds = parse_header_command_names(&auto_h);
     assert!(
-        header_cmds.len() >= 22,
-        "config.auto.h has {} CFGCMD_* defines, expected at least 22",
+        header_cmds.len() >= 23,
+        "config.auto.h has {} CFGCMD_* defines, expected at least 23",
         header_cmds.len()
     );
 

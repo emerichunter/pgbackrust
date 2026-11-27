@@ -9,8 +9,8 @@
 //! `build.rs` reads the upstream `build/config.yaml` and writes `$OUT_DIR/generated.rs`,
 //! which this module includes. The generated code provides:
 //!
-//! - [`ConfigCommand`] — enum of all 22 pgBackRest commands with [`Display`] returning the YAML name.
-//! - [`ConfigOption`] — enum of all 202 pgBackRest options with [`Display`] returning the YAML name.
+//! - [`ConfigCommand`] — enum of all 23 pgBackRest commands with [`Display`] returning the YAML name.
+//! - [`ConfigOption`] — enum of all 208 pgBackRest options with [`Display`] returning the YAML name.
 //! - [`ConfigOptionType`] — type tag for each option value type.
 //! - [`OptionMeta`] — static array indexed by [`ConfigOption`] discriminant, carrying type,
 //!   default value, min/max range, and boolean flags (negate, reset, internal, secure).
@@ -182,6 +182,7 @@ mod tests {
             ("server-ping", ConfigCommand::ServerPing),
             ("stanza-create", ConfigCommand::StanzaCreate),
             ("stanza-delete", ConfigCommand::StanzaDelete),
+            ("stanza-rekey", ConfigCommand::StanzaRekey),
             ("stanza-upgrade", ConfigCommand::StanzaUpgrade),
             ("start", ConfigCommand::Start),
             ("stop", ConfigCommand::Stop),
@@ -207,7 +208,7 @@ mod tests {
     /// The generated file compiles and produces a valid module.
     #[test]
     fn test_build_rs_generated_file_integrity() {
-        assert_eq!(CFG_COMMAND_TOTAL, 22, "expected CFG_COMMAND_TOTAL = 22");
+        assert_eq!(CFG_COMMAND_TOTAL, 23, "expected CFG_COMMAND_TOTAL = 23");
         const { assert!(CFG_OPTION_TOTAL > 0, "expected CFG_OPTION_TOTAL > 0") };
         assert!(
             OPTION_MAP.len() >= CFG_OPTION_TOTAL,
@@ -215,10 +216,10 @@ mod tests {
         );
     }
 
-    /// CFG_COMMAND_TOTAL must be exactly 22.
+    /// CFG_COMMAND_TOTAL must be exactly 23.
     #[test]
     fn test_config_command_count_matches_upstream() {
-        assert_eq!(CFG_COMMAND_TOTAL, 22, "upstream has 22 commands");
+        assert_eq!(CFG_COMMAND_TOTAL, 23, "upstream has 23 commands");
     }
 
     /// A few options should have correct defaults.

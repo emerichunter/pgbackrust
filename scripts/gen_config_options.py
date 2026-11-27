@@ -387,6 +387,7 @@ def generate():
 
     # OptionDef struct
     lines.append("/// Definition of a single configuration option.")
+    lines.append("#[derive(Debug)]")
     lines.append("#[allow(missing_docs)]")
     lines.append("pub struct OptionDef {")
     lines.append("    pub name: &'static str,")
@@ -411,6 +412,7 @@ def generate():
 
     # CommandDef struct
     lines.append("/// Definition of a single command.")
+    lines.append("#[derive(Debug)]")
     lines.append("#[allow(missing_docs)]")
     lines.append("pub struct CommandDef {")
     lines.append("    pub name: &'static str,")
