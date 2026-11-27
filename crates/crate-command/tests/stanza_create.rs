@@ -318,12 +318,12 @@ const CIPHER_PASS_FMT6: &str = "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=";
 /// The generated-check error upstream raises when the passphrase does not look generated.
 const GENERATED_ERROR: &str = "option 'repo1-cipher-pass' must be at least 256 random bits \
 encoded as hex, base64, or base64url to create a stanza at repository format 6 or higher\n\
-HINT: generate a passphrase with 'openssl rand -base64 32'.";
+HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.";
 
 /// The example-passphrase error upstream raises at every format.
 const EXAMPLE_ERROR: &str = "option 'repo1-cipher-pass' must not be the example passphrase from \
 the documentation\n\
-HINT: generate a passphrase with 'openssl rand -base64 32'.";
+HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.";
 
 /// Run stanza-create against a fresh repo for an encrypted stanza and assert it is rejected.
 fn expect_cipher_rejection(repo: &Path, format: u32, passphrase: &str, message: &str) {

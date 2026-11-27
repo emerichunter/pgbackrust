@@ -25,6 +25,7 @@ use crate_info::info_archive::{InfoArchive, info_archive_load_file, info_archive
 use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_backup_save_to_storage};
 use crate_info::info_pg::pg_version_to_str;
 use crate_log::log_info;
+use crate_log::log_warn;
 use crate_postgres::control::PgControl;
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
@@ -242,19 +243,87 @@ pub fn cipher_pass_generated(cipher_spec: &CipherSpec) -> bool {
         && delta_distinct >= CIPHER_PASS_GENERATED_DISTINCT_MIN as u32
 }
 
-/// The option name for `repo[N]-cipher-pass`, for use in error messages.
+/// Validate the passphrase of an encrypted repository. Errors when the passphrase is a
+/// documentation example or, at Format >= 6, does not look generated. The `action` parameter
+/// completes the error message, e.g. `"create a stanza"`. When `action` is `None`, warn instead
+/// of error. Mirrors `stanzaCipherPassCheck()` (common.c:86-130).
 ///
-/// Computed from the config when available; uses a typical `repo{N}` pattern otherwise so
-/// `stanza_create_repo` can be tested without a configured repository.
-fn cipher_pass_option_name(repo_idx: usize) -> String {
-    if crate_config::config::cfg_inited() {
-        crate_config::config::cfg_option_idx_name(
-            crate_config::ConfigOption::RepoCipherPass,
-            repo_idx,
-        )
-    } else {
-        format!("repo{}-cipher-pass", repo_idx + 1)
+/// Future call sites (`check`, `stanza-upgrade`) should guard this with `!repo-cipher-pass-old`:
+/// when the old passphrase option is set, the check is skipped since `stanza-rekey` validates
+/// the new passphrase. Mirrors `checkCipherPass()` (check.c) and `cmdStanzaUpgrade()` (upgrade.c).
+///
+/// # Errors
+/// `OptionInvalidValueError` when the passphrase fails validation and `action` is `Some(_)`.
+pub fn stanza_cipher_pass_check(
+    cipher_type: u64,
+    format: u32,
+    action: Option<&str>,
+    pass: &str,
+    option_name: &str,
+    cipher_spec: Option<&CipherSpec>,
+) -> Result<()> {
+    if cipher_type != CIPHER_TYPE_NONE {
+        // Error or warn when the passphrase is a documentation example
+        if pass.starts_with(CIPHER_PASS_EXAMPLE_PREFIX) {
+            match action {
+                Some(_) => {
+                    return Err(Error::throw(
+                        error_type("option-invalid-value"),
+                        format!(
+                            "option '{}' must not be the example passphrase from the documentation\n\
+                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+                            option_name,
+                        ),
+                    ));
+                }
+                None => {
+                    log_warn(
+                        "command/stanza/common",
+                        "stanzaCipherPassCheck",
+                        &format!(
+                            "option '{}' should not be the example passphrase from the documentation\n\
+                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+                            change it with stanza-rekey.",
+                            option_name,
+                        ),
+                    )?;
+                }
+            }
+        }
+        // Format >= 6 requires the passphrase to look generated
+        else if format >= REPOSITORY_FORMAT_6
+            && cipher_spec.is_none_or(|spec| !cipher_pass_generated(spec))
+        {
+            match action {
+                Some(action_str) => {
+                    return Err(Error::throw(
+                        error_type("option-invalid-value"),
+                        format!(
+                            "option '{}' must be at least 256 random bits encoded as hex, base64, or base64url to {} at \
+                            repository format {REPOSITORY_FORMAT_6} or higher\n\
+                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32'.",
+                            option_name, action_str,
+                        ),
+                    ));
+                }
+                None => {
+                    log_warn(
+                        "command/stanza/common",
+                        "stanzaCipherPassCheck",
+                        &format!(
+                            "option '{}' should be at least 256 random bits encoded as hex, base64, or base64url at \
+                            repository format {REPOSITORY_FORMAT_6} or higher\n\
+                            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+                            change it with stanza-rekey.",
+                            option_name,
+                        ),
+                    )?;
+                }
+            }
+        }
     }
+
+    Ok(())
 }
 
 /// Read `pg_control` directly from the configured PostgreSQL data directory.
@@ -362,37 +431,25 @@ pub fn stanza_create_repo(
             return Err(Error::throw(error_type("path-not-empty"), message));
         }
 
-        // ── Passphrase checks (create.c:177-205) ─────────────────────────────────────────────
-        if repo_cipher.cipher_type != CIPHER_TYPE_NONE {
-            let option_name = cipher_pass_option_name(repo_idx);
+        // ── Passphrase checks (create.c:81) ────────────────────────────────────────────────
+        {
+            let option_name = if crate_config::config::cfg_inited() {
+                crate_config::config::cfg_option_idx_name(
+                    crate_config::ConfigOption::RepoCipherPass,
+                    repo_idx,
+                )
+            } else {
+                format!("repo{}-cipher-pass", repo_idx + 1)
+            };
 
-            // Error when the passphrase is a documentation example (create.c:180-187).
-            if repo_cipher.pass.starts_with(CIPHER_PASS_EXAMPLE_PREFIX) {
-                return Err(Error::throw(
-                    error_type("option-invalid-value"),
-                    format!(
-                        "option '{}' must not be the example passphrase from the documentation\n\
-HINT: generate a passphrase with 'openssl rand -base64 32'.",
-                        option_name
-                    ),
-                ));
-            }
-
-            // Format >= 6 requires the passphrase to look generated (create.c:190-202).
-            if format >= REPOSITORY_FORMAT_6 {
-                let spec = repo_cipher.to_spec();
-                if !cipher_pass_generated(&spec) {
-                    return Err(Error::throw(
-                        error_type("option-invalid-value"),
-                        format!(
-                            "option '{}' must be at least 256 random bits encoded as hex, base64, \
-or base64url to create a stanza at repository format {REPOSITORY_FORMAT_6} or higher\n\
-HINT: generate a passphrase with 'openssl rand -base64 32'.",
-                            option_name
-                        ),
-                    ));
-                }
-            }
+            stanza_cipher_pass_check(
+                repo_cipher.cipher_type,
+                format,
+                Some("create a stanza"),
+                &repo_cipher.pass,
+                &option_name,
+                Some(&repo_cipher.to_spec()),
+            )?;
         }
 
         // ── Generate cipher sub-keys for dependent files ────────────────────────────────────
