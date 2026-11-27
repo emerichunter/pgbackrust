@@ -187,6 +187,15 @@ classification runs.
 
 The daily classifier reported PORTED: 0 for this batch. Three of the four PENDING commits touch ported crates. Cause: `.upstream/modules.json` statuses are stale (crate-info, crate-types, crate-io, crate-error, crate-crypto, crate-storage, crate-postgres all still say `pending` despite being ported in the ledger), and the command paths map to crate names that do not exist (`crate-backup`, `crate-restore`, `crate-stanza`), because backup/restore/stanza-create landed inside crate-command. Net effect: any change to a ported command, info file, type, IO, crypto or storage module is silently filed as PENDING and never surfaces a port plan. Fix is data-only: refresh the `status` fields and point the command patterns at `crate-command`. Not applied without approval.
 
+**RESOLVED — 2026-10-26 (46e4399) then 2026-11-27 (b453a47).** 46e4399 refreshed the `status` fields
+and pointed the command patterns at `crate-command` (the entry above is kept as the incident record).
+The second half of the defect survived it: `classify()` returned the kind of the **first** matching
+file, so a commit that edits both a not-started command and a ported crate was filed PENDING and
+never raised a port plan. b453a47 gives `classify()` the precedence SECURITY > PORTED > PENDING >
+INFRA, so the ported touch always surfaces. Replayed over the 45 commits ending at `8a4119022064`,
+this reclassifies `d43655685c61` (PG 9.6 removal), `ade74042adca` (stanza passphrase HINT),
+`66351527593f` (info helper) and `0fc158c3c905` from PENDING to PORTED.
+
 ### Format 6 repository read (verified 2026-10-26, `1d6db10`)
 
 Format 6 changes three things at once, and only one of them was in the sync report:
