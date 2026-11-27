@@ -14,7 +14,6 @@ use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};
 
 /// PostgreSQL version constants.
-pub const PG_VERSION_96: u32 = 90600;
 pub const PG_VERSION_10: u32 = 100000;
 pub const PG_VERSION_11: u32 = 110000;
 pub const PG_VERSION_12: u32 = 120000;
@@ -397,8 +396,6 @@ fn pg_control_version(pg_version: u32) -> u32 {
         1100
     } else if pg_version >= 100000 {
         1000
-    } else if pg_version >= 90600 {
-        960
     } else {
         0
     }

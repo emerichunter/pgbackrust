@@ -13,7 +13,7 @@
 
 use crate::version::{
     PG_VERSION_13, PG_VERSION_14, PG_VERSION_15, PG_VERSION_16, PG_VERSION_17, PG_VERSION_18,
-    PG_VERSION_19, PG_VERSION_WAL_RENAME, pg_version_to_str,
+    PG_VERSION_19, pg_version_to_str,
 };
 
 /// Extracted pg_control information (matching `PgControl` in `interface.h:97-110`).
@@ -327,34 +327,25 @@ pub fn is_valid_page_size(size: u32) -> bool {
     matches!(size, 1024 | 2048 | 4096 | 8192 | 16384 | 32768)
 }
 
-/// Get the WAL directory name for a given PostgreSQL version.
+/// Get the WAL directory name. PostgreSQL 9.6 and earlier used "pg_xlog"; since 10 it's "pg_wal".
 ///
 /// Parity: `pgWalPath()` in `interface.c:708-715`.
 #[must_use]
-pub fn pg_wal_path(pg_version: u32) -> &'static str {
-    if pg_version >= PG_VERSION_WAL_RENAME {
-        "pg_wal"
-    } else {
-        "pg_xlog"
-    }
+pub fn pg_wal_path() -> &'static str {
+    "pg_wal"
 }
 
-/// Get the WAL name for a given PostgreSQL version.
+/// Get the WAL name. PostgreSQL 9.6 and earlier used "xlog"; since 10 it's "wal".
 ///
 /// Parity: `pgWalName()` in `interface.c:696-704`.
 #[must_use]
-pub fn pg_wal_name(pg_version: u32) -> &'static str {
-    if pg_version >= PG_VERSION_WAL_RENAME {
-        "wal"
-    } else {
-        "xlog"
-    }
+pub fn pg_wal_name() -> &'static str {
+    "wal"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::version::{PG_VERSION_10, PG_VERSION_16, PG_VERSION_96};
 
     #[test]
     fn test_crc32c_one() {
@@ -397,9 +388,7 @@ mod tests {
 
     #[test]
     fn test_pg_wal_path() {
-        assert_eq!(pg_wal_path(PG_VERSION_96), "pg_xlog");
-        assert_eq!(pg_wal_path(PG_VERSION_10), "pg_wal");
-        assert_eq!(pg_wal_path(PG_VERSION_16), "pg_wal");
+        assert_eq!(pg_wal_path(), "pg_wal");
     }
 
     #[test]

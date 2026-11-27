@@ -16,9 +16,8 @@
 use std::path::Path;
 
 use crate::client::PgClient;
-use crate::control::pg_wal_name;
 use crate::lsn::Lsn;
-use crate::version::{PG_VERSION_10, PG_VERSION_14, PG_VERSION_15, pg_version_from_server_num};
+use crate::version::{PG_VERSION_14, PG_VERSION_15, pg_version_from_server_num};
 
 /// Result of starting an online backup.
 #[derive(Debug, Clone)]
@@ -234,16 +233,9 @@ impl Db {
     ///
     /// Parity: the `pg_walfile_name(pg_current_wal_insert_lsn())` query in `dbBackupStart()`.
     pub fn current_wal_segment(&mut self) -> Result<String, String> {
-        let wal_name = pg_wal_name(self.pg_version);
-        let lsn_name = if self.pg_version >= PG_VERSION_10 {
-            "lsn"
-        } else {
-            "location"
-        };
-        let query = format!(
-            "select pg_catalog.pg_{wal_name}file_name(pg_catalog.pg_current_{wal_name}_insert_{lsn_name}())::text"
-        );
-        let result = self.client.simple_query(&query)?;
+        let result = self.client.simple_query(
+            "select pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_insert_lsn())::text",
+        )?;
         result
             .rows
             .first()
@@ -255,13 +247,8 @@ impl Db {
     ///
     /// Parity: `dbWalSwitch()`.
     pub fn wal_switch(&mut self) -> Result<(), String> {
-        let func = if self.pg_version >= PG_VERSION_10 {
-            "pg_switch_wal"
-        } else {
-            "pg_switch_xlog"
-        };
         self.client
-            .simple_query(&format!("select pg_catalog.{func}()::text"))?;
+            .simple_query("select pg_catalog.pg_switch_wal()::text")?;
         Ok(())
     }
 
@@ -307,7 +294,6 @@ impl Drop for Db {
 
 /// Build the backup-start query, matching `dbBackupStartQuery()`.
 fn backup_start_query(pg_version: u32, label: &str, start_fast: bool) -> String {
-    let wal_name = pg_wal_name(pg_version);
     let func = if pg_version >= PG_VERSION_15 {
         "backup_start"
     } else {
@@ -318,7 +304,7 @@ fn backup_start_query(pg_version: u32, label: &str, start_fast: bool) -> String 
 
     let mut sql = format!(
         "select lsn::text as lsn, \
-         pg_catalog.pg_{wal_name}file_name(lsn)::text as wal_segment_name \
+         pg_catalog.pg_walfile_name(lsn)::text as wal_segment_name \
          from pg_catalog.pg_{func}('{label}', {fast}",
     );
 
@@ -332,7 +318,6 @@ fn backup_start_query(pg_version: u32, label: &str, start_fast: bool) -> String 
 
 /// Build the backup-stop query, matching `dbBackupStopQuery()`.
 fn backup_stop_query(pg_version: u32) -> String {
-    let wal_name = pg_wal_name(pg_version);
     let func = if pg_version >= PG_VERSION_15 {
         "backup_stop"
     } else {
@@ -341,20 +326,15 @@ fn backup_stop_query(pg_version: u32) -> String {
 
     let mut sql = format!(
         "select lsn::text as lsn, \
-         pg_catalog.pg_{wal_name}file_name(lsn)::text as wal_segment_name, \
+         pg_catalog.pg_walfile_name(lsn)::text as wal_segment_name, \
          labelfile::text as backuplabel_file, \
          spcmapfile::text as tablespacemap_file \
          from pg_catalog.pg_{func}(",
     );
 
     if pg_version <= PG_VERSION_14 {
-        sql.push_str("false");
-    }
-
-    if pg_version >= PG_VERSION_10 {
-        if pg_version <= PG_VERSION_14 {
-            sql.push_str(", ");
-        }
+        sql.push_str("false, false");
+    } else {
         sql.push_str("false");
     }
 

@@ -84,9 +84,7 @@ const MANIFEST_KEY_TIMESTAMP: StringId = 0x10686932b5340;
 const MANIFEST_KEY_TYPE: StringId = 0x2c3340;
 
 // ── PostgreSQL version constants ─────────────────────────────────────────────
-#[allow(dead_code)]
-const PG_VERSION_96: u32 = 90600;
-const PG_VERSION_10: u32 = 100000;
+//(none — version-independent paths and constants used instead)
 const PG_VERSION_12: u32 = 120000;
 const PG_VERSION_13: u32 = 130000;
 
@@ -108,7 +106,6 @@ const PG_FILE_PGVERSION: &[u8] = b"PG_VERSION";
 const PG_FILE_PGCONTROL: &[u8] = b"pg_control";
 const PG_PREFIX_PGSQLTMP: &[u8] = b"pgsql_tmp";
 const PG_PATH_PGWAL: &[u8] = b"pg_wal";
-const PG_PATH_PGXLOG: &[u8] = b"pg_xlog";
 const PG_PATH_ARCHIVE_STATUS: &[u8] = b"archive_status";
 const PG_PATH_BASE: &[u8] = b"base";
 const PG_PATH_GLOBAL: &[u8] = b"global";
@@ -120,21 +117,8 @@ const PG_PATH_PGSNAPSHOTS: &[u8] = b"pg_snapshots";
 const PG_PATH_PGSTATTMP: &[u8] = b"pg_stat_tmp";
 const PG_PATH_PGSUBTRANS: &[u8] = b"pg_subtrans";
 
-fn pg_wal_path_name(pg_version: u32) -> &'static [u8] {
-    if pg_version >= PG_VERSION_10 {
-        PG_PATH_PGWAL
-    } else {
-        PG_PATH_PGXLOG
-    }
-}
-
-#[allow(dead_code)]
-fn pg_wal_name(pg_version: u32) -> &'static [u8] {
-    if pg_version >= PG_VERSION_10 {
-        b"wal"
-    } else {
-        b"xlog"
-    }
+fn pg_wal_path_name() -> &'static [u8] {
+    PG_PATH_PGWAL
 }
 
 fn pg_tablespace_id_str(pg_version: u32, pg_catalog_version: u32) -> String {
@@ -576,8 +560,6 @@ fn pg_control_version(pg_version: u32) -> u32 {
         1100
     } else if pg_version >= 100000 {
         1002
-    } else if pg_version >= 90600 {
-        960
     } else {
         0
     }
@@ -2791,7 +2773,7 @@ pub fn manifest_new_build(
     }
 
     // Build WAL manifest name
-    let wal_path = pg_wal_path_name(pg_version);
+    let wal_path = pg_wal_path_name();
     let mut manifest_wal_name = MANIFEST_TARGET_PGDATA.to_vec();
     manifest_wal_name.push(b'/');
     manifest_wal_name.extend_from_slice(wal_path);
@@ -3087,9 +3069,20 @@ pub fn manifest_build_incr(
                 }
                 updated.bundle_id = pf.bundle_id;
                 updated.bundle_offset = pf.bundle_offset;
-                updated.block_incr_size = pf.block_incr_size;
-                updated.block_incr_checksum_size = pf.block_incr_checksum_size;
-                updated.block_incr_map_size = pf.block_incr_map_size;
+
+                // Gate block incremental fields: copy from prior only when the prior has a
+                // block map. Without a prior map the file would end up stored without block
+                // incremental even though it was eligible. When the prior has no map and the
+                // file will not be copied, zero the block_incr fields (the build-time values
+                // are kept when the file will be copied).  (upstream 1eefc207e82a)
+                if pf.block_incr_map_size != 0 {
+                    updated.block_incr_size = pf.block_incr_size;
+                    updated.block_incr_checksum_size = pf.block_incr_checksum_size;
+                    updated.block_incr_map_size = pf.block_incr_map_size;
+                } else if !updated.copy {
+                    updated.block_incr_size = 0;
+                    updated.block_incr_checksum_size = 0;
+                }
             }
 
             manifest.file_update(&updated);

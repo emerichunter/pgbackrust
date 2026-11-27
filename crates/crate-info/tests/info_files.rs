@@ -24,7 +24,7 @@ use crate_info::info_backup::{
     info_backup_save_file,
 };
 use crate_info::info_pg::{
-    InfoPg, InfoPgData, InfoPgType, PG_VERSION_10, PG_VERSION_96, info_pg_archive_id,
+    InfoPg, InfoPgData, InfoPgType, PG_VERSION_10, PG_VERSION_17, info_pg_archive_id,
     info_pg_data_from_json, info_pg_data_to_json, info_pg_data_to_log, pg_version_from_str,
     pg_version_to_str,
 };
@@ -171,7 +171,7 @@ fn test_info_pg_new_set() {
     assert_eq!(data.version, PG_VERSION_10);
 
     info_pg.set(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665999,
         201608131,
         InfoPgType::Archive,
@@ -213,7 +213,7 @@ fn test_info_pg_new_load_from_bytes() {
 fn test_info_pg_save_to_bytes() {
     let mut info_pg = InfoPg::new();
     info_pg.set(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         InfoPgType::Archive,
@@ -255,13 +255,13 @@ fn test_info_pg_data_to_log() {
 #[test]
 fn test_archive_info_new_save_roundtrip() {
     let ar = InfoArchive::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         REPOSITORY_FORMAT_5,
         None,
     );
     assert_eq!(ar.data_total(), 1);
-    assert_eq!(ar.archive_id().bytes(), b"9.6-1");
+    assert_eq!(ar.archive_id().bytes(), b"17-1");
 
     let bytes = ar.save_to_bytes();
     let ar2_result = InfoArchive::load_from_bytes(bytes.bytes());
@@ -269,7 +269,7 @@ fn test_archive_info_new_save_roundtrip() {
     let ar2 = ar2_result.ok().unwrap();
     assert_eq!(ar2.data_total(), 1);
     assert_eq!(ar2.current_data().id, 1);
-    assert_eq!(ar2.current_data().version, PG_VERSION_96);
+    assert_eq!(ar2.current_data().version, PG_VERSION_17);
     assert_eq!(ar2.current_data().system_id, 6569239123849665679);
 }
 
@@ -281,7 +281,7 @@ fn test_archive_info_load_checksummed() {
     assert!(ar_result.is_ok());
     let ar = ar_result.ok().unwrap();
     assert_eq!(ar.data_total(), 1);
-    assert_eq!(ar.current_data().version, PG_VERSION_96);
+    assert_eq!(ar.current_data().version, 90600);
     assert_eq!(ar.current_data().system_id, 6569239123849665679);
 }
 
@@ -299,7 +299,7 @@ fn test_info_archive_new_load() {
 #[test]
 fn test_info_archive_pg_set() {
     let mut ar = InfoArchive::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         REPOSITORY_FORMAT_5,
         None,
@@ -315,7 +315,7 @@ fn test_info_archive_pg_set() {
 #[test]
 fn test_info_archive_format_set() {
     let mut ar = InfoArchive::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         REPOSITORY_FORMAT_5,
         None,
@@ -329,7 +329,7 @@ fn test_info_archive_format_set() {
 fn test_info_archive_cipher_rotate() {
     // Rotate at format 6: the first rotation adds key id "1", makes it current and sets the
     // rotation time (infoArchiveCipherRotate, infoArchive.c:115-141).
-    let mut ar = InfoArchive::new(PG_VERSION_96, 6569239123849665679, 6, None);
+    let mut ar = InfoArchive::new(PG_VERSION_17, 6569239123849665679, 6, None);
     let cipher_spec = crate_crypto::CipherSpec::new(
         crate_crypto::CIPHER_TYPE_AES_256_CBC,
         HASH_TYPE_SHA256,
@@ -388,7 +388,7 @@ fn test_info_archive_load_file() {
     let file_path = format!("{}/archive.info", tmp_dir);
 
     let ar = InfoArchive::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         REPOSITORY_FORMAT_5,
         None,
@@ -417,7 +417,7 @@ fn test_info_archive_load_file() {
 #[test]
 fn test_backup_info_create() {
     let ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -430,16 +430,16 @@ fn test_backup_info_create() {
 
     let pg0 = ib.current_pg_data();
     assert_eq!(pg0.id, 1);
-    assert_eq!(pg0.version, PG_VERSION_96);
+    assert_eq!(pg0.version, PG_VERSION_17);
     assert_eq!(pg0.system_id, 6569239123849665679);
     assert_eq!(pg0.catalog_version, 201608131);
-    assert_eq!(pg0.control_version, 960);
+    assert_eq!(pg0.control_version, 1700);
 }
 
 #[test]
 fn test_backup_info_save_load_new() {
     let ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -453,7 +453,7 @@ fn test_backup_info_save_load_new() {
     let ib2 = ib2_result.ok().unwrap();
     assert_eq!(ib2.pg_data_total(), 1);
     assert_eq!(ib2.current_pg_data().id, 1);
-    assert_eq!(ib2.current_pg_data().version, PG_VERSION_96);
+    assert_eq!(ib2.current_pg_data().version, PG_VERSION_17);
 }
 
 fn make_test_backup_data(
@@ -597,7 +597,7 @@ fn test_info_backup_new_load() {
 #[test]
 fn test_info_backup_pg_set() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -613,7 +613,7 @@ fn test_info_backup_pg_set() {
 #[test]
 fn test_info_backup_format_set() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -628,7 +628,7 @@ fn test_info_backup_format_set() {
 #[test]
 fn test_info_backup_data_add() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -649,7 +649,7 @@ fn test_info_backup_data_add() {
 #[test]
 fn test_info_backup_data_annotation_set() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -669,7 +669,7 @@ fn test_info_backup_data_annotation_set() {
 #[test]
 fn test_info_backup_data_delete() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -686,7 +686,7 @@ fn test_info_backup_data_delete() {
 #[test]
 fn test_info_backup_data_dependent_list() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -705,7 +705,7 @@ fn test_info_backup_data_dependent_list() {
 #[test]
 fn test_info_backup_data_label_list() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -738,7 +738,7 @@ fn test_info_backup_save_load_file() {
     let file_path = format!("{}/backup.info", tmp_dir);
 
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -787,7 +787,7 @@ fn test_checksum_compute() {
 fn test_pg_data_json_roundtrip_backup() {
     let data = InfoPgData {
         id: 1,
-        version: PG_VERSION_96,
+        version: PG_VERSION_17,
         system_id: 6569239123849665679,
         catalog_version: 201608131,
         control_version: 960,
@@ -829,7 +829,7 @@ fn test_pg_data_json_roundtrip_archive() {
 #[test]
 fn test_backup_round_trip_full() {
     let mut ib = InfoBackup::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         REPOSITORY_FORMAT_5,
@@ -887,7 +887,7 @@ fn test_backup_round_trip_full() {
 #[test]
 fn test_archive_round_trip_full() {
     let mut ar = InfoArchive::new(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         REPOSITORY_FORMAT_5,
         None,
@@ -911,7 +911,7 @@ fn test_archive_round_trip_full() {
 fn test_info_pg_round_trip() {
     let mut info_pg = InfoPg::new();
     info_pg.set(
-        PG_VERSION_96,
+        PG_VERSION_17,
         6569239123849665679,
         201608131,
         InfoPgType::Backup,
@@ -930,7 +930,7 @@ fn test_info_pg_round_trip() {
     assert_eq!(info_pg2.data_total(), 2);
     assert_eq!(info_pg2.data_current().id, 2);
     assert_eq!(info_pg2.data(1).id, 1);
-    assert_eq!(info_pg2.data(1).version, PG_VERSION_96);
+    assert_eq!(info_pg2.data(1).version, PG_VERSION_17);
 }
 
 // ---------------------------------------------------------------------------

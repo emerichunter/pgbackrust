@@ -12,7 +12,7 @@
 use crate_format::format::REPOSITORY_FORMAT_5;
 use crate_info::manifest::{
     BackupType, CompressType, Manifest, ManifestFile, ManifestLink, ManifestPath, ManifestTarget,
-    ManifestTargetType, manifest_load, manifest_save,
+    ManifestTargetType, manifest_build_incr, manifest_load, manifest_save,
 };
 use crate_types::String;
 use crate_types::variant::Variant;
@@ -799,4 +799,205 @@ fn manifest_file_update_overwrite_and_sort() {
     m.file_update(&f);
     assert!(m.file_total() == 3);
     assert!(m.file_find(&s("b")).unwrap().size == 99);
+}
+
+/// Helper to create a minimal manifest with pg_data target and path for incr tests.
+fn make_build_manifest(pg_version: u32, online: bool) -> Manifest {
+    let mut m = Manifest::new(REPOSITORY_FORMAT_5);
+    m.backup_label_set(&s("20250101-000001F"));
+    m.data.backup_timestamp_start = 1570000000;
+    m.data.pg_version = pg_version;
+    m.data.pg_catalog_version = 201909212;
+    m.data.backup_option_online = online;
+    m.path_add(&ManifestPath {
+        name: s("pg_data"),
+        mode: 0o700,
+        user: None,
+        group: None,
+    });
+    m.target_add(&ManifestTarget {
+        name: s("pg_data"),
+        type_: ManifestTargetType::Path,
+        path: s("/test/pg"),
+        file: None,
+        tablespace_id: 0,
+        tablespace_name: None,
+    });
+    m.file_user_default = Some(s("testuser"));
+    m.file_group_default = Some(s("testgroup"));
+    m
+}
+
+#[test]
+fn manifest_build_incr_block_size_gate() {
+    // Vector: a non-incr prior (no block map) — the build-time block incr values are kept
+    // when the file will be copied (upstream 1eefc207e82a).
+    let mut build = make_build_manifest(120000, true);
+    build.data.backup_type = BackupType::Full;
+    build.data.block_incr = true;
+    build.file_add(&ManifestFile {
+        name: s("pg_data/block-incr-same-size"),
+        copy: true,
+        size: 6,
+        size_original: 6,
+        size_repo: 6,
+        block_incr_size: 8192,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 0,
+        timestamp: 1482182861,
+        checksum_sha1: None,
+        user: None,
+        group: None,
+        reference: None,
+        mode: 0o600,
+        bundle_id: 0,
+        bundle_offset: 0,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+    });
+
+    // Prior has NO block map but the same size
+    let mut prior = make_build_manifest(120000, true);
+    prior.data.backup_type = BackupType::Full;
+    prior.backup_label_set(&s("20190101-010101F"));
+    prior.file_add(&ManifestFile {
+        name: s("pg_data/block-incr-same-size"),
+        copy: false,
+        size: 6,
+        size_original: 6,
+        size_repo: 6,
+        block_incr_size: 0,
+        block_incr_checksum_size: 0,
+        block_incr_map_size: 0,
+        timestamp: 1482182860,
+        checksum_sha1: Some(vec![
+            0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xbb, 0xbb, 0xbb, 0xbb,
+            0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+            0xcc, 0xcc, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+        ]),
+        user: None,
+        group: None,
+        reference: None,
+        mode: 0o600,
+        bundle_id: 0,
+        bundle_offset: 0,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+    });
+
+    manifest_build_incr(
+        &mut build,
+        &prior,
+        BackupType::Incr,
+        Some(&s("000000030000000300000003")),
+    );
+
+    let f = build.file_find(&s("pg_data/block-incr-same-size")).unwrap();
+    // The prior had no block map → build-time values kept (file will be copied)
+    assert!(
+        f.block_incr_size == 8192,
+        "block_incr_size should be 8192 (build-time)"
+    );
+    assert!(
+        f.block_incr_checksum_size == 6,
+        "checksum size should be 6 (build-time)"
+    );
+    assert!(
+        f.block_incr_map_size == 0,
+        "map size should be 0 (no prior map)"
+    );
+}
+
+#[test]
+fn manifest_build_incr_block_size_gate_with_map() {
+    // Vector: a prior WITH a block map below the block size — block incr fields are copied
+    // from the prior (upstream 1eefc207e82a).
+    let mut build = make_build_manifest(120000, true);
+    build.data.backup_type = BackupType::Full;
+    build.data.block_incr = true;
+    // Build file has size=6, no block_incr build-time
+    build.file_add(&ManifestFile {
+        name: s("pg_data/block-incr-same-size-map"),
+        copy: true,
+        size: 6,
+        size_original: 6,
+        size_repo: 6,
+        block_incr_size: 0,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 0,
+        timestamp: 1482182860,
+        checksum_sha1: None,
+        user: None,
+        group: None,
+        reference: None,
+        mode: 0o600,
+        bundle_id: 0,
+        bundle_offset: 0,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+    });
+
+    // Prior HAS a block map
+    let mut prior = make_build_manifest(120000, true);
+    prior.data.backup_type = BackupType::Full;
+    prior.backup_label_set(&s("20190101-010101F"));
+    prior.file_add(&ManifestFile {
+        name: s("pg_data/block-incr-same-size-map"),
+        copy: false,
+        size: 6,
+        size_original: 6,
+        size_repo: 37,
+        block_incr_size: 8192,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 31,
+        timestamp: 1482182860,
+        checksum_sha1: Some(vec![
+            0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xdd, 0xbb, 0xbb, 0xbb, 0xbb,
+            0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+            0xcc, 0xcc, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+        ]),
+        user: None,
+        group: None,
+        reference: None,
+        mode: 0o600,
+        bundle_id: 0,
+        bundle_offset: 0,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+    });
+
+    manifest_build_incr(
+        &mut build,
+        &prior,
+        BackupType::Incr,
+        Some(&s("000000030000000300000003")),
+    );
+
+    let f = build
+        .file_find(&s("pg_data/block-incr-same-size-map"))
+        .unwrap();
+    // Prior had a block map → values copied from prior even when below block size
+    assert!(f.block_incr_size == 8192, "block_incr_size 8192 from prior");
+    assert!(
+        f.block_incr_checksum_size == 6,
+        "checksum size 6 from prior"
+    );
+    assert!(f.block_incr_map_size == 31, "map size 31 from prior");
+    assert!(f.size_repo == 37, "size_repo 37 from prior");
 }

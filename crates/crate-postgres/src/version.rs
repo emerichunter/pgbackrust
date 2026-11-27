@@ -7,8 +7,6 @@
 //!   minor * 100 for older versions.
 //! - [`PG_VERSION_WAL_RENAME`] and [`PG_VERSION_RECOVERY_GUC`] match upstream version thresholds.
 
-/// PostgreSQL version for 9.6.
-pub const PG_VERSION_96: u32 = 90600;
 /// PostgreSQL version for 10.
 pub const PG_VERSION_10: u32 = 100000;
 /// PostgreSQL version for 11.
@@ -51,7 +49,6 @@ pub const PG_VERSIONS_NEWEST_FIRST: &[u32] = &[
     PG_VERSION_12,
     PG_VERSION_11,
     PG_VERSION_10,
-    PG_VERSION_96,
 ];
 
 /// Convert a version string like `"16"` or `"9.6"` to its numeric encoding.
@@ -122,7 +119,6 @@ mod tests {
     #[test]
     fn test_pg_version_from_str() {
         assert_eq!(pg_version_from_str("10").unwrap(), PG_VERSION_10);
-        assert_eq!(pg_version_from_str("9.6").unwrap(), PG_VERSION_96);
         assert_eq!(pg_version_from_str("16").unwrap(), PG_VERSION_16);
         assert_eq!(pg_version_from_str("19").unwrap(), PG_VERSION_19);
 
@@ -133,7 +129,6 @@ mod tests {
     #[test]
     fn test_pg_version_to_str() {
         assert_eq!(pg_version_to_str(PG_VERSION_11), "11");
-        assert_eq!(pg_version_to_str(PG_VERSION_96), "9.6");
         assert_eq!(pg_version_to_str(PG_VERSION_16), "16");
     }
 
