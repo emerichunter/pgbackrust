@@ -83,7 +83,13 @@ import re
 ignored_re = [re.compile(p) for p in ignored_pat]
 
 def classify(files):
-    best = ("INFRA", None)
+    # Precedence: SECURITY > PORTED > PENDING > INFRA. A commit that touches a ported crate
+    # must surface as PORTED even when it also edits a not-started command; otherwise the ported
+    # touch is silently filed PENDING and never raises a port plan (this hid d43655685c61,
+    # ade74042adca and 66351527593f). The order of files inside the commit must not decide the
+    # kind, and the matched entry decides the crate, not any entry sharing the crate name.
+    ported = None
+    pending = None
     for f in files:
         if any(r.search(f) for r in ignored_re):
             continue
@@ -91,13 +97,18 @@ def classify(files):
         hit = matched(f)
         if not hit and not sec:
             continue
-        if sec and best[0] != "SECURITY":
-            best = ("SECURITY", hit["crate"] if hit else None)
-        elif best[0] in ("INFRA",) and hit:
-            # The matched entry decides, not any entry that happens to share the crate name.
-            status = "PORTED" if hit["status"] == "ported" else "PENDING"
-            best = (status, hit["crate"])
-    return best
+        if sec:
+            return ("SECURITY", hit["crate"] if hit else None)
+        if hit["status"] == "ported":
+            if ported is None:
+                ported = hit
+        elif pending is None:
+            pending = hit
+    if ported is not None:
+        return ("PORTED", ported["crate"])
+    if pending is not None:
+        return ("PENDING", pending["crate"])
+    return ("INFRA", None)
 
 if not last:
     print("No baseline. Seeding state to tip. Run again tomorrow for a delta report.")
