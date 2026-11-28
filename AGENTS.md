@@ -123,6 +123,17 @@ synchronous and this is a deliberate match).
   `libc` with `unsafe` at call sites (correct but breaks the unsafe rule and puts hand-written FFI
   in the path that handles untrusted filenames), and `std`-only (silently drops `flock`, mtime
   preservation, `O_DIRECT` and ownership, which is a parity break dressed as purity).
+- **TLS.** Upstream speaks TLS 1.2/1.3 for https repositories and protocol mode, and exposes
+  `tls-cipher-12`, `tls-cipher-13` and `tls-min-version`.
+  **Approved dependency exception (user-approved 2026-11-27).** The stack is the `openssl` crate.
+  Reason: upstream applies `tls-cipher-12`/`tls-cipher-13` through `SSL_CTX_set_cipher_list()` and
+  `SSL_CTX_set_ciphersuites()` (`src/common/io/tls/common.c:263-277`) — OpenSSL cipher strings that
+  `rustls` cannot express — so `openssl` is the only choice that keeps those two options exactly
+  compatible, and it is the same stack upstream runs. Accepted cost: a third C dependency, and a
+  system library rather than a vendored one. `rustls` with the `aws-lc-rs` provider is the recorded
+  fallback if the system dependency proves unworkable, at the price of a documented deviation on
+  `tls-cipher-12`/`tls-cipher-13` in `docs/COMPATIBILITY_CONTRACT.md`. Confined to one module so the
+  rest of the workspace keeps `unsafe_code = forbid`. See `docs/DECISION_LEDGER.md` D2.
 - **No .c.inc emulation.** Upstream uses .c.inc include-twice files. Rust expresses this
   with generics and modules. Do not copy the pattern.
 - **No memContext emulation.** Upstream manual memory trees become scoped lifetimes and
