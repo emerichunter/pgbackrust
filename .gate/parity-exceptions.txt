@@ -21,13 +21,3 @@ pgPageSizeValid | Implemented as `is_valid_page_size()` (crate-postgres/src/cont
 pgLsnFromStr | Implemented as `impl FromStr for Lsn` (crate-postgres/src/lsn.rs) — the idiomatic Rust spelling of the same parse. Decision recorded 2026-11-29 (round 22E).
 pgLsnToStr | Implemented as `impl Display for Lsn` — the idiomatic Rust spelling of the same render. Decision recorded 2026-11-29 (round 22E).
 dbToLog | Needs `protocolClientToLog()` for its `remoteClient` member; the protocol client is not-started, so a faithful dump cannot be written yet. Revisit when the protocol round lands. Decision recorded 2026-11-29.
-pgWalFromFile | TEMPORARY — deferred to round 22F (interface.h, second half). Remove this line when 22F is accepted.
-pgWalFromBuffer | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgWalToLog | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgLsnToWalSegment | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgTimelineFromWalSegment | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgLsnRangeToWalSegmentList | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgTablespaceId | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgDbIsTemplate | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgDbIsSystem | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
-pgDbIsSystemId | TEMPORARY — deferred to round 22F. Remove when 22F is accepted.
