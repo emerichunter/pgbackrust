@@ -15,3 +15,8 @@ errorInternalThrowSysFmt | C formatted system error via longjmp (error.c:444-464
 errorInternalThrowOnSys | C conditional sys error longjmp(DEBUG_COVERAGE); Rust uses if + Error::throw_sys
 errorInternalThrowOnSysFmt | C conditional formatted sys error longjmp(DEBUG_COVERAGE); Rust uses if + Error::throw_sys
 FN_PRINTF | C variadic-macro annotation; not a function, captured by the perl regex by accident (precedes the real function name in multi-line declarations)
+dbList | Implemented as `Db::databases()` (crate-postgres/src/db.rs) — the same (oid, name) list. The name differs by project choice; renaming the public API to the C spelling would churn every caller for no behaviour gain. Decision recorded 2026-11-29 (round 22D).
+dbTablespaceList | Implemented as `Db::tablespaces()` — the same (oid, name) list. Name differs by project choice. Decision recorded 2026-11-29 (round 22D).
+pgPageSizeValid | Implemented as `is_valid_page_size()` (crate-postgres/src/control.rs) — the same accepted page-size set. Name differs by project choice. Decision recorded 2026-11-29 (round 22E).
+pgLsnFromStr | Implemented as `impl FromStr for Lsn` (crate-postgres/src/lsn.rs) — the idiomatic Rust spelling of the same parse. Decision recorded 2026-11-29 (round 22E).
+pgLsnToStr | Implemented as `impl Display for Lsn` — the idiomatic Rust spelling of the same render. Decision recorded 2026-11-29 (round 22E).
