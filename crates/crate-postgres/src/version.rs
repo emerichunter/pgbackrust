@@ -112,6 +112,39 @@ pub fn pg_version_from_server_num(server_version_num: u32) -> u32 {
     (server_version_num / 100) * 100
 }
 
+/// Minimum supported PostgreSQL version.
+pub const PG_VERSION_MIN: u32 = PG_VERSION_10;
+
+/// Upstream PG_NAME define: `"PostgreSQL"`.
+const PG_NAME: &str = "PostgreSQL";
+/// Upstream PROJECT_NAME define: `"pgBackRest"`.
+const PROJECT_NAME: &str = "pgBackRest";
+
+/// Check that a PostgreSQL version is supported.
+///
+/// # Errors
+///
+/// Returns `VersionNotSupportedError` if `pg_version` is outside
+/// `PG_VERSION_MIN..=PG_VERSION_MAX`.
+///
+/// Parity: `pgVersionCheck()` in `src/postgres/interface.c:457-465`, which calls
+/// `pgInterfaceVersion()`.
+pub fn pg_version_check(pg_version: u32) -> crate_error::Result<()> {
+    if !(PG_VERSION_MIN..=PG_VERSION_MAX).contains(&pg_version) {
+        let pg_ver_str = pg_version_to_str(pg_version);
+        let error_type = crate_error::error_type_by_name("version-not-supported")
+            .expect("version-not-supported error type is registered");
+        let message = format!(
+            "invalid {} version {}\n\
+             HINT: is this version of {} supported?\n\
+             HINT: is {} up to date on all hosts?",
+            PG_NAME, pg_ver_str, PG_NAME, PROJECT_NAME,
+        );
+        return Err(crate_error::Error::throw(error_type, message));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +170,32 @@ mod tests {
         assert_eq!(pg_version_from_server_num(160002), PG_VERSION_16);
         assert_eq!(pg_version_from_server_num(150004), PG_VERSION_15);
         assert_eq!(pg_version_from_server_num(140010), PG_VERSION_14);
+    }
+
+    #[test]
+    fn test_pg_version_check_supported() {
+        assert!(pg_version_check(PG_VERSION_10).is_ok());
+        assert!(pg_version_check(PG_VERSION_16).is_ok());
+        assert!(pg_version_check(PG_VERSION_19).is_ok());
+    }
+
+    #[test]
+    fn test_pg_version_check_too_old() {
+        let err = pg_version_check(90600).unwrap_err();
+        assert_eq!(err.name(), "version-not-supported");
+        assert!(
+            err.message()
+                .contains("is this version of PostgreSQL supported?")
+        );
+    }
+
+    #[test]
+    fn test_pg_version_check_too_new() {
+        let err = pg_version_check(200000).unwrap_err();
+        assert_eq!(err.name(), "version-not-supported");
+        assert!(
+            err.message()
+                .contains("is this version of PostgreSQL supported?")
+        );
     }
 }

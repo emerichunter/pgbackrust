@@ -15,4 +15,5 @@ pub mod client;
 pub mod control;
 pub mod db;
 pub mod lsn;
+pub mod page;
 pub mod version;

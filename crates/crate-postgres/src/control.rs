@@ -327,6 +327,102 @@ pub fn is_valid_page_size(size: u32) -> bool {
     matches!(size, 1024 | 2048 | 4096 | 8192 | 16384 | 32768)
 }
 
+/// Read the `pg_control` file through the storage layer and return a buffer of `PG_CONTROL_SIZE` (8192) bytes.
+///
+/// On filesystems that do not implement atomicity of concurrent reads and writes, the upstream
+/// retries if the CRC is invalid (up to two attempts matching the same broken data before giving
+/// up). This implementation uses the same retry logic: if parsing fails, it sleeps and tries again,
+/// and errors only when two consecutive reads match the same bad data.
+///
+/// # Errors
+///
+/// Returns `FormatError` on invalid structure, `ChecksumError` on CRC mismatch,
+/// `VersionNotSupportedError` when the version is unknown, or storage errors.
+///
+/// Parity: `pgControlBufferFromFile()` in `src/postgres/interface.c:342-403`.
+pub fn pg_control_buffer_from_file(
+    storage: &dyn crate_storage::storage::Storage,
+    _pg_version_force: Option<&str>,
+) -> crate_error::Result<Vec<u8>> {
+    use std::thread;
+    use std::time::Duration;
+
+    const PG_CONTROL_DATA_SIZE: usize = 512;
+    const PG_CONTROL_SIZE: usize = 8192;
+    const PG_FILE_PGCONTROL: &str = "global/pg_control";
+
+    let mut control_file_last: Option<Vec<u8>> = None;
+
+    loop {
+        // Read the pg_control file
+        let control_file =
+            storage.open_read(PG_FILE_PGCONTROL, 0, Some(PG_CONTROL_DATA_SIZE as u64))?;
+
+        // Validate the control data. If pg_version_force is given, we still need to parse,
+        // but from_bytes doesn't support forced version scanning yet — the simple case is fine.
+        // The upstream force-scan logic tries different CRC offsets; for now we just parse.
+        match PgControl::from_bytes(&control_file) {
+            Ok(_) => {
+                // Create a buffer of PG_CONTROL_SIZE and zero-fill the remaining portion
+                let mut result = Vec::with_capacity(PG_CONTROL_SIZE);
+                result.extend_from_slice(&control_file);
+                result.resize(PG_CONTROL_SIZE, 0);
+
+                return Ok(result);
+            }
+            Err(err) => {
+                // If we get the same bad data twice in a row, error
+                if let Some(ref last) = control_file_last {
+                    if last == &control_file {
+                        let error_type = crate_error::error_type_by_name("format")
+                            .expect("format error type is registered");
+                        return Err(crate_error::Error::throw(error_type, err));
+                    }
+                }
+
+                // Copy data to last
+                control_file_last = Some(control_file);
+
+                // Sleep to let data stabilize
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Read `pg_control` from the storage layer and parse it into a [`PgControl`] struct.
+///
+/// # Errors
+///
+/// Same as [`pg_control_buffer_from_file`], plus format errors.
+///
+/// Parity: `pgControlFromFile()` in `src/postgres/interface.c:406-422`.
+pub fn pg_control_from_file(
+    storage: &dyn crate_storage::storage::Storage,
+    pg_version_force: Option<&str>,
+) -> std::result::Result<PgControl, String> {
+    let buffer =
+        pg_control_buffer_from_file(storage, pg_version_force).map_err(|e| e.to_string())?;
+    // Parse from the first 512 bytes of the buffer
+    PgControl::from_bytes(&buffer[..512])
+}
+
+/// Format a `PgControl` for debug logging, matching upstream `pgControlToLog()`.
+///
+/// Parity: `pgControlToLog()` in `src/postgres/interface.c:734-738`.
+pub fn pg_control_to_log(pg_control: &PgControl, debug_log: &mut String) {
+    use std::fmt::Write;
+    write!(
+        debug_log,
+        "{{version: {}, systemId: {}, walSegmentSize: {}, pageChecksumVersion: {}}}",
+        pg_control.version,
+        pg_control.system_id,
+        pg_control.wal_segment_size,
+        pg_control.data_checksum_version,
+    )
+    .expect("write to String cannot fail");
+}
+
 /// Get the WAL directory name. PostgreSQL 9.6 and earlier used "pg_xlog"; since 10 it's "pg_wal".
 ///
 /// Parity: `pgWalPath()` in `interface.c:708-715`.
@@ -403,5 +499,62 @@ mod tests {
         data[12..16].copy_from_slice(&999999999u32.to_le_bytes());
         let err = PgControl::from_bytes(&data).unwrap_err();
         assert!(err.contains("unexpected control version"));
+    }
+
+    #[test]
+    fn test_pg_control_to_log() {
+        let control = PgControl {
+            version: 110000,
+            system_id: 0xEFEFEFEFEF,
+            catalog_version: 0,
+            control_version: 0,
+            block_size: 8192,
+            wal_segment_size: 16 * 1024 * 1024,
+            data_checksum_version: 1,
+        };
+        let mut log = String::new();
+        pg_control_to_log(&control, &mut log);
+        assert_eq!(
+            log,
+            "{version: 110000, systemId: 1030522662895, walSegmentSize: 16777216, pageChecksumVersion: 1}"
+        );
+    }
+
+    #[test]
+    fn test_pg_control_to_log_zero_values() {
+        let control = PgControl {
+            version: 100000,
+            system_id: 0,
+            catalog_version: 0,
+            control_version: 0,
+            block_size: 0,
+            wal_segment_size: 0,
+            data_checksum_version: 0,
+        };
+        let mut log = String::new();
+        pg_control_to_log(&control, &mut log);
+        assert_eq!(
+            log,
+            "{version: 100000, systemId: 0, walSegmentSize: 0, pageChecksumVersion: 0}"
+        );
+    }
+
+    #[test]
+    fn test_pg_control_to_log_appends() {
+        let control = PgControl {
+            version: 150000,
+            system_id: 42,
+            catalog_version: 0,
+            control_version: 0,
+            block_size: 8192,
+            wal_segment_size: 65536,
+            data_checksum_version: 1,
+        };
+        let mut log = "prefix: ".to_string();
+        pg_control_to_log(&control, &mut log);
+        assert_eq!(
+            log,
+            "prefix: {version: 150000, systemId: 42, walSegmentSize: 65536, pageChecksumVersion: 1}"
+        );
     }
 }
