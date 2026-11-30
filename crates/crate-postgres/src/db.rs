@@ -347,6 +347,34 @@ fn escape_sql_literal(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+// ---------------------------------------------------------------------------
+// Database-identity predicates, ported from `src/postgres/interface.c:190-226`
+// ---------------------------------------------------------------------------
+
+/// Is this a template database?
+///
+/// Parity: `pgDbIsTemplate()` — `template0` and `template1` are templates.
+#[must_use]
+pub fn pg_db_is_template(name: &str) -> bool {
+    name == "template0" || name == "template1"
+}
+
+/// Is this a system database (template or postgres)?
+///
+/// Parity: `pgDbIsSystem()` — `postgres`, `template0`, and `template1` are system databases.
+#[must_use]
+pub fn pg_db_is_system(name: &str) -> bool {
+    name == "postgres" || pg_db_is_template(name)
+}
+
+/// Does this database have a system id (less than `FirstNormalObjectId`)?
+///
+/// Parity: `pgDbIsSystemId()`.
+#[must_use]
+pub fn pg_db_is_system_id(id: u32) -> bool {
+    id < crate::version::FIRST_NORMAL_OBJECT_ID
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

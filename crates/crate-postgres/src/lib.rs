@@ -17,3 +17,4 @@ pub mod db;
 pub mod lsn;
 pub mod page;
 pub mod version;
+pub mod wal;

@@ -112,8 +112,25 @@ pub fn pg_version_from_server_num(server_version_num: u32) -> u32 {
     (server_version_num / 100) * 100
 }
 
+/// Get the tablespace identifier for a given PG version and catalog version.
+///
+/// The result is a string like `"PG_16_999999999"` used to distinguish versions in a tablespace
+/// directory.
+///
+/// Parity: `pgTablespaceId()` in `src/postgres/interface.c:572-582`.
+#[must_use]
+pub fn pg_tablespace_id(pg_version: u32, pg_catalog_version: u32) -> String {
+    let ver_str = pg_version_to_str(pg_version);
+    format!("PG_{}_{}", ver_str, pg_catalog_version)
+}
+
 /// Minimum supported PostgreSQL version.
 pub const PG_VERSION_MIN: u32 = PG_VERSION_10;
+
+/// First normal (non-system) object ID — OIDs >= this are user-assigned.
+///
+/// Parity: `FirstNormalObjectId` from `src/postgres/interface/static.vendor.h`.
+pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
 
 /// Upstream PG_NAME define: `"PostgreSQL"`.
 const PG_NAME: &str = "PostgreSQL";
