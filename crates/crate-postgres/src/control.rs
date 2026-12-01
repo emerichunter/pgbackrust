@@ -27,6 +27,10 @@ pub struct PgControl {
     pub catalog_version: u32,
     /// Control file version from the file itself.
     pub control_version: u32,
+    /// Last checkpoint LSN.
+    pub checkpoint: u64,
+    /// Current timeline.
+    pub timeline: u32,
     /// Data block size (page size).
     pub block_size: u32,
     /// WAL segment size in bytes.
@@ -44,6 +48,10 @@ struct ControlLayout {
     expected_control_version: u32,
     /// Expected `catalog_version_no` value in the file.
     expected_catalog_version: u32,
+    /// Byte offset of `checkPoint` (last checkpoint LSN, uint64).
+    checkpoint_offset: usize,
+    /// Byte offset of `checkPointCopy.ThisTimeLineID`.
+    timeline_offset: usize,
     /// Byte offset of `blcksz`.
     blcksz_offset: usize,
     /// Byte offset of `xlog_seg_size`.
@@ -72,6 +80,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_19,
         expected_control_version: 1905,
         expected_catalog_version: 202605131,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 224,
         xlog_seg_size_offset: 240,
         data_checksum_version_offset: 268,
@@ -81,6 +91,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_18,
         expected_control_version: 1800,
         expected_catalog_version: 202506291,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 248,
@@ -90,6 +102,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_17,
         expected_control_version: 1700,
         expected_catalog_version: 202406281,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
@@ -99,6 +113,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_16,
         expected_control_version: 1300,
         expected_catalog_version: 202307071,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
@@ -108,6 +124,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_15,
         expected_control_version: 1300,
         expected_catalog_version: 202209061,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
@@ -117,6 +135,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_14,
         expected_control_version: 1300,
         expected_catalog_version: 202107181,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
@@ -126,6 +146,8 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         pg_version: PG_VERSION_13,
         expected_control_version: 1300,
         expected_catalog_version: 202007201,
+        checkpoint_offset: 32,
+        timeline_offset: 48,
         blcksz_offset: 216,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
@@ -185,6 +207,16 @@ impl PgControl {
         }
 
         let system_id = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        let checkpoint = u64::from_le_bytes(
+            data[layout.checkpoint_offset..layout.checkpoint_offset + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let timeline = u32::from_le_bytes(
+            data[layout.timeline_offset..layout.timeline_offset + 4]
+                .try_into()
+                .unwrap(),
+        );
         let block_size = u32::from_le_bytes(
             data[layout.blcksz_offset..layout.blcksz_offset + 4]
                 .try_into()
@@ -224,6 +256,8 @@ impl PgControl {
             system_id,
             catalog_version,
             control_version,
+            checkpoint,
+            timeline,
             block_size,
             wal_segment_size,
             data_checksum_version,
@@ -508,6 +542,8 @@ mod tests {
             system_id: 0xEFEFEFEFEF,
             catalog_version: 0,
             control_version: 0,
+            checkpoint: 0xDEAD,
+            timeline: 1,
             block_size: 8192,
             wal_segment_size: 16 * 1024 * 1024,
             data_checksum_version: 1,
@@ -527,6 +563,8 @@ mod tests {
             system_id: 0,
             catalog_version: 0,
             control_version: 0,
+            checkpoint: 0,
+            timeline: 0,
             block_size: 0,
             wal_segment_size: 0,
             data_checksum_version: 0,
@@ -546,6 +584,8 @@ mod tests {
             system_id: 42,
             catalog_version: 0,
             control_version: 0,
+            checkpoint: 0,
+            timeline: 1,
             block_size: 8192,
             wal_segment_size: 65536,
             data_checksum_version: 1,
