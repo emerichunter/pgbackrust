@@ -413,9 +413,7 @@ impl Db {
         // Standby checkpoint before the backup started must be <= the target LSN.
         if self.pg_control.checkpoint > parse_lsn(target_lsn)? {
             let cp_lsn = format_lsn(self.pg_control.checkpoint);
-            return Err(format!(
-                "standby checkpoint '{cp_lsn}' is ahead of target '{target_lsn}'"
-            ));
+            return Err(checkpoint_ahead_message(&cp_lsn, target_lsn));
         }
 
         // Loop until lsn has been reached or timeout
@@ -438,10 +436,7 @@ impl Db {
 
             // Error when replayLsn is null which indicates that this is not a standby
             if current_replay_lsn.is_empty() || current_replay_lsn == "null" {
-                return Err("unable to query replay lsn on the standby using \
-                     'pg_catalog.pg_last_wal_replay_lsn()'\n\
-                     HINT: Is this a standby?"
-                    .to_string());
+                return Err(not_a_standby_error().to_string());
             }
 
             let target_reached = row.get(1).map(|v| v == "t" || v == "true").unwrap_or(false);
@@ -457,10 +452,9 @@ impl Db {
             let elapsed = std::time::Instant::now().duration_since(start);
             if elapsed.as_millis() as u64 >= timeout_ms {
                 return Err(format!(
-                    "timeout before standby replayed to {target_lsn} - only reached {}\n\
-                     HINT: is replication running and current on the standby?\n\
-                     HINT: disable the 'backup-standby' option to backup directly from the primary.",
-                    replay_lsn.as_deref().unwrap_or("unknown")
+                    "{}\n{}",
+                    replay_timeout_message(target_lsn, replay_lsn.as_deref().unwrap_or("unknown")),
+                    REPLAY_TIMEOUT_HINTS,
                 ));
             }
 
@@ -500,9 +494,7 @@ impl Db {
 
             let elapsed = std::time::Instant::now().duration_since(start);
             if elapsed.as_millis() as u64 >= timeout_ms {
-                return Err(format!(
-                    "timeout before standby checkpoint lsn reached {target_lsn} - only reached {checkpoint_lsn}"
-                ));
+                return Err(checkpoint_timeout_message(target_lsn, &checkpoint_lsn));
             }
 
             crate_system::time::sleep_m_sec(100);
@@ -520,9 +512,9 @@ impl Db {
 
         // Check that the timeline matches the primary
         if self.pg_control.timeline != target_timeline {
-            return Err(format!(
-                "standby is on timeline {} but expected {target_timeline}",
-                self.pg_control.timeline
+            return Err(timeline_mismatch_message(
+                self.pg_control.timeline,
+                target_timeline,
             ));
         }
 
@@ -656,6 +648,62 @@ pub fn replay_wait_query(target_lsn: &str, previous_lsn: Option<String>) -> Stri
     }
     query.push_str("\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn");
     query
+}
+
+/// Error message when the standby checkpoint is ahead of the target LSN.
+///
+/// Parity: the `DbMismatchError` in `dbReplayWait()` (db.c).
+#[must_use]
+pub fn checkpoint_ahead_message(cp_lsn: &str, target_lsn: &str) -> String {
+    format!("standby checkpoint '{cp_lsn}' is ahead of target '{target_lsn}'")
+}
+
+/// Error message when replay LSN returns null (not a standby).
+///
+/// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) when
+/// `replayLsn == NULL`.
+#[must_use]
+pub fn not_a_standby_error() -> &'static str {
+    "unable to query replay lsn on the standby using \
+     'pg_catalog.pg_last_wal_replay_lsn()'\n\
+     HINT: Is this a standby?"
+}
+
+/// First line of the timeout-before-replay error message.
+///
+/// The caller appends [`REPLAY_TIMEOUT_HINTS`] with a `\n` separator.
+///
+/// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) when the
+/// target LSN is not reached before the timeout.
+#[must_use]
+pub fn replay_timeout_message(target_lsn: &str, reached_lsn: &str) -> String {
+    format!("timeout before standby replayed to {target_lsn} - only reached {reached_lsn}")
+}
+
+/// HINT lines appended to the [`replay_timeout_message`].
+///
+/// Parity: the trailing hints in the same `ArchiveTimeoutError`.
+pub const REPLAY_TIMEOUT_HINTS: &str = "HINT: is replication running and current on the standby?\n\
+     HINT: disable the 'backup-standby' option to backup directly from the primary.";
+
+/// Error message when the checkpoint LSN does not reach the target within the timeout.
+///
+/// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) for the
+/// checkpoint target timeout.
+#[must_use]
+pub fn checkpoint_timeout_message(target_lsn: &str, reached_lsn: &str) -> String {
+    format!(
+        "timeout before standby checkpoint lsn reached {target_lsn} - only reached {reached_lsn}"
+    )
+}
+
+/// Error message when the standby timeline does not match the expected value.
+///
+/// Parity: the `DbMismatchError` in `dbReplayWait()` (db.c) for the
+/// timeline check after the checkpoint.
+#[must_use]
+pub fn timeline_mismatch_message(timeline: u32, expected: u32) -> String {
+    format!("standby is on timeline {timeline} but expected {expected}")
 }
 
 // ---------------------------------------------------------------------------
@@ -804,5 +852,132 @@ mod tests {
         // Expected shape from dbTest.c HRN_PQ_SCRIPT_REPLAY_TARGET_REACHED_PROGRESS
         let expected = "select replayLsn::text,\n       (replayLsn > '5/5')::bool as targetReached,\n       (replayLsn > '5/3')::bool as replayProgress\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn";
         assert_eq!(query, expected);
+    }
+
+    // ---------------------------------------------------------------------------
+    // checkpoint_ahead_message
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_checkpoint_ahead_message_standby_ahead() {
+        // Upstream vector: dbTest.c line 415
+        let msg = checkpoint_ahead_message("5/5", "4/4");
+        assert_eq!(msg, "standby checkpoint '5/5' is ahead of target '4/4'");
+    }
+
+    #[test]
+    fn test_checkpoint_ahead_message_other_args() {
+        let msg = checkpoint_ahead_message("7/1", "6/FFF");
+        assert_eq!(msg, "standby checkpoint '7/1' is ahead of target '6/FFF'");
+    }
+
+    // ---------------------------------------------------------------------------
+    // not_a_standby_error
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_not_a_standby_error_exact_string() {
+        // Upstream vector: dbTest.c line 441-442
+        let msg = not_a_standby_error();
+        assert_eq!(
+            msg,
+            "unable to query replay lsn on the standby using \
+             'pg_catalog.pg_last_wal_replay_lsn()'\n\
+             HINT: Is this a standby?"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // replay_timeout_message  (main line only; HINT lines tested separately)
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_replay_timeout_message_exact_vector() {
+        // Upstream vector: dbTest.c line 452 (main line before the HINTs)
+        let msg = replay_timeout_message("5/5", "5/3");
+        assert_eq!(
+            msg,
+            "timeout before standby replayed to 5/5 - only reached 5/3"
+        );
+    }
+
+    #[test]
+    fn test_replay_timeout_message_other_args() {
+        let msg = replay_timeout_message("1/2", "1/1");
+        assert_eq!(
+            msg,
+            "timeout before standby replayed to 1/2 - only reached 1/1"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // REPLAY_TIMEOUT_HINTS
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_replay_timeout_hints_exact() {
+        // Upstream vector: dbTest.c line 452-454 (HINT lines)
+        let hints = REPLAY_TIMEOUT_HINTS;
+        assert_eq!(
+            hints,
+            "HINT: is replication running and current on the standby?\n\
+             HINT: disable the 'backup-standby' option to backup directly from the primary."
+        );
+    }
+
+    #[test]
+    fn test_replay_timeout_full_message_matches_upstream() {
+        // Upstream vector: dbTest.c lines 452-454 (the complete error string)
+        let full = format!(
+            "{}\n{}",
+            replay_timeout_message("5/5", "5/3"),
+            REPLAY_TIMEOUT_HINTS
+        );
+        assert_eq!(
+            full,
+            "timeout before standby replayed to 5/5 - only reached 5/3\n\
+             HINT: is replication running and current on the standby?\n\
+             HINT: disable the 'backup-standby' option to backup directly from the primary."
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // checkpoint_timeout_message
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_checkpoint_timeout_message_exact_vector() {
+        // Upstream vector: dbTest.c line 466
+        let msg = checkpoint_timeout_message("5/5", "5/4");
+        assert_eq!(
+            msg,
+            "timeout before standby checkpoint lsn reached 5/5 - only reached 5/4"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_timeout_message_other_args() {
+        let msg = checkpoint_timeout_message("X/1", "X/0");
+        assert_eq!(
+            msg,
+            "timeout before standby checkpoint lsn reached X/1 - only reached X/0"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // timeline_mismatch_message
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn test_timeline_mismatch_message_exact_vector() {
+        // Upstream vector: dbTest.c line 492
+        let msg = timeline_mismatch_message(6, 77);
+        assert_eq!(msg, "standby is on timeline 6 but expected 77");
+    }
+
+    #[test]
+    fn test_timeline_mismatch_message_other_args() {
+        let msg = timeline_mismatch_message(42, 7);
+        assert_eq!(msg, "standby is on timeline 42 but expected 7");
     }
 }

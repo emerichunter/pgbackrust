@@ -115,30 +115,3 @@ fn replay_wait_on_primary_errors_not_a_standby() {
         "error must mention either the replay-lsn query or a checkpoint-ahead: {msg:?}",
     );
 }
-
-#[test]
-fn replay_wait_always_errors_on_primary() {
-    let pgdata = match find_pgdata() {
-        Some(p) => p,
-        None => return,
-    };
-
-    let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
-
-    // replay_wait with target_lsn below checkpoint should still err because
-    // on a primary the null-replay-lsn check fires first.
-    let result = db.replay_wait("0/0", 1, 1000);
-    assert!(
-        result.is_err(),
-        "replay_wait must error on a primary: {result:?}"
-    );
-
-    let msg: String = match result {
-        Err(e) => e,
-        _ => panic!("expected error: {result:?}"),
-    };
-
-    // The error text must be non-empty and meaningful
-    assert!(!msg.is_empty(), "error message must not be empty");
-}
