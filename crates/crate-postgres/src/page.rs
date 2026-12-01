@@ -58,7 +58,6 @@ impl PgPageSize {
 /// Parity: `src/include/storage/bufpage.h` (via `static.vendor.h`).
 /// Field order: pd_lsn (8 bytes), pd_checksum (2), pd_flags (2), pd_lower (2), pd_upper (2),
 /// pd_special (2), pd_pagesize_version (2), pd_prune_xid (4), then line pointer array.
-#[allow(dead_code)]
 #[repr(C)]
 struct PageHeaderData {
     /// LSN of the last change (bytes 0-7).
@@ -78,6 +77,10 @@ struct PageHeaderData {
     /// Oldest prunable XID (bytes 20-23).
     _pd_prune_xid: u32,
 }
+
+/// Zero-length array referencing `PageHeaderData` so the type stays "used" without
+/// instantiating it. The struct pins the on-disk byte layout for offset calculations.
+const _: [PageHeaderData; 0] = [];
 
 /// Number of checksums to calculate in parallel. Parity: `PARALLEL_SUM` (page.c:35).
 const PARALLEL_SUM: usize = 32;

@@ -383,15 +383,8 @@ impl Db {
                 .unwrap_or(false);
 
             // Make sure recovery state has not changed
-            if in_recovery != self.standby {
-                if self.standby {
-                    return Err(
-                        "standby is no longer in recovery\nHINT: was the standby promoted during the backup?"
-                            .to_string(),
-                    );
-                } else {
-                    return Err("primary has switched to recovery".to_string());
-                }
+            if let Some(msg) = ping_error_message(in_recovery, self.standby) {
+                return Err(msg.to_string());
             }
 
             self.ping_time_last = time_now;
@@ -427,25 +420,12 @@ impl Db {
 
         // Loop until lsn has been reached or timeout
         let start = std::time::Instant::now();
-        #[allow(unused_assignments)]
-        let mut replay_lsn: Option<String> = None;
-        #[allow(unused_assignments)]
+        let mut replay_lsn: Option<String>;
         let mut replay_progress_last: Option<String> = None;
 
         loop {
-            // Build the query
-            let mut query = format!(
-                "select replayLsn::text,\n\
-                       (replayLsn > '{target_lsn}')::bool as targetReached"
-            );
-
-            if let Some(ref last_lsn) = replay_progress_last {
-                query.push_str(&format!(
-                    ",\n       (replayLsn > '{last_lsn}')::bool as replayProgress"
-                ));
-            }
-
-            query.push_str("\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn");
+            // Build the query via the shared helper
+            let query = replay_wait_query(target_lsn, replay_progress_last.clone());
 
             // Execute the query
             let result = self.client.simple_query(&query)?;
@@ -493,8 +473,7 @@ impl Db {
 
         // Loop until the checkpoint has reached the target lsn (or timeout)
         let start = std::time::Instant::now();
-        #[allow(unused_assignments)]
-        let mut checkpoint_lsn = String::new();
+        let mut checkpoint_lsn: String;
 
         loop {
             let query = format!(
@@ -633,6 +612,53 @@ fn format_lsn(lsn: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Pure helpers used by ping() / replay_wait()
+// ---------------------------------------------------------------------------
+
+/// Return the error message for a recovery-state mismatch detected by `ping()`,
+/// or `None` when the state has not changed.
+///
+/// Parity: the two error paths in `dbPing()` (db.c).
+#[must_use]
+pub fn ping_error_message(in_recovery: bool, standby: bool) -> Option<&'static str> {
+    if in_recovery == standby {
+        return None;
+    }
+    if standby {
+        // Was a standby, now not in recovery → promoted
+        Some(
+            "standby is no longer in recovery\n\
+            HINT: was the standby promoted during the backup?",
+        )
+    } else {
+        // Was a primary, now in recovery → switched
+        Some("primary has switched to recovery")
+    }
+}
+
+/// Build the query for a `replay_wait()` loop iteration.
+///
+/// On the first iteration (`previous_lsn` is `None`) the query has two columns:
+/// `replayLsn` and `targetReached`.  Subsequent calls add a `replayProgress`
+/// column that compares against `previous_lsn`.
+///
+/// Parity: the two query shapes in `dbReplayWait()` and the test macro
+/// `HRN_PQ_SCRIPT_REPLAY_TARGET_REACHED_PROGRESS` in `dbTest.c`.
+#[must_use]
+pub fn replay_wait_query(target_lsn: &str, previous_lsn: Option<String>) -> String {
+    let mut query = format!(
+        "select replayLsn::text,\n       (replayLsn > '{target_lsn}')::bool as targetReached",
+    );
+    if let Some(last_lsn) = previous_lsn {
+        query.push_str(&format!(
+            ",\n       (replayLsn > '{last_lsn}')::bool as replayProgress",
+        ));
+    }
+    query.push_str("\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn");
+    query
+}
+
+// ---------------------------------------------------------------------------
 // Database-identity predicates, ported from `src/postgres/interface.c:190-226`
 // ---------------------------------------------------------------------------
 
@@ -728,126 +754,55 @@ mod tests {
         assert_eq!(format_lsn(0xDEAD_0000_BEEF), "dead/beef");
     }
 
+    // ---------------------------------------------------------------------------
+    // ping_error_message
+    // ---------------------------------------------------------------------------
+
     #[test]
-    fn test_ping_noop_within_interval() {
-        // Test that ping() is a no-op when called within DB_PING_SEC
-        // Construct a minimal Db that doesn't connect to anything.
-        // The tests below mock individual ping scenarios.
+    fn test_ping_error_message_no_change_standby() {
+        assert_eq!(ping_error_message(true, true), None);
     }
 
     #[test]
-    fn test_ping_standby_promoted_error_message() {
-        // The error message for a promoted standby must match upstream exactly
-        let msg =
-            "standby is no longer in recovery\nHINT: was the standby promoted during the backup?";
+    fn test_ping_error_message_no_change_primary() {
+        assert_eq!(ping_error_message(false, false), None);
+    }
+
+    #[test]
+    fn test_ping_error_message_standby_promoted() {
+        let msg = ping_error_message(false, true);
         assert_eq!(
             msg,
-            "standby is no longer in recovery\nHINT: was the standby promoted during the backup?"
+            Some(
+                "standby is no longer in recovery\n\
+                HINT: was the standby promoted during the backup?",
+            ),
         );
     }
 
     #[test]
-    fn test_ping_primary_switched_error_message() {
-        let msg = "primary has switched to recovery";
-        assert_eq!(msg, "primary has switched to recovery");
+    fn test_ping_error_message_primary_switched() {
+        let msg = ping_error_message(true, false);
+        assert_eq!(msg, Some("primary has switched to recovery"));
     }
 
-    #[test]
-    fn test_replay_wait_checkpoint_ahead_error() {
-        // Upstream: "standby checkpoint '%s' is ahead of target '%s'"
-        let cp_lsn = "5/5";
-        let target = "4/4";
-        let msg = format!("standby checkpoint '{cp_lsn}' is ahead of target '{target}'");
-        assert_eq!(msg, "standby checkpoint '5/5' is ahead of target '4/4'");
-    }
+    // ---------------------------------------------------------------------------
+    // replay_wait_query
+    // ---------------------------------------------------------------------------
 
     #[test]
-    fn test_replay_wait_null_lsn_error() {
-        // Upstream: "unable to query replay lsn on the standby using ...\nHINT: Is this a standby?"
-        let msg = "unable to query replay lsn on the standby using \
-                   'pg_catalog.pg_last_wal_replay_lsn()'\n\
-                   HINT: Is this a standby?";
-        assert_eq!(
-            msg,
-            "unable to query replay lsn on the standby using \
-             'pg_catalog.pg_last_wal_replay_lsn()'\n\
-             HINT: Is this a standby?"
-        );
-    }
-
-    #[test]
-    fn test_replay_wait_timeout_error_message() {
-        // Upstream: "timeout before standby replayed to %s - only reached %s\nHINT: ..."
-        let target = "5/5";
-        let reached = "5/3";
-        let msg = format!(
-            "timeout before standby replayed to {target} - only reached {reached}\n\
-             HINT: is replication running and current on the standby?\n\
-             HINT: disable the 'backup-standby' option to backup directly from the primary."
-        );
-        assert_eq!(
-            msg,
-            "timeout before standby replayed to 5/5 - only reached 5/3\n\
-             HINT: is replication running and current on the standby?\n\
-             HINT: disable the 'backup-standby' option to backup directly from the primary."
-        );
-    }
-
-    #[test]
-    fn test_replay_wait_checkpoint_timeout_error_message() {
-        // Upstream: "timeout before standby checkpoint lsn reached %s - only reached %s"
-        let target = "5/5";
-        let reached = "5/4";
-        let msg = format!(
-            "timeout before standby checkpoint lsn reached {target} - only reached {reached}"
-        );
-        assert_eq!(
-            msg,
-            "timeout before standby checkpoint lsn reached 5/5 - only reached 5/4"
-        );
-    }
-
-    #[test]
-    fn test_replay_wait_timeline_mismatch_error_message() {
-        // Upstream: "standby is on timeline %u but expected %u"
-        let found = 6;
-        let expected = 77;
-        let msg = format!("standby is on timeline {found} but expected {expected}");
-        assert_eq!(msg, "standby is on timeline 6 but expected 77");
-    }
-
-    #[test]
-    fn test_replay_wait_first_iteration_query() {
-        let target = "5/4";
-        let query = format!(
-            "select replayLsn::text,\n       (replayLsn > '{target}')::bool as targetReached\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn"
-        );
+    fn test_replay_wait_query_first_iteration() {
+        let query = replay_wait_query("5/4", None);
+        // Expected shape from dbTest.c HRN_PQ_SCRIPT_REPLAY_TARGET_REACHED_GE_10
         let expected = "select replayLsn::text,\n       (replayLsn > '5/4')::bool as targetReached\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn";
         assert_eq!(query, expected);
     }
 
     #[test]
-    fn test_replay_wait_second_iteration_query() {
-        let target = "5/5";
-        let previous = "5/3";
-
-        // Build the query the same way replay_wait does
-        let mut query = format!(
-            "select replayLsn::text,\n       (replayLsn > '{target}')::bool as targetReached"
-        );
-        query.push_str(&format!(
-            ",\n       (replayLsn > '{previous}')::bool as replayProgress"
-        ));
-        query.push_str("\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn");
-
-        // Upstream test expected query (from HRN_PQ_SCRIPT_REPLAY_TARGET_REACHED_PROGRESS macro):
-        // "select replayLsn::text,\n       (replayLsn > '5/5')::bool as targetReached,\n       (replayLsn > '5/3')::bool as replayProgress\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn"
+    fn test_replay_wait_query_second_iteration() {
+        let query = replay_wait_query("5/5", Some(String::from("5/3")));
+        // Expected shape from dbTest.c HRN_PQ_SCRIPT_REPLAY_TARGET_REACHED_PROGRESS
         let expected = "select replayLsn::text,\n       (replayLsn > '5/5')::bool as targetReached,\n       (replayLsn > '5/3')::bool as replayProgress\n  from pg_catalog.pg_last_wal_replay_lsn() as replayLsn";
         assert_eq!(query, expected);
-    }
-
-    #[test]
-    fn test_ping_constants() {
-        assert_eq!(DB_PING_SEC, 30);
     }
 }
