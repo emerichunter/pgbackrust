@@ -5,7 +5,9 @@
 //! - [`async_exec`] — async process execution (`cmdAsyncExec`)
 //! - [`info`] — info command rendering (`cmdInfo`)
 //! - [`stanza`] — stanza lifecycle commands (`cmdStanzaCreate`)
-//! - [`restore`] — backup restore (`cmdRestore`), file materialisation
+//! - [`restore`] — backup restore (`cmdRestore`), file materialisation, recovery configuration
+//! - [`restore_timeline`] — timeline verification for restore
+//! - [`restore_recovery`] — recovery file generation (`postgresql.auto.conf` / `recovery.conf`)
 
 #![allow(missing_docs, missing_debug_implementations)]
 
@@ -14,4 +16,6 @@ pub mod backup;
 pub mod command;
 pub mod info;
 pub mod restore;
+pub mod restore_recovery;
+pub mod restore_timeline;
 pub mod stanza;
