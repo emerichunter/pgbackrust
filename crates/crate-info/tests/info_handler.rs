@@ -17,9 +17,8 @@ use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, error_type};
 use crate_format::cipher_block_format::CIPHER_BLOCK_FORMAT_MAGIC;
 use crate_info::info::{
-    info_cipher_rotate_time, info_cipher_rotate_time_set, info_cipher_spec_add,
-    info_cipher_spec_from_map, info_format, info_load, info_new, info_new_load, info_save,
-    info_save_section, info_save_value,
+    info_cipher_rotate_time, info_cipher_spec_add, info_cipher_spec_from_map, info_format,
+    info_load, info_new, info_new_load, info_save, info_save_section, info_save_value,
 };
 use crate_info::info_backup::{InfoBackup, info_cipher_spec_from_sections};
 use crate_info::{InfoSection, build_info_bytes, info_decrypt_file};
@@ -222,7 +221,7 @@ fn info_cipher_spec_none_when_no_keys() {
 fn info_cipher_spec_add_key() {
     let mut info = info_new(6, None);
     let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, b"sub-key").unwrap();
-    info_cipher_spec_add(&mut info, "1", &spec);
+    info_cipher_spec_add(&mut info, "1", &spec, 0);
 
     let map = crate_info::info::info_cipher_spec_map(&info);
     assert_eq!(crate_format::cipher_spec_map::cipher_spec_map_size(map), 1);
@@ -236,11 +235,27 @@ fn info_cipher_spec_add_key() {
 
 /// Rotate time is stored and retrieved.
 #[test]
-fn info_cipher_rotate_time_round_trip() {
+fn info_cipher_rotate_time_derived_from_current_key() {
     let mut info = info_new(6, None);
+    assert_eq!(info_cipher_rotate_time(&info), 0, "no key means zero time");
+
+    // Add a key with a time — the rotate time comes from the current key's add time.
+    let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, b"sub-key").unwrap();
+    info_cipher_spec_add(&mut info, "1", &spec, 1700000000);
+    assert_eq!(info_cipher_rotate_time(&info), 1700000000);
+
+    // A key with time=0 means zero rotation time.
+    let spec2 = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, b"sub-key2").unwrap();
+    info_cipher_spec_add(&mut info, "2", &spec2, 0);
     assert_eq!(info_cipher_rotate_time(&info), 0);
-    info_cipher_rotate_time_set(&mut info, 1234567890);
-    assert_eq!(info_cipher_rotate_time(&info), 1234567890);
+
+    // No default key and no current key means zero.
+    let mut info2 = info_new(6, None);
+    let spec3 = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, b"sub-key3").unwrap();
+    info_cipher_spec_add(&mut info2, "0", &spec3, 1234567890);
+    // The key "0" (CIPHER_SPEC_MAP_ID_DEFAULT) does NOT become current
+    // (cipherSpecMapAdd — "The default key id is for files that contain no id so it is never current").
+    assert_eq!(info_cipher_rotate_time(&info2), 0);
 }
 
 /// info_new_load parses a full info file, builds the cipher map and drives the callback for every
@@ -390,7 +405,7 @@ fn info_save_cipher_section_round_trip() {
     ];
     let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, &key).unwrap();
     let mut info = info_new(6, None);
-    info_cipher_spec_add(&mut info, "0", &spec);
+    info_cipher_spec_add(&mut info, "0", &spec, 0);
 
     // The db sections are written by the callback so the round-trip loader accepts the file.
     let written = info_save(&info, &mut |save, section_next| {

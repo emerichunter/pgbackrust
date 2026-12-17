@@ -19,13 +19,14 @@ use crate_crypto::hash::{HASH_TYPE_SHA1, HASH_TYPE_SHA256};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_format::cipher_spec_map::{
-    CIPHER_SPEC_MAP_ID_DEFAULT, CipherSpecMap, cipher_spec_map_add, cipher_spec_map_dup,
-    cipher_spec_map_get, cipher_spec_map_id_current, cipher_spec_map_id_current_set,
-    cipher_spec_map_new, cipher_spec_map_size,
+    CIPHER_SPEC_MAP_ID_DEFAULT, CipherSpecMap, cipher_spec_map_add, cipher_spec_map_add_time,
+    cipher_spec_map_dup, cipher_spec_map_get, cipher_spec_map_id_current,
+    cipher_spec_map_id_current_set, cipher_spec_map_new, cipher_spec_map_size,
+    cipher_spec_map_time,
 };
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_MAX, REPOSITORY_FORMAT_MIN};
 use crate_types::json::{JsonWrite, json_from_var};
-use crate_types::variant::{var_new_int64, var_new_str_z, var_new_uint};
+use crate_types::variant::{var_new_str_z, var_new_uint};
 use crate_types::{EncodingType, String, decode_to_bin};
 
 use super::{InfoSection, parse_info_bytes, to_json_quoted};
@@ -36,8 +37,8 @@ pub const INFO_SECTION_CIPHER: &[u8] = b"cipher";
 pub const INFO_KEY_CIPHER_PASS: &[u8] = b"cipher-pass";
 /// `cipher-pass-current` key — the id of the key new files are encrypted with.
 pub const INFO_KEY_CIPHER_PASS_CURRENT: &[u8] = b"cipher-pass-current";
-/// `cipher-pass-rotate` key — time of the last key rotation.
-pub const INFO_KEY_CIPHER_PASS_ROTATE: &[u8] = b"cipher-pass-rotate";
+/// `time` key inside a format-6 cipher entry — per-key add time.
+pub const INFO_KEY_CIPHER_TIME: &[u8] = b"time";
 /// `digest` key inside a format-6 cipher entry.
 pub const INFO_KEY_CIPHER_DIGEST: &[u8] = b"digest";
 /// `key` key inside a format-6 cipher entry.
@@ -52,8 +53,6 @@ pub struct Info {
     pub backrest_version: String,
     /// Cipher keys for dependent files. Never `None`, empty when there are no keys.
     pub cipher_spec_map: CipherSpecMap,
-    /// Time of the last cipher key rotation, zero when none.
-    pub cipher_rotate_time: i64,
     /// Returned by [`info_cipher_spec`] when there are no keys.
     cipher_spec_none: Option<CipherSpec>,
 }
@@ -73,7 +72,6 @@ pub fn info_new(format: u32, cipher_spec_sub: Option<&CipherSpec>) -> Info {
         format,
         backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
         cipher_spec_map: cipher_spec_map_new(),
-        cipher_rotate_time: 0,
         cipher_spec_none: None,
     };
 
@@ -105,14 +103,12 @@ pub fn info_new_load(
         format,
         backrest_version: version,
         cipher_spec_map: cipher_spec_map_new(),
-        cipher_rotate_time: 0,
         cipher_spec_none: None,
     };
 
     // A file with no cipher section has no encrypted dependent files.
-    let (cipher_map, cipher_rotate_time) =
+    let cipher_map =
         info_cipher_spec_map_from_sections(&sections, format, cipher_spec.cipher_type())?;
-    info.cipher_rotate_time = cipher_rotate_time;
     info_cipher_spec_map_set(&mut info, Some(&cipher_map));
 
     // Pass every remaining value to the caller, in file order.
@@ -215,7 +211,9 @@ pub fn info_cipher_spec_set(info: &mut Info, cipher_spec: Option<&CipherSpec>) {
 
 /// Add a cipher key for dependent files under an id and make it current, mirroring
 /// `infoCipherSpecAdd()` (info.c:599-626).
-pub fn info_cipher_spec_add(info: &mut Info, id: &str, cipher_spec: &CipherSpec) {
+///
+/// `time` is the time the key was added, zero when not recorded.
+pub fn info_cipher_spec_add(info: &mut Info, id: &str, cipher_spec: &CipherSpec, time: i64) {
     assert!(
         cipher_spec.cipher_type() != CIPHER_TYPE_NONE,
         "assertion 'cipherSpecType(cipherSpec) != cipherTypeNone' failed"
@@ -226,27 +224,28 @@ pub fn info_cipher_spec_add(info: &mut Info, id: &str, cipher_spec: &CipherSpec)
     );
 
     let mut cipher_spec_map = cipher_spec_map_dup(&info.cipher_spec_map);
-    cipher_spec_map_add(&mut cipher_spec_map, id, cipher_spec);
+    cipher_spec_map_add_time(&mut cipher_spec_map, id, cipher_spec, time);
 
     info.cipher_spec_none = None;
     info.cipher_spec_map = cipher_spec_map;
 }
 
-/// Time of the last cipher key rotation, zero when none (info.h:90-95).
+/// Time of the last cipher key rotation, which is the time the current key was added, zero when
+/// none (info.h:90-95, info.c:646-658).
 #[must_use]
-pub const fn info_cipher_rotate_time(info: &Info) -> i64 {
-    info.cipher_rotate_time
+pub fn info_cipher_rotate_time(info: &Info) -> i64 {
+    let id_current = cipher_spec_map_id_current(&info.cipher_spec_map);
+    match id_current {
+        Some(id) => cipher_spec_map_time(&info.cipher_spec_map, id),
+        None => 0,
+    }
 }
 
-/// Set the time of the last cipher key rotation, mirroring `infoCipherRotateTimeSet()`
-/// (info.c:629-643).
-pub fn info_cipher_rotate_time_set(info: &mut Info, cipher_rotate_time: i64) {
-    assert!(
-        cipher_rotate_time > 0,
-        "assertion 'cipherRotateTime > 0' failed"
-    );
-    info.cipher_rotate_time = cipher_rotate_time;
-}
+// NOTE: `infoCipherRotateTimeSet` was removed in upstream `545c05e2e651`. The per-key time is now
+// set on [`infoCipherSpecAdd`], and the rotation-time getter reads it from the current key.
+// This function is intentionally absent — callers must set `.time` on add instead.
+// If a caller needs to set a rotation time after construction, re-derive it from the current key
+// that was already added with the time recorded.
 
 /// The bytes a format-6 subkey derives with.
 ///
@@ -279,20 +278,17 @@ pub fn info_cipher_key_pass(key: &String, digest: u64) -> Result<Vec<u8>> {
 /// `cipher_type` is the cipher type of the file itself: dependent files are encrypted with the
 /// same cipher type as the info file that names their keys.
 ///
-/// Returns the map and the time of the last key rotation (zero when none).
-///
 /// # Errors
 /// FormatError when a format-6 key cannot be decoded.
 pub fn info_cipher_spec_map_from_sections(
     sections: &[InfoSection],
     format: u32,
     cipher_type: u64,
-) -> Result<(CipherSpecMap, i64)> {
+) -> Result<CipherSpecMap> {
     let mut cipher_spec_map = cipher_spec_map_new();
 
     let mut cipher_pass: Option<&String> = None;
     let mut cipher_pass_current: Option<String> = None;
-    let mut cipher_pass_rotate: i64 = 0;
 
     for section in sections {
         if section.name.bytes() != INFO_SECTION_CIPHER {
@@ -305,10 +301,9 @@ pub fn info_cipher_spec_map_from_sections(
             } else if key.bytes() == INFO_KEY_CIPHER_PASS_CURRENT {
                 let mut reader = crate_types::json::JsonRead::new(value);
                 cipher_pass_current = reader.read_str();
-            } else if key.bytes() == INFO_KEY_CIPHER_PASS_ROTATE {
-                let mut reader = crate_types::json::JsonRead::new(value);
-                cipher_pass_rotate = reader.read_int64();
             }
+            // Legacy `cipher-pass-rotate` is ignored (upstream 545c05e2e651 removed it).
+            // The per-key `time` is now stored inside each sub-key in the cipher-pass map.
         }
     }
 
@@ -352,7 +347,26 @@ pub fn info_cipher_spec_map_from_sections(
                 let cipher_spec = CipherSpec::new(cipher_type, digest, &pass)
                     .map_err(|err| Error::throw(error_type("assert"), err.message()))?;
 
-                cipher_spec_map_add(&mut cipher_spec_map, &id.log_text(), &cipher_spec);
+                // Read the per-key add time, if present (upstream 545c05e2e651).
+                // The time is a JSON integer stored as a Variant, so use get_var rather than
+                // get (which only extracts strings) (KeyValue::get returns None for non-string values).
+                let key_time = key_data
+                    .get_var(&String::from_bytes(INFO_KEY_CIPHER_TIME))
+                    .and_then(|opt_v| {
+                        opt_v.map(|v| match v {
+                            crate_types::variant::Variant::Int64(i) => *i,
+                            crate_types::variant::Variant::UInt64(u) => *u as i64,
+                            _ => 0,
+                        })
+                    })
+                    .unwrap_or(0);
+
+                cipher_spec_map_add_time(
+                    &mut cipher_spec_map,
+                    &id.log_text(),
+                    &cipher_spec,
+                    key_time,
+                );
             }
 
             // The current key id, which only exists at format >= 6.
@@ -381,7 +395,7 @@ pub fn info_cipher_spec_map_from_sections(
         }
     }
 
-    Ok((cipher_spec_map, cipher_pass_rotate))
+    Ok(cipher_spec_map)
 }
 
 /// Select the key used to encrypt a dependent file from an info file's cipher map.
@@ -621,6 +635,12 @@ pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&st
                             .to_vec()
                     };
                     json.key_z(INFO_KEY_CIPHER_KEY).write_z(Some(&key_value));
+
+                    // Time the key was added, when recorded (upstream 545c05e2e651).
+                    if item.time != 0 {
+                        json.key_z(INFO_KEY_CIPHER_TIME).write_int64(item.time);
+                    }
+
                     json.object_end();
                 }
 
@@ -655,16 +675,6 @@ pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&st
                 "cipher",
                 "cipher-pass-current",
                 &json_from_var(Some(&var_new_str_z(current.as_bytes()))).log_text(),
-            );
-        }
-
-        // Record the time of the last key rotation.
-        if info.cipher_rotate_time != 0 {
-            info_save_value(
-                &mut info_save_data,
-                "cipher",
-                "cipher-pass-rotate",
-                &json_from_var(Some(&var_new_int64(info.cipher_rotate_time))).log_text(),
             );
         }
     }

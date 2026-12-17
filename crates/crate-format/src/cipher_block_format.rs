@@ -113,6 +113,65 @@ pub fn cipher_block_format_header_read(
     }
 }
 
+/// Read the key id from the start of an encrypted file buffer.
+///
+/// Mirrors `cipherBlockFormatKeyId()`. The buffer must contain at least the header bytes. Returns
+/// `CIPHER_SPEC_MAP_ID_DEFAULT` (`"0"`) when the file has no key id (format 5 / no-key header).
+///
+/// # Errors
+/// - `CryptoError` `cipher header missing` when the buffer is shorter than the header size (8).
+/// - `FormatError` `invalid cipher header` when the header is malformed (zero-length key id,
+///   truncated key id bytes, invalid format/marker).
+pub fn cipher_block_format_key_id(buffer: &[u8]) -> Result<String> {
+    let format_error_type = error_type_by_name("format").expect("format error type is registered");
+    let crypto_error_type = error_type_by_name("crypto").expect("crypto error type is registered");
+
+    // A file too short to hold a header cannot have one (upstream: "cipher header missing")
+    if buffer.len() < CIPHER_BLOCK_FORMAT_HEADER_SIZE {
+        return Err(Error::throw(crypto_error_type, "cipher header missing"));
+    }
+
+    let header: &[u8; CIPHER_BLOCK_FORMAT_HEADER_SIZE] = &buffer[..CIPHER_BLOCK_FORMAT_HEADER_SIZE]
+        .try_into()
+        .expect("buffer length checked above");
+
+    // Parse the header; returns format >= 6 or format 5 (magic file)
+    let format = cipher_block_format_header_read(header)?;
+
+    // The key id follows the marker and its length byte for format >= 6 with the key marker
+    if format >= REPOSITORY_FORMAT_6
+        && header[CIPHER_BLOCK_FORMAT_HEADER_SIZE - 1] == CIPHER_BLOCK_FORMAT_MARKER_KEY
+    {
+        // Need at least the length byte after the header
+        if buffer.len() < CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1 {
+            return Err(Error::throw(format_error_type, "invalid cipher header"));
+        }
+
+        let key_size = buffer[CIPHER_BLOCK_FORMAT_HEADER_SIZE] as usize;
+
+        // Marker indicates a key id but the length is zero
+        if key_size == 0 {
+            return Err(Error::throw(format_error_type, "invalid cipher header"));
+        }
+
+        // Need the full key id
+        if buffer.len() < CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1 + key_size {
+            return Err(Error::throw(format_error_type, "invalid cipher header"));
+        }
+
+        let key_id = String::from_utf8_lossy(
+            &buffer[CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1
+                ..CIPHER_BLOCK_FORMAT_HEADER_SIZE + 1 + key_size],
+        )
+        .into_owned();
+
+        Ok(key_id)
+    } else {
+        // File was encrypted with the default key (format 5 or format >=6 with no-key marker)
+        Ok(CIPHER_SPEC_MAP_ID_DEFAULT.to_string())
+    }
+}
+
 /// Build the header bytes for a given format and optional key id.
 fn build_header_bytes(format: u32, key_id: Option<&str>) -> Vec<u8> {
     let marker = if key_id.is_some() {

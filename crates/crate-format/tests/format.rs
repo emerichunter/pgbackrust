@@ -16,10 +16,11 @@ use crate_format::{
     REPOSITORY_FORMAT_5, REPOSITORY_FORMAT_6, REPOSITORY_FORMAT_MAX, REPOSITORY_FORMAT_MIN,
     cipher_block_format_filter_group_read_add, cipher_block_format_filter_group_read_add_map,
     cipher_block_format_filter_group_write_add, cipher_block_format_header_read,
-    cipher_block_format_result, cipher_spec_map_add, cipher_spec_map_dup, cipher_spec_map_get,
-    cipher_spec_map_get_idx, cipher_spec_map_id_current, cipher_spec_map_new,
-    cipher_spec_map_new_pack, cipher_spec_map_pack, cipher_spec_map_size, cipher_spec_map_to_log,
-    repo_format_digest, repo_format_validate,
+    cipher_block_format_result, cipher_spec_map_add, cipher_spec_map_add_time, cipher_spec_map_dup,
+    cipher_spec_map_find, cipher_spec_map_get, cipher_spec_map_get_idx, cipher_spec_map_id_current,
+    cipher_spec_map_new, cipher_spec_map_new_pack, cipher_spec_map_pack, cipher_spec_map_remove,
+    cipher_spec_map_size, cipher_spec_map_time, cipher_spec_map_to_log, repo_format_digest,
+    repo_format_validate,
 };
 
 const TEST_PASS: &[u8] = b"areallybadpassphrase";
@@ -542,5 +543,138 @@ fn cipher_spec_map_ops_test() {
         cipher_spec_map_add(&mut map, "2", &spec2);
 
         assert_eq!(cipher_spec_map_to_log(&map), "{ids: [0, 2]}");
+    }
+
+    // Time and remove operations
+    {
+        let mut map = cipher_spec_map_new();
+        cipher_spec_map_add_time(&mut map, "2", &spec2, 1700000000);
+        cipher_spec_map_add(&mut map, "0", &spec1);
+
+        assert_eq!(cipher_spec_map_time(&map, "0"), 0, "no time");
+        assert_eq!(cipher_spec_map_time(&map, "2"), 1700000000, "time");
+
+        // Duplicate preserves time
+        let mut dup = cipher_spec_map_dup(&map);
+        assert_eq!(cipher_spec_map_time(&dup, "2"), 1700000000, "dup time");
+
+        // Remove
+        cipher_spec_map_remove(&mut dup, "0");
+        assert_eq!(cipher_spec_map_size(&dup), 1);
+        assert!(cipher_spec_map_find(&dup, "0").is_none(), "removed");
+
+        // Pack round trip does NOT include time (upstream: "Key add times are not included")
+        let mut writer = PackWrite::new(64);
+        cipher_spec_map_pack(&mut writer, &map).unwrap();
+        writer.write_end().unwrap();
+        let mut reader = PackRead::new(writer.result());
+        let unpacked = cipher_spec_map_new_pack(&mut reader).unwrap();
+        assert_eq!(cipher_spec_map_time(&unpacked, "2"), 0, "time not packed");
+    }
+}
+
+// --------------------------------------------------------------------------------------------------------------------------------
+// cipherBlockFormatKeyId()
+// --------------------------------------------------------------------------------------------------------------------------------
+#[test]
+fn cipher_block_format_key_id_tests() {
+    let crypto_error_type = error_type_by_name("crypto").unwrap();
+    let format_error_type = error_type_by_name("format").unwrap();
+
+    // PGBR + 006 + _ (default-key header) -> "0"
+    {
+        let buf = b"PGBR006_testdatahere";
+        let id = crate_format::cipher_block_format_key_id(buf).expect("default key header");
+        assert_eq!(id, "0");
+    }
+
+    // A buffer carrying only the magic (no header yet) -> "0"
+    {
+        let buf = b"Salted__test";
+        let id = crate_format::cipher_block_format_key_id(buf).expect("magic");
+        assert_eq!(id, CIPHER_SPEC_MAP_ID_DEFAULT);
+    }
+
+    // A buffer of only "PGBR" (too short, < 8 bytes) -> CryptoError "cipher header missing"
+    {
+        let err =
+            crate_format::cipher_block_format_key_id(b"PGBR").expect_err("too short must error");
+        assert_eq!(err.error_type().code, crypto_error_type.code);
+        assert_eq!(err.message(), "cipher header missing");
+    }
+
+    // An invalid header buffer -> FormatError "invalid cipher header"
+    {
+        let err =
+            crate_format::cipher_block_format_key_id(b"PGBR00X_").expect_err("bad format digit");
+        assert_eq!(err.error_type().code, format_error_type.code);
+        assert_eq!(err.message(), "invalid cipher header");
+    }
+
+    // Invalid marker -> FormatError
+    {
+        let err = crate_format::cipher_block_format_key_id(b"PGBR006X").expect_err("bad marker");
+        assert_eq!(err.error_type().code, format_error_type.code);
+        assert_eq!(err.message(), "invalid cipher header");
+    }
+
+    // An explicit-id header (marker + length + id) -> that id
+    {
+        // PGBR006K + length(1) + "7" + rest
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PGBR006K");
+        buf.push(1u8);
+        buf.push(b'7');
+        buf.extend_from_slice(b"encrypted_data");
+
+        let id = crate_format::cipher_block_format_key_id(&buf).expect("key id header");
+        assert_eq!(id, "7");
+    }
+
+    // Key id with zero length -> FormatError "invalid cipher header"
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PGBR006K");
+        buf.push(0u8); // Zero length
+
+        let err = crate_format::cipher_block_format_key_id(&buf).expect_err("zero length key id");
+        assert_eq!(err.error_type().code, format_error_type.code);
+        assert_eq!(err.message(), "invalid cipher header");
+    }
+
+    // Key id, buffer too short for it -> FormatError
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PGBR006K");
+        buf.push(5u8); // Claims 5 bytes but doesn't have them
+
+        let err = crate_format::cipher_block_format_key_id(&buf).expect_err("truncated key id");
+        assert_eq!(err.error_type().code, format_error_type.code);
+        assert_eq!(err.message(), "invalid cipher header");
+    }
+
+    // Buffer with key marker but no length byte -> FormatError
+    {
+        let buf = b"PGBR006K"; // Exactly 9 bytes: header + marker, no length byte
+        let err = crate_format::cipher_block_format_key_id(buf).expect_err("missing length byte");
+        assert_eq!(err.error_type().code, format_error_type.code);
+        assert_eq!(err.message(), "invalid cipher header");
+    }
+
+    // Format 5 header (Salted__) -> "0" (default key)
+    {
+        let buf = b"Salted__";
+        // This is exactly the magic length, which is also 8 bytes (same as CIPHER_BLOCK_FORMAT_HEADER_SIZE)
+        assert_eq!(buf.len(), CIPHER_BLOCK_FORMAT_HEADER_SIZE);
+        let id = crate_format::cipher_block_format_key_id(buf).expect("format 5 magic -> default");
+        assert_eq!(id, "0");
+    }
+
+    // Any other invalid (not magic, not PGBR) -> CryptoError "cipher header invalid"
+    {
+        let buf = b"XXXXXXXX";
+        let err = crate_format::cipher_block_format_key_id(buf).expect_err("invalid header");
+        assert_eq!(err.error_type().code, crypto_error_type.code);
+        assert_eq!(err.message(), "cipher header invalid");
     }
 }

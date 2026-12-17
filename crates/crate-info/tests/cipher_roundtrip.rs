@@ -23,8 +23,8 @@ use crate_info::info_backup::{InfoBackup, info_backup_new_load};
 use crate_info::{info_decrypt_file, info_file_encrypt};
 
 /// Format-6 archive.info written by stanza-create must render the `[cipher]` section exactly as
-/// the oracle does: one key at id "1", `cipher-pass-current = "1"`, rotation time, key stored as
-/// base64.
+/// the upstream `545c05e2e651` does: one key at id "1" with per-key `"time"`, `cipher-pass-current
+/// = "1"`, and no separate `cipher-pass-rotate` line.
 #[test]
 fn format_6_archive_info_cipher_section_matches_oracle_layout() {
     // A fixed 256-bit key so the emitted bytes are deterministic and comparable.
@@ -42,22 +42,22 @@ fn format_6_archive_info_cipher_section_matches_oracle_layout() {
     let plain = archive.save_to_bytes();
     let text = plain.log_text();
 
-    // Byte-for-byte layout the oracle emits (stanzaTest.c, 840ffebf): the key is the base64 of
-    // the 256-bit pass, digest sha256, and the current/rotate keys follow cipher-pass.
+    // Upstream 545c05e2e651 writes the per-key time inside each sub-key in the cipher-pass map,
+    // not as a separate cipher-pass-rotate line (info.c:489, infoTest.c).
     assert!(
         text.contains(&format!(
-            "cipher-pass={{\"1\":{{\"digest\":\"sha256\",\"key\":\"{}\"}}}}",
+            "cipher-pass={{\"1\":{{\"digest\":\"sha256\",\"key\":\"{}\",\"time\":1700000000}}}}",
             key_b64.log_text()
         )),
-        "cipher-pass layout must match the oracle: {text}"
+        "cipher-pass layout with per-key time must match upstream: {text}"
     );
     assert!(
         text.contains("cipher-pass-current=\"1\""),
         "cipher-pass-current must point at the rotated key: {text}"
     );
     assert!(
-        text.contains("cipher-pass-rotate=1700000000"),
-        "rotation time must be recorded: {text}"
+        !text.contains("cipher-pass-rotate"),
+        "cipher-pass-rotate must NOT be written (per-key time replaces it): {text}"
     );
 
     // The round trip through the loader reproduces the same key: base64 is decoded on load so
@@ -71,7 +71,11 @@ fn format_6_archive_info_cipher_section_matches_oracle_layout() {
         Some("1"),
         "current key id must survive the round trip"
     );
-    assert_eq!(reloaded.cipher_rotate_time(), 1700000000);
+    assert_eq!(
+        reloaded.cipher_rotate_time(),
+        1700000000,
+        "rotation time derived from current key's time"
+    );
 }
 
 /// A format-6 backup.info holds the manifest key under the default id "0" (upstream

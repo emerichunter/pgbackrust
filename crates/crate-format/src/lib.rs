@@ -26,14 +26,15 @@ pub use cipher_block_format::{
     CIPHER_BLOCK_FORMAT_MARKER_NONE, CIPHER_BLOCK_FORMAT_SIZE,
     cipher_block_format_filter_group_read_add, cipher_block_format_filter_group_read_add_map,
     cipher_block_format_filter_group_write_add, cipher_block_format_header_new_pack,
-    cipher_block_format_header_read, cipher_block_format_new, cipher_block_format_new_pack,
-    cipher_block_format_result,
+    cipher_block_format_header_read, cipher_block_format_key_id, cipher_block_format_new,
+    cipher_block_format_new_pack, cipher_block_format_result,
 };
 pub use cipher_spec_map::{
-    CIPHER_SPEC_MAP_ID_DEFAULT, CipherSpecMap, cipher_spec_map_add, cipher_spec_map_dup,
-    cipher_spec_map_get, cipher_spec_map_get_idx, cipher_spec_map_id_current,
-    cipher_spec_map_id_current_set, cipher_spec_map_new, cipher_spec_map_new_pack,
-    cipher_spec_map_pack, cipher_spec_map_size, cipher_spec_map_to_log,
+    CIPHER_SPEC_MAP_ID_DEFAULT, CipherSpecMap, cipher_spec_map_add, cipher_spec_map_add_time,
+    cipher_spec_map_dup, cipher_spec_map_find, cipher_spec_map_get, cipher_spec_map_get_idx,
+    cipher_spec_map_id_current, cipher_spec_map_id_current_set, cipher_spec_map_new,
+    cipher_spec_map_new_pack, cipher_spec_map_pack, cipher_spec_map_remove, cipher_spec_map_size,
+    cipher_spec_map_time, cipher_spec_map_to_log,
 };
 pub use format::{
     PROJECT_NAME, PROJECT_VERSION, REPOSITORY_FORMAT_5, REPOSITORY_FORMAT_6, REPOSITORY_FORMAT_MAX,

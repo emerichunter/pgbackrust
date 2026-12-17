@@ -10,13 +10,16 @@
 
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
-use crate_format::cipher_spec_map::{CipherSpecMap, cipher_spec_map_dup, cipher_spec_map_new};
+use crate_format::cipher_spec_map::{
+    CipherSpecMap, cipher_spec_map_add_time, cipher_spec_map_dup, cipher_spec_map_new,
+    cipher_spec_map_time,
+};
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_6};
 use crate_types::String;
 
 use super::info::{
-    info_cipher_rotate_time_set, info_cipher_spec_map_from_sections, info_cipher_spec_map_set,
-    info_new, info_save, info_save_section, info_save_value,
+    info_cipher_spec_map_from_sections, info_cipher_spec_map_set, info_new, info_save,
+    info_save_section, info_save_value,
 };
 use super::info_pg::{InfoPg, InfoPgData, InfoPgType, info_pg_archive_id, pg_version_to_str};
 
@@ -31,8 +34,6 @@ pub struct InfoArchive {
     pub backrest_version: String,
     /// Cipher keys for dependent files.
     pub cipher_spec_map: CipherSpecMap,
-    /// Time of the last cipher key rotation, zero when none.
-    pub cipher_rotate_time: i64,
 }
 
 impl InfoArchive {
@@ -54,7 +55,6 @@ impl InfoArchive {
             format,
             backrest_version: String::from_bytes(PROJECT_VERSION.as_bytes()),
             cipher_spec_map: cipher_spec_map.map_or_else(cipher_spec_map_new, |m| m.clone()),
-            cipher_rotate_time: 0,
         }
     }
 
@@ -72,12 +72,10 @@ impl InfoArchive {
         let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Archive);
 
         // Use the generic info_save engine which handles the [backrest] header, [cipher] section
-        // (from the map), checksum footer, and calls back for content sections.
+        // (from the map, with per-key times stored in each item), checksum footer, and calls back
+        // for content sections.
         let mut info_obj = info_new(self.format, None);
         info_cipher_spec_map_set(&mut info_obj, Some(&self.cipher_spec_map));
-        if self.cipher_rotate_time > 0 {
-            info_cipher_rotate_time_set(&mut info_obj, self.cipher_rotate_time);
-        }
 
         info_save(&info_obj, &mut |save, section_next| {
             // Write [db] and [db:history] when the engine asks for remaining sections.
@@ -125,9 +123,12 @@ impl InfoArchive {
         self.format = format;
     }
 
-    /// Rotation time (zero when none).
+    /// Rotation time (zero when none). Derived from the current key's add time.
     pub fn cipher_rotate_time(&self) -> i64 {
-        self.cipher_rotate_time
+        match self.cipher_spec_map.id_current() {
+            Some(id) => cipher_spec_map_time(&self.cipher_spec_map, id),
+            None => 0,
+        }
     }
 }
 
@@ -138,8 +139,8 @@ pub fn info_archive_new_load(bytes: &[u8]) -> Result<InfoArchive> {
 
     let info_pg = InfoPg::new_load_to_sections(&sections, InfoPgType::Archive)?;
 
-    // Extract the cipher map and rotate time from the [cipher] section.
-    let (cipher_spec_map, cipher_rotate_time) =
+    // Extract the cipher map from the [cipher] section (per-key times are stored in each item).
+    let cipher_spec_map =
         info_cipher_spec_map_from_sections(&sections, format, CIPHER_TYPE_AES_256_CBC)?;
 
     Ok(InfoArchive {
@@ -147,7 +148,6 @@ pub fn info_archive_new_load(bytes: &[u8]) -> Result<InfoArchive> {
         format,
         backrest_version: version,
         cipher_spec_map,
-        cipher_rotate_time,
     })
 }
 
@@ -197,15 +197,25 @@ pub fn info_archive_cipher_rotate(
     };
     let id = next.to_string();
 
-    // infoCipherSpecAdd(info, id, cipherSpec) — adds the key under the id and makes it current.
-    info_cipher_spec_add_indirect(&mut info_archive.cipher_spec_map, &id, cipher_spec);
-    info_archive.cipher_rotate_time = rotate_time;
+    // infoCipherSpecAdd(info, id, cipherSpec, rotateTime) — adds the key under the id, recording
+    // the add time, and makes it current (infoArchive.c:200, upstream 545c05e2e651).
+    info_cipher_spec_add_indirect(
+        &mut info_archive.cipher_spec_map,
+        &id,
+        cipher_spec,
+        rotate_time,
+    );
 }
 
-/// Add a key to the cipher map, mirroring `infoCipherSpecAdd()` (info.c:599-626).
-fn info_cipher_spec_add_indirect(map: &mut CipherSpecMap, id: &str, cipher_spec: &CipherSpec) {
+/// Add a key to the cipher map with its add time, mirroring `infoCipherSpecAdd()` (info.c:599-626).
+fn info_cipher_spec_add_indirect(
+    map: &mut CipherSpecMap,
+    id: &str,
+    cipher_spec: &CipherSpec,
+    time: i64,
+) {
     let mut new_map = cipher_spec_map_dup(map);
-    crate_format::cipher_spec_map::cipher_spec_map_add(&mut new_map, id, cipher_spec);
+    cipher_spec_map_add_time(&mut new_map, id, cipher_spec, time);
     *map = new_map;
 }
 

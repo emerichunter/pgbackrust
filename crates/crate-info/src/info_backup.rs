@@ -238,13 +238,9 @@ impl InfoBackup {
         // sorts before [db] (cipher < db) so the engine writes it between the backrest header and
         // the content sections.
         let cipher_spec_map = &self.cipher_spec_map;
-        let cipher_rotate_time: i64 = 0; // backup.info does not rotate keys per current round.
 
         let mut info_obj = super::info::info_new(self.format, None);
         super::info::info_cipher_spec_map_set(&mut info_obj, Some(cipher_spec_map));
-        if cipher_rotate_time > 0 {
-            super::info::info_cipher_rotate_time_set(&mut info_obj, cipher_rotate_time);
-        }
 
         super::info::info_save(&info_obj, &mut |save, section_next| {
             if section_next.is_none() {
@@ -634,7 +630,7 @@ pub fn info_backup_new_load(bytes: &[u8]) -> Result<InfoBackup> {
 
     backups.sort_by(|a, b| a.backup_label.bytes().cmp(b.backup_label.bytes()));
 
-    let (cipher_spec_map, _) = super::info::info_cipher_spec_map_from_sections(
+    let cipher_spec_map = super::info::info_cipher_spec_map_from_sections(
         &sections,
         format,
         CIPHER_TYPE_AES_256_CBC,
@@ -668,7 +664,7 @@ pub fn info_cipher_spec_from_sections(
     sections: &[InfoSection],
     format: u32,
 ) -> Result<Option<CipherSpec>> {
-    let (cipher_spec_map, _) =
+    let cipher_spec_map =
         super::info::info_cipher_spec_map_from_sections(sections, format, CIPHER_TYPE_AES_256_CBC)?;
 
     Ok(super::info::info_cipher_spec_from_map(&cipher_spec_map))

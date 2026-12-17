@@ -33,6 +33,8 @@ pub struct CipherSpecMapItem {
     pub id: String,
     /// Key and the digest it derives with.
     pub cipher_spec: CipherSpec,
+    /// Time the key was added, zero when not recorded.
+    pub time: i64,
 }
 
 /// A map of key ids to [`CipherSpec`]s.
@@ -124,9 +126,11 @@ impl CipherSpecMap {
     /// Makes the key current, except for a key stored under [`CIPHER_SPEC_MAP_ID_DEFAULT`]. The
     /// id must be unique.
     ///
+    /// `time` is the time the key was added, zero when not recorded.
+    ///
     /// # Panics
     /// When `id` is empty or already present.
-    pub fn add(&mut self, id: &str, cipher_spec: &CipherSpec) {
+    pub fn add(&mut self, id: &str, cipher_spec: &CipherSpec, time: i64) {
         assert!(!id.is_empty(), "assertion '!strEmpty(id)' failed");
         assert!(
             !self.has_id(id),
@@ -136,6 +140,7 @@ impl CipherSpecMap {
         let item = CipherSpecMapItem {
             id: id.to_string(),
             cipher_spec: cipher_spec.clone(),
+            time,
         };
 
         self.list.push(item);
@@ -144,6 +149,46 @@ impl CipherSpecMap {
         if id != CIPHER_SPEC_MAP_ID_DEFAULT {
             self.id_current = Some(id.to_string());
         }
+    }
+
+    /// Time a key was added, mirroring `cipherSpecMapTime()`.
+    ///
+    /// Zero when not recorded. The id must already be in the map.
+    ///
+    /// # Panics
+    /// When `id` is not found in the map.
+    #[must_use]
+    pub fn time(&self, id: &str) -> i64 {
+        for item in &self.list {
+            if item.id == id {
+                return item.time;
+            }
+        }
+
+        panic!("cipher_spec_map_time: id not found in map");
+    }
+
+    /// Remove a key, mirroring `cipherSpecMapRemove()`.
+    ///
+    /// The current key cannot be removed.
+    ///
+    /// # Panics
+    /// When `id` is the current key or not in the map.
+    pub fn remove(&mut self, id: &str) {
+        assert!(
+            !self
+                .id_current
+                .as_ref()
+                .is_some_and(|current| current == id),
+            "assertion '!strEq(id, cipherSpecMapIdCurrent(this))' failed"
+        );
+
+        let pos = self.list.iter().position(|item| item.id == id);
+        assert!(
+            pos.is_some(),
+            "assertion 'lstFind(THIS_PUB(CipherSpecMap)->list, &id) != NULL' failed"
+        );
+        self.list.remove(pos.unwrap());
     }
 
     fn has_id(&self, id: &str) -> bool {
@@ -174,6 +219,7 @@ pub fn cipher_spec_map_new_pack(reader: &mut PackRead<'_>) -> Result<CipherSpecM
         let item = CipherSpecMapItem {
             id: id.to_string(),
             cipher_spec,
+            time: 0, // Time is not packed (upstream: "Key add times are not included")
         };
 
         map.list.push(item);
@@ -220,6 +266,17 @@ pub fn cipher_spec_map_get<'a>(map: &'a CipherSpecMap, id: &str) -> Result<&'a C
     map.get(id)
 }
 
+/// Key by id, mirroring `cipherSpecMapFind()`. Returns `None` when the id is not found.
+#[must_use]
+pub fn cipher_spec_map_find<'a>(map: &'a CipherSpecMap, id: &str) -> Option<&'a CipherSpec> {
+    for item in &map.list {
+        if item.id == id {
+            return Some(&item.cipher_spec);
+        }
+    }
+    None
+}
+
 /// Current key id, mirroring `cipherSpecMapIdCurrent()`.
 ///
 /// Returns `None` when the map has only the default key with no id.
@@ -242,19 +299,59 @@ pub fn cipher_spec_map_id_current_set(map: &mut CipherSpecMap, id: &str) {
 ///
 /// The id must be unique.
 ///
+/// `time` is the time the key was added, zero when not recorded (default 0).
+///
 /// # Panics
 /// When `id` is empty or already present.
 pub fn cipher_spec_map_add(map: &mut CipherSpecMap, id: &str, cipher_spec: &CipherSpec) {
-    map.add(id, cipher_spec);
+    map.add(id, cipher_spec, 0);
+}
+
+/// Add a key with a recorded add time, mirroring `cipherSpecMapAddP()` with `.time` set.
+///
+/// The id must be unique.
+///
+/// # Panics
+/// When `id` is empty or already present.
+pub fn cipher_spec_map_add_time(
+    map: &mut CipherSpecMap,
+    id: &str,
+    cipher_spec: &CipherSpec,
+    time: i64,
+) {
+    map.add(id, cipher_spec, time);
+}
+
+/// Time a key was added, mirroring `cipherSpecMapTime()`. Zero when not recorded.
+///
+/// The id must already be in the map.
+///
+/// # Panics
+/// When `id` is not in the map.
+#[must_use]
+pub fn cipher_spec_map_time(map: &CipherSpecMap, id: &str) -> i64 {
+    map.time(id)
+}
+
+/// Remove a key, mirroring `cipherSpecMapRemove()`.
+///
+/// The current key cannot be removed.
+///
+/// # Panics
+/// When `id` is the current key or not in the map.
+pub fn cipher_spec_map_remove(map: &mut CipherSpecMap, id: &str) {
+    map.remove(id);
 }
 
 /// Duplicate the map, mirroring `cipherSpecMapDup()`.
+///
+/// The time of each key is preserved in the copy.
 #[must_use]
 pub fn cipher_spec_map_dup(map: &CipherSpecMap) -> CipherSpecMap {
     let mut result = CipherSpecMap::new();
 
     for item in &map.list {
-        result.add(&item.id, &item.cipher_spec);
+        result.add(&item.id, &item.cipher_spec, item.time);
     }
 
     if let Some(id_current) = map.id_current() {
