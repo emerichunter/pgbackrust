@@ -89,10 +89,20 @@ fn effective_type(opt: ConfigOption) -> ConfigOptionType {
     }
 }
 
-fn effective_sequence(opt: ConfigOption) -> bool {
+/// The effective sequence flag. Upstream lets the command override the option-wide sequence
+/// (`parse.c`: "Does the command override sequence?"), which is how `type` is a sequence for
+/// `restore` only. Without the per-command rule, `cfgOptionSeq(cfgOptType)` in `restore` aborts.
+fn effective_sequence(opt: ConfigOption, command: ConfigCommand) -> bool {
     match opt {
         ConfigOption::LogLevelFile | ConfigOption::LogLevelStderr => true,
-        _ => option_def(opt).is_some_and(|d| d.sequence),
+        _ => {
+            let def = option_def(opt);
+            def.is_some_and(|d| d.sequence)
+                || def
+                    .and_then(|d| d.command)
+                    .and_then(|spec| command_rule(spec, command))
+                    .is_some_and(|rule| rule.contains("sequence: true"))
+        }
     }
 }
 
@@ -1037,7 +1047,7 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
             name: meta.name.to_string(),
             valid: true,
             group,
-            sequence: effective_sequence(opt_id),
+            sequence: effective_sequence(opt_id, command),
             group_id,
             data_type: data_type_of(opt_id),
             index: Vec::with_capacity(index_total),
@@ -1183,6 +1193,45 @@ mod tests {
         let path = dir.join("pgbackrest.conf");
         std::fs::write(&path, content).expect("write config");
         path.to_str().unwrap().to_string()
+    }
+
+    /// The command overrides the option-wide sequence flag (upstream `parse.c`: "Does the command
+    /// override sequence?"). `type` is a sequence for `restore` only, which is what
+    /// `cfgOptionSeq(cfgOptType)` relies on — without it the process aborts with "option must be a
+    /// sequence" before it can restore anything.
+    #[test]
+    fn test_type_is_a_sequence_for_restore_only() {
+        assert!(effective_sequence(
+            ConfigOption::Type,
+            ConfigCommand::Restore
+        ));
+        assert!(!effective_sequence(
+            ConfigOption::Type,
+            ConfigCommand::Backup
+        ));
+
+        let restore = build_config(
+            &args(&["restore", "--type=immediate"]),
+            &CfgParseParam::default(),
+        )
+        .unwrap();
+        assert!(
+            restore.options[ConfigOption::Type as usize].sequence,
+            "the restore option table must mark type as a sequence"
+        );
+    }
+
+    /// An option-wide sequence is a sequence in every command.
+    #[test]
+    fn test_option_wide_sequence_is_command_independent() {
+        assert!(effective_sequence(
+            ConfigOption::Output,
+            ConfigCommand::Backup
+        ));
+        assert!(effective_sequence(
+            ConfigOption::Output,
+            ConfigCommand::Restore
+        ));
     }
 
     /// Two invocations differing only in `--output` must populate the option table differently.
