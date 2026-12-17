@@ -63,13 +63,28 @@ else
   bad "trees differ: $(head -3 "$WORK/diff.txt" | tr '\n' ' ')"
 fi
 
-# metadata: mode and mtime per path, compared as text
-( cd "$WORK/a" && find . -mindepth 1 -printf '%p %m %T@\n' | sort ) > "$WORK/meta-a.txt"
-( cd "$WORK/b" && find . -mindepth 1 -printf '%p %m %T@\n' | sort ) > "$WORK/meta-b.txt"
-if cmp -s "$WORK/meta-a.txt" "$WORK/meta-b.txt"; then
-  ok "modes and mtimes match"
+# Metadata: mode for every entry, mtime only for regular files.
+# The manifest carries no directory entry (no [dir:...] section), so no restore can reproduce a
+# directory mtime — the oracle leaves the restore wall-clock time there too. Comparing it made this
+# check fail for both binaries, which is a harness defect, not a restore defect.
+#
+# The recovery files are rewritten by BOTH binaries by design (upstream touches
+# postgresql.auto.conf even when --type=none leaves the content byte-identical), so their mtime is
+# the restore wall-clock time on each side and can never match. Their mode is compared above.
+RECOVERY_FILES=( -name postgresql.auto.conf -o -name recovery.signal -o -name standby.signal -o -name recovery.conf )
+( cd "$WORK/a" && find . -mindepth 1 -printf '%p %m\n' | sort ) > "$WORK/mode-a.txt"
+( cd "$WORK/b" && find . -mindepth 1 -printf '%p %m\n' | sort ) > "$WORK/mode-b.txt"
+( cd "$WORK/a" && find . -mindepth 1 -type f ! \( "${RECOVERY_FILES[@]}" \) -printf '%p %m %T@\n' | sort ) > "$WORK/meta-a.txt"
+( cd "$WORK/b" && find . -mindepth 1 -type f ! \( "${RECOVERY_FILES[@]}" \) -printf '%p %m %T@\n' | sort ) > "$WORK/meta-b.txt"
+if cmp -s "$WORK/mode-a.txt" "$WORK/mode-b.txt"; then
+  ok "modes match on every entry"
 else
-  bad "modes/mtimes differ: $(diff "$WORK/meta-a.txt" "$WORK/meta-b.txt" | head -4 | tr '\n' ' ')"
+  bad "modes differ: $(diff "$WORK/mode-a.txt" "$WORK/mode-b.txt" | head -4 | tr '\n' ' ')"
+fi
+if cmp -s "$WORK/meta-a.txt" "$WORK/meta-b.txt"; then
+  ok "modes and mtimes match on files"
+else
+  bad "file modes/mtimes differ: $(diff "$WORK/meta-a.txt" "$WORK/meta-b.txt" | head -4 | tr '\n' ' ')"
 fi
 
 printf '\nT2 %s — %d failure(s)\n' "$([ "$fail" -eq 0 ] && echo PASS || echo FAIL)" "$fail"
