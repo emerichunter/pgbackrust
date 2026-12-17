@@ -314,13 +314,42 @@ impl Db {
             .ok_or_else(|| "current WAL segment query returned no rows".to_string())
     }
 
-    /// Force a WAL segment switch.
+    /// Force a WAL segment switch and return the segment that should have been archived.
+    ///
+    /// Creates a restore point to ensure current WAL will be archived, then requests a
+    /// WAL segment switch. The returned segment is derived from the LSN **prior** to the
+    /// switch LSN (using `lsn - 1`), which avoids a spurious archive timeout on PostgreSQL
+    /// 17 and later when a concurrent WAL switch (e.g. `archive_timeout`) has already switched
+    /// the segment and `pg_switch_wal` returns the start-of-current-segment boundary.
     ///
     /// Parity: `dbWalSwitch()`.
-    pub fn wal_switch(&mut self) -> Result<(), String> {
-        self.client
-            .simple_query("select pg_catalog.pg_switch_wal()::text")?;
-        Ok(())
+    pub fn wal_switch(&mut self) -> Result<String, String> {
+        // Create a restore point to ensure current WAL will be archived
+        self.client.simple_query(
+            "select pg_catalog.pg_create_restore_point('pgBackRest Archive Check')::text",
+        )?;
+
+        // Request a WAL segment switch, getting both the LSN and the segment name
+        let result = self.client.simple_query(
+            "select lsn::text as lsn,\n\
+                   pg_catalog.pg_walfile_name(lsn)::text as wal_segment_name\n\
+              from pg_catalog.pg_switch_wal() as lsn",
+        )?;
+
+        let row = result
+            .rows
+            .first()
+            .ok_or_else(|| "wal switch query returned no rows".to_string())?;
+
+        let lsn_text = row
+            .first()
+            .ok_or_else(|| "wal switch query returned no lsn column".to_string())?;
+
+        let wal_segment_name = row
+            .get(1)
+            .ok_or_else(|| "wal switch query returned no wal_segment_name column".to_string())?;
+
+        wal_switch_segment(lsn_text, wal_segment_name, self.pg_control.wal_segment_size)
     }
 
     /// List databases as `(oid, name, template0_oid)` triples, matching `dbList()`.
@@ -734,6 +763,27 @@ pub fn pg_db_is_system_id(id: u32) -> bool {
     id < crate::version::FIRST_NORMAL_OBJECT_ID
 }
 
+/// Derive the WAL segment that a switch should have archived, from the two columns the switch
+/// query returns.
+///
+/// Parity: upstream `dbWalSwitch()` returns `pgLsnToWalSegment(timeline, lsn - 1, walSegmentSize)`.
+/// The segment name PostgreSQL returns is used only for its timeline, because on a segment boundary
+/// (a switch that did nothing, e.g. a concurrent `archive_timeout` switch) PostgreSQL >= 17 returns
+/// the still-open current segment where pre-17 returned the prior one.
+fn wal_switch_segment(
+    lsn_text: &str,
+    wal_segment_name: &str,
+    wal_segment_size: u32,
+) -> Result<String, String> {
+    let lsn: Lsn = lsn_text.parse()?;
+    let timeline = crate::lsn::pg_timeline_from_wal_segment(wal_segment_name);
+    Ok(crate::lsn::pg_lsn_to_wal_segment(
+        timeline,
+        lsn.as_u64().wrapping_sub(1),
+        wal_segment_size,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Private helpers for tests
 // ---------------------------------------------------------------------------
@@ -979,5 +1029,58 @@ mod tests {
     fn test_timeline_mismatch_message_other_args() {
         let msg = timeline_mismatch_message(42, 7);
         assert_eq!(msg, "standby is on timeline 42 but expected 7");
+    }
+
+    // ---------------------------------------------------------------------------
+    // wal_switch composition logic (algorithmic, no DB connection)
+    // ---------------------------------------------------------------------------
+
+    /// Row: `("2/3000028", "000000030000000200000003")`, size 16 MiB.
+    /// LSN not on a boundary, so prior and current segment agree.
+    #[test]
+    fn test_wal_switch_composition_not_on_boundary() {
+        // Upstream vector: dbTest.c at 6da5c3b
+        let result =
+            wal_switch_segment("2/3000028", "000000030000000200000003", 16 * 1024 * 1024).unwrap();
+        assert_eq!(result, "000000030000000200000003");
+    }
+
+    /// Row: `("3/0", "000000020000000300000000")`, size 16 MiB.
+    /// LSN on a segment boundary — the returned segment is the **prior** one, which differs from
+    /// `pg_walfile_name()`'s answer. This is the case the PG >= 17 fix exists for: mutating the
+    /// `lsn - 1` or the timeline source breaks this assertion.
+    #[test]
+    fn test_wal_switch_composition_on_boundary_returns_prior_segment() {
+        // Upstream vector: dbTest.c at 6da5c3b
+        let result =
+            wal_switch_segment("3/0", "000000020000000300000000", 16 * 1024 * 1024).unwrap();
+        assert_eq!(result, "0000000200000002000000FF");
+        assert_ne!(result, "000000020000000300000000");
+    }
+
+    /// Row: `("5/5000028", "000000050000000500000005")`, size 16 MiB.
+    #[test]
+    fn test_wal_switch_composition_not_on_boundary_2() {
+        // Upstream vector: dbTest.c at 6da5c3b (dbBackupStart)
+        let result =
+            wal_switch_segment("5/5000028", "000000050000000500000005", 16 * 1024 * 1024).unwrap();
+        assert_eq!(result, "000000050000000500000005");
+    }
+
+    /// The segment size is honoured, not hardcoded: the same row at 1 GiB segments divides the
+    /// low 32 bits differently (`0xFFFFFFFF / 0x40000000 == 3`, not `0xFF`).
+    #[test]
+    fn test_wal_switch_composition_honours_segment_size() {
+        let result =
+            wal_switch_segment("3/0", "000000020000000300000000", 1024 * 1024 * 1024).unwrap();
+        assert_eq!(result, "000000020000000200000003");
+    }
+
+    /// A malformed LSN column is an error, not a silent zero segment.
+    #[test]
+    fn test_wal_switch_composition_rejects_bad_lsn() {
+        assert!(
+            wal_switch_segment("not-an-lsn", "000000010000000000000001", 16 * 1024 * 1024).is_err()
+        );
     }
 }
