@@ -1016,7 +1016,7 @@ fn write_recovery_config(
         ARCHIVE_MODE_OFF, ARCHIVE_MODE_PRESERVE, RECOVERY_TYPE_DEFAULT, RECOVERY_TYPE_IMMEDIATE,
         RECOVERY_TYPE_NONE, RECOVERY_TYPE_STANDBY, RecoveryConfig, restore_recovery_write,
     };
-    use super::restore_timeline::timeline_verify;
+    use super::restore_timeline::{TimelineVerifyParams, timeline_verify};
 
     // Build the RecoveryConfig from global config
     let recovery_type = cfg_option_seq(ConfigOption::Type);
@@ -1054,16 +1054,16 @@ fn write_recovery_config(
                         // cipher map; otherwise pass None (no decryption).
                         let cipher_map = load_archive_cipher_spec(repo_path, &archive_id, cipher);
 
-                        if let Ok(result) = timeline_verify(
+                        if let Ok(result) = timeline_verify(&TimelineVerifyParams {
                             repo_path,
-                            &archive_id,
+                            archive_id: &archive_id,
                             pg_version,
                             timeline_backup,
                             lsn_backup,
-                            timeline_target.as_deref(),
+                            timeline_target_str: timeline_target.as_deref(),
                             recovery_type,
-                            cipher_map.as_ref(),
-                        ) {
+                            cipher_spec_map: cipher_map.as_ref(),
+                        }) {
                             if result {
                                 // Rewrite target-timeline to "current"
                                 crate_config::config::cfg_option_set(

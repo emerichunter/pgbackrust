@@ -10,13 +10,6 @@
 //! - `restoreRecoveryWriteConf` / `restoreRecoveryWriteAutoConf` — `src/command/restore/config.c.inc:122-269`.
 //! - `restoreRecoveryWrite` — `src/command/restore/config.c.inc:270-303`.
 
-#![allow(
-    dead_code,
-    clippy::module_name_repetitions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-
 use std::fs;
 use std::path::Path;
 
@@ -444,32 +437,52 @@ mod tests {
     const PG_VERSION_18: u32 = 180000;
     const PG_VERSION_10: u32 = 100000;
 
-    #[allow(clippy::too_many_arguments)]
-    fn mkcfg(
+    /// Parameters for building a `RecoveryConfig` in tests.
+    /// Follows upstream's param-struct idiom (`CipherSpecMapAddParam`).
+    struct MkCfgParams<'a> {
         pg_ver: u32,
         rec_type: u32,
-        target: Option<&str>,
-        action: Option<&str>,
+        target: Option<&'a str>,
+        action: Option<&'a str>,
         exclusive: bool,
-        timeline: Option<&str>,
+        timeline: Option<&'a str>,
         archive: u32,
-        rec_opts: &[(&str, &str)],
-        rc: Option<&str>,
-    ) -> RecoveryConfig {
+        rec_opts: &'a [(&'a str, &'a str)],
+        rc: Option<&'a str>,
+    }
+
+    impl Default for MkCfgParams<'_> {
+        fn default() -> Self {
+            Self {
+                pg_ver: PG_VERSION_12,
+                rec_type: RECOVERY_TYPE_DEFAULT,
+                target: None,
+                action: None,
+                exclusive: false,
+                timeline: None,
+                archive: ARCHIVE_MODE_PRESERVE,
+                rec_opts: &[],
+                rc: None,
+            }
+        }
+    }
+
+    fn mkcfg(p: &MkCfgParams<'_>) -> RecoveryConfig {
         RecoveryConfig {
-            pg_version: pg_ver,
+            pg_version: p.pg_ver,
             backup_online: true,
-            recovery_type: rec_type,
-            target: target.map(|s| s.to_string()),
-            target_action: action.map(|s| s.to_string()),
-            target_exclusive: exclusive,
-            target_timeline: timeline.map(|s| s.to_string()),
-            archive_mode: archive,
-            recovery_options: rec_opts
+            recovery_type: p.rec_type,
+            target: p.target.map(|s| s.to_string()),
+            target_action: p.action.map(|s| s.to_string()),
+            target_exclusive: p.exclusive,
+            target_timeline: p.timeline.map(|s| s.to_string()),
+            archive_mode: p.archive,
+            recovery_options: p
+                .rec_opts
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            restore_command: rc.map(|s| s.to_string()),
+            restore_command: p.rc.map(|s| s.to_string()),
             cmd: "pgbackrest".to_string(),
             archive_get_params: "--stanza=test archive-get".to_string(),
         }
@@ -488,17 +501,12 @@ mod tests {
 
     #[test]
     fn user_opts_sorted() {
-        let c = mkcfg(
-            PG_VERSION_18,
-            RECOVERY_TYPE_DEFAULT,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("b_setting", "b"), ("a-setting", "a")],
-            Some("my_restore_command"),
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_18,
+            rec_opts: &[("b_setting", "b"), ("a-setting", "a")],
+            rc: Some("my_restore_command"),
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_18, "LABEL", &c).unwrap();
         assert!(conf.contains("a_setting = 'a'\n") && conf.contains("b_setting = 'b'\n"));
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
@@ -506,17 +514,12 @@ mod tests {
 
     #[test]
     fn immediate_pg_lt12() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_IMMEDIATE,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_IMMEDIATE,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(conf.contains("recovery_target = 'immediate'\n"));
@@ -525,17 +528,11 @@ mod tests {
 
     #[test]
     fn immediate_pg_ge12() {
-        let c = mkcfg(
-            PG_VERSION_12,
-            RECOVERY_TYPE_IMMEDIATE,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            rec_type: RECOVERY_TYPE_IMMEDIATE,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_12, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(conf.contains("recovery_target = 'immediate'\n"));
@@ -544,17 +541,14 @@ mod tests {
 
     #[test]
     fn time_with_timeline() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_TIME,
-            Some("TIME"),
-            None,
-            false,
-            Some("3"),
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_TIME,
+            target: Some("TIME"),
+            timeline: Some("3"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(conf.contains("recovery_target_time = 'TIME'\n"));
@@ -563,17 +557,14 @@ mod tests {
 
     #[test]
     fn target_inclusive() {
-        let c = mkcfg(
-            PG_VERSION_18,
-            RECOVERY_TYPE_TIME,
-            Some("TIME"),
-            None,
-            true,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_18,
+            rec_type: RECOVERY_TYPE_TIME,
+            target: Some("TIME"),
+            exclusive: true,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_18, "LABEL", &c).unwrap();
         assert!(conf.contains("recovery_target_time = 'TIME'\n"));
         assert!(conf.contains("recovery_target_inclusive = 'false'\n"));
@@ -582,17 +573,13 @@ mod tests {
     #[test]
     fn name_no_inclusive() {
         // upstream test "no recovery_target_inclusive for target=name" does NOT set --target-exclusive
-        let c = mkcfg(
-            PG_VERSION_18,
-            RECOVERY_TYPE_NAME,
-            Some("NAME"),
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_18,
+            rec_type: RECOVERY_TYPE_NAME,
+            target: Some("NAME"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_18, "LABEL", &c).unwrap();
         assert!(conf.contains("recovery_target_name = 'NAME'\n"));
         assert!(!conf.contains("recovery_target_inclusive"));
@@ -600,34 +587,26 @@ mod tests {
 
     #[test]
     fn target_lsn() {
-        let c = mkcfg(
-            PG_VERSION_10,
-            RECOVERY_TYPE_LSN,
-            Some("5218/5E35BBA8"),
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_10,
+            rec_type: RECOVERY_TYPE_LSN,
+            target: Some("5218/5E35BBA8"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_10, "LABEL", &c).unwrap();
         assert!(conf.contains("recovery_target_lsn = '5218/5E35BBA8'\n"));
     }
 
     #[test]
     fn action_promote() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_IMMEDIATE,
-            None,
-            Some("promote"),
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_IMMEDIATE,
+            action: Some("promote"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(conf.contains("recovery_target = 'immediate'\n"));
         assert!(conf.contains("recovery_target_action = 'promote'\n"));
@@ -635,34 +614,25 @@ mod tests {
 
     #[test]
     fn action_pause_omitted() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_IMMEDIATE,
-            None,
-            Some("pause"),
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_IMMEDIATE,
+            action: Some("pause"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(!conf.contains("recovery_target_action"));
     }
 
     #[test]
     fn standby_pg_lt12() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_STANDBY,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_STANDBY,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(conf.contains("standby_mode = 'on'\n"));
@@ -670,17 +640,11 @@ mod tests {
 
     #[test]
     fn standby_pg_ge12() {
-        let c = mkcfg(
-            PG_VERSION_12,
-            RECOVERY_TYPE_STANDBY,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            rec_type: RECOVERY_TYPE_STANDBY,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_12, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(!conf.contains("standby_mode"));
@@ -688,17 +652,13 @@ mod tests {
 
     #[test]
     fn standby_current_tl11_omitted() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_STANDBY,
-            None,
-            None,
-            false,
-            Some("current"),
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            rec_type: RECOVERY_TYPE_STANDBY,
+            timeline: Some("current"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap();
         assert!(!conf.contains("recovery_target_timeline"));
         assert!(conf.contains("standby_mode = 'on'\n"));
@@ -706,34 +666,24 @@ mod tests {
 
     #[test]
     fn standby_current_tl12() {
-        let c = mkcfg(
-            PG_VERSION_12,
-            RECOVERY_TYPE_STANDBY,
-            None,
-            None,
-            false,
-            Some("current"),
-            ARCHIVE_MODE_PRESERVE,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            rec_type: RECOVERY_TYPE_STANDBY,
+            timeline: Some("current"),
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_12, "LABEL", &c).unwrap();
         assert!(conf.contains("recovery_target_timeline = 'current'\n"));
     }
 
     #[test]
     fn archive_off_lt12_error() {
-        let c = mkcfg(
-            PG_VERSION_11,
-            RECOVERY_TYPE_DEFAULT,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_OFF,
-            &[],
-            Some("my_restore_command"),
-        );
+        let c = mkcfg(&MkCfgParams {
+            pg_ver: PG_VERSION_11,
+            archive: ARCHIVE_MODE_OFF,
+            rc: Some("my_restore_command"),
+            ..Default::default()
+        });
         let err = restore_recovery_conf(PG_VERSION_11, "LABEL", &c).unwrap_err();
         assert!(
             err.message()
@@ -748,17 +698,12 @@ mod tests {
 
     #[test]
     fn archive_off_ge12() {
-        let c = mkcfg(
-            PG_VERSION_12,
-            RECOVERY_TYPE_STANDBY,
-            None,
-            None,
-            false,
-            None,
-            ARCHIVE_MODE_OFF,
-            &[("restore-command", "my_restore_command")],
-            None,
-        );
+        let c = mkcfg(&MkCfgParams {
+            rec_type: RECOVERY_TYPE_STANDBY,
+            archive: ARCHIVE_MODE_OFF,
+            rec_opts: &[("restore-command", "my_restore_command")],
+            ..Default::default()
+        });
         let conf = restore_recovery_conf(PG_VERSION_12, "LABEL", &c).unwrap();
         assert!(conf.contains("restore_command = 'my_restore_command'\n"));
         assert!(conf.contains("archive_mode = 'off'\n"));
