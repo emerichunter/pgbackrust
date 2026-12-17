@@ -255,11 +255,12 @@ pub fn restore_recovery_write_auto_conf(
     } else {
         let bytes = existing.unwrap();
         let s = String::from_utf8_lossy(&bytes);
-        for line in s.lines() {
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            if is_recovery_setting(line.trim_start()) {
+        // Rebuild the file byte for byte. `lines()` drops the final newline, which changed a
+        // 350-byte postgresql.auto.conf into 349 on a `--type=none` restore; split_inclusive keeps
+        // every terminator, so a file with no recovery setting comes back exactly as it was.
+        for line in s.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            if is_recovery_setting(body.trim_start()) {
                 content.push_str(&format!(
                     "# Removed by pgBackRest restore on {restore_label} # "
                 ));
