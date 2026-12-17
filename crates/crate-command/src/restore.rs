@@ -1130,7 +1130,14 @@ fn write_recovery_config(
     let target_exclusive =
         cfg_test(ConfigOption::TargetExclusive) && cfg_option_bool(ConfigOption::TargetExclusive);
 
-    let target_timeline = cfg_option_str_null(ConfigOption::TargetTimeline);
+    // `--target-timeline` has no default, so "not set" must stay absent instead of becoming an
+    // empty string: upstream omits the key, and writes `current` only for type=immediate on
+    // PostgreSQL >= 12 (config.c.inc:145-161).
+    let target_timeline = if cfg_test(ConfigOption::TargetTimeline) {
+        cfg_option_str_null(ConfigOption::TargetTimeline)
+    } else {
+        None
+    };
 
     let archive_mode = if cfg_test(ConfigOption::ArchiveMode) {
         let display = cfg_option_display(ConfigOption::ArchiveMode);
