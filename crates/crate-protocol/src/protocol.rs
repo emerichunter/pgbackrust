@@ -1,0 +1,55 @@
+//! Protocol constants and enumerations from `src/protocol/client.h`.
+//!
+//! The C `STRID5(...)` macro bakes a precomputed `StringId` into the binary. [`str_id_from_zn`]
+//! produces the identical value for these strings; `command_type_ids_match_string_id_encoding`
+//! in `client.rs` asserts the literals below against it.
+
+/// Message types used by the protocol (`ProtocolMessageType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ProtocolMessageType {
+    /// Data passed from server to client.
+    Response = 0,
+    /// Request sent from the client to the server.
+    Request = 1,
+    /// A server error; `response` is not sent.
+    Error = 2,
+}
+
+/// Numeric value of [`ProtocolMessageType::Response`].
+pub const PROTOCOL_MESSAGE_TYPE_RESPONSE: u32 = 0;
+/// Numeric value of [`ProtocolMessageType::Request`].
+pub const PROTOCOL_MESSAGE_TYPE_REQUEST: u32 = 1;
+/// Numeric value of [`ProtocolMessageType::Error`].
+pub const PROTOCOL_MESSAGE_TYPE_ERROR: u32 = 2;
+
+/// Command types (`ProtocolCommandType`), the `StringId` of each command name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum ProtocolCommandType {
+    /// Open command for processing (`STRID5("opn", 0x3a0f0)`).
+    Open = 0x3a0f0,
+    /// Process command (`STRID5("prc", 0xe500)`).
+    Process = 0xe500,
+    /// Close command (`STRID5("cls", 0x4d830)`).
+    Close = 0x4d830,
+    /// Cancel command (`STRID5("cnc", 0xdc30)`).
+    Cancel = 0xdc30,
+}
+
+/// Greeting key `name` (`STRID5("name", 0x2b42e0)`).
+pub const PROTOCOL_GREETING_NAME: u64 = 0x2b42e0;
+/// Greeting key `service` (`STRID5("service", 0x1469b48b30)`).
+pub const PROTOCOL_GREETING_SERVICE: u64 = 0x1469b48b30;
+/// Greeting key `version` (`STRID5("version", 0x39e99c8b60)`).
+pub const PROTOCOL_GREETING_VERSION: u64 = 0x39e99c8b60;
+
+/// Command `config` (`STRID5("config", 0xe9339e30)`).
+pub const PROTOCOL_COMMAND_CONFIG: u64 = 0xe9339e30;
+/// Command `exit` (`STRID5("exit", 0xa27050)`).
+pub const PROTOCOL_COMMAND_EXIT: u64 = 0xa27050;
+/// Command `noop` (`STRID5("noop", 0x83dee0)`).
+pub const PROTOCOL_COMMAND_NOOP: u64 = 0x83dee0;
+
+/// `PROTOCOL_PACK_DEFAULT_SIZE` (1024).
+pub const PROTOCOL_PACK_DEFAULT_SIZE: usize = 1024;
