@@ -19,6 +19,10 @@ crate-format = { path = "../crate-format" }
 # The helper's locality predicates read `pg-host`/`repo-host` and the command name, which is the
 # same config surface `src/protocol/helper.c` uses (cfgOptionIdxTest, cfgCommandName).
 crate-config = { path = "../crate-config" }
+# The parallel executor waits on the clients' read descriptors with `select(2)`/`poll(2)`, which
+# `std` cannot express. That syscall lives in `crate-system::os`, the one designated `unsafe`
+# module (AGENTS.md section 3, docs/DECISION_LEDGER.md D1).
+crate-system = { workspace = true }
 
 [lints]
 workspace = true

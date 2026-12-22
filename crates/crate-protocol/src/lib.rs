@@ -42,6 +42,8 @@
 
 pub mod client;
 pub mod helper;
+pub mod parallel;
+pub mod parallel_job;
 pub mod protocol;
 pub mod server;
 
@@ -50,6 +52,17 @@ pub use helper::{
     ProtocolIoServer, ProtocolLocalWorker, ProtocolSocketServer, ProtocolSocketSession,
     pg_is_local, pg_is_local_verify, protocol_free, protocol_helper_free, protocol_keep_alive,
     protocol_local_get, protocol_local_worker_set, protocol_server, repo_is_local,
+};
+pub use parallel::{
+    ProtocolParallel, ProtocolParallelJobProvider, protocol_parallel_client_add,
+    protocol_parallel_done, protocol_parallel_new, protocol_parallel_process,
+    protocol_parallel_result, protocol_parallel_to_log,
+};
+pub use parallel_job::{
+    ProtocolParallelJob, ProtocolParallelJobState, protocol_parallel_job_error_set,
+    protocol_parallel_job_new, protocol_parallel_job_process_id_set,
+    protocol_parallel_job_result_set, protocol_parallel_job_state_set,
+    protocol_parallel_job_to_log,
 };
 pub use protocol::{
     PROTOCOL_MESSAGE_TYPE_ERROR, PROTOCOL_MESSAGE_TYPE_REQUEST, PROTOCOL_MESSAGE_TYPE_RESPONSE,

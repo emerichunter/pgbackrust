@@ -1,6 +1,6 @@
 [package]
 name = "crate-system"
-description = "Rust port of pgBackRest src/common/{time,exec}. Sync-first, std-only."
+description = "Rust port of pgBackRest src/common/{time,exec} plus the POSIX os layer. Sync-first."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,33 @@ publish.workspace = true
 [dependencies]
 crate-error = { workspace = true }
 crate-types = { workspace = true }
+# POSIX syscall layer (AGENTS.md section 3, docs/DECISION_LEDGER.md D1, user-approved 2026-10-18).
+# `std` cannot `poll(2)` a raw descriptor, so `crate-system::os` uses rustix (pure Rust, raw
+# syscalls on Linux, no C compiled). It is confined to `os` behind a safe interface; every other
+# crate keeps `unsafe_code = forbid`. Feature `event` is the `poll(2)` surface.
+rustix = { version = "1.1", features = ["event"] }
 
-[lints]
-workspace = true
+# These lints mirror the workspace table (`Cargo.toml` `[workspace.lints]`) exactly, except for
+# `unsafe_code`. Cargo forbids combining `lints.workspace = true` with an override, so the table is
+# repeated here: `crate-system::os` is the one designated `unsafe` module (AGENTS.md R7 and section
+# 3), which cannot be expressed as a crate-level override while inheriting the workspace `forbid`.
+# Every other lint is identical, so the crate is held to the same standard as the rest of the tree.
+[lints.rust]
+elided_lifetimes_in_paths = { level = "deny", priority = 1 }
+missing_debug_implementations = { level = "deny", priority = 1 }
+unused_must_use = { level = "deny", priority = 1 }
+# The designated unsafe module. Every unsafe block in `os` carries a soundness comment.
+unsafe_code = "allow"
+missing_docs = "deny"
+explicit_outlives_requirements = "warn"
+keyword_idents_2018 = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unnameable_types = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+single_match_else = "allow"
+module_name_repetitions = "allow"
