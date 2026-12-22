@@ -129,14 +129,9 @@ impl Source<'_> {
                     out[offset..offset + avail].copy_from_slice(&buf[*pos..*pos + avail]);
                     *pos += avail;
                 }
-                Source::Io { io, buf_pos, .. } => {
-                    let n = io.read(&mut out[offset..offset + avail])?;
-                    if n == 0 {
-                        return Err(throw_format("unexpected EOF"));
-                    }
-                    *buf_pos += n;
-                    offset += n;
-                    continue;
+                Source::Io { buf, buf_pos, .. } => {
+                    out[offset..offset + avail].copy_from_slice(&buf[*buf_pos..*buf_pos + avail]);
+                    *buf_pos += avail;
                 }
             }
             offset += avail;
