@@ -286,7 +286,7 @@ fn round_trip_empty_and_large_inputs() {
 }
 
 #[test]
-fn gz_raw_mode_round_trips_and_has_no_wrapper() {
+fn gz_raw_mode_is_zlib_wrapper_and_round_trips() {
     let data = payload(5_000);
 
     let mut compressor = CompressType::Gz
@@ -294,7 +294,9 @@ fn gz_raw_mode_round_trips_and_has_no_wrapper() {
         .expect("raw compressor");
     let raw = run(&mut *compressor, &data);
 
-    // Raw deflate has no gzip magic.
+    // Upstream `raw` gz is the zlib format (windowBits 15): a `78 ..` zlib header, not the gzip
+    // magic (`1f 8b`) and not a bare deflate stream. The first byte is the zlib CMF.
+    assert_eq!(raw[0], 0x78, "raw gz is a zlib stream");
     assert_ne!(&raw[..2], &[0x1f, 0x8b]);
     assert_eq!(round_trip(CompressType::Gz, 6, true, &data), data);
 }

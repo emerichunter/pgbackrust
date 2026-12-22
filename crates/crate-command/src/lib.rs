@@ -13,6 +13,8 @@
 
 pub mod async_exec;
 pub mod backup;
+pub mod block_delta;
+pub mod block_map;
 pub mod command;
 pub mod info;
 pub mod restore;

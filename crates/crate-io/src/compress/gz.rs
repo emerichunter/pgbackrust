@@ -4,7 +4,9 @@
 //! Z_DEFAULT_STRATEGY)`, where `WINDOW_BITS = 15` and `WANT_GZ = 16`:
 //!
 //! - `raw = false` → windowBits 31 → **gzip wrapper** (`GZ_EXT` `.gz`)
-//! - `raw = true`  → windowBits 15 → **raw deflate**, no wrapper
+//! - `raw = true`  → windowBits 15 → **zlib wrapper** (the block-incremental/bundle framing),
+//!   which is what zlib calls the "zlib format": a two-byte zlib header and an adler-32 trailer
+//!   around a deflate stream, *not* a no-wrapper deflate stream.
 //!
 //! Level `-1` means `Z_DEFAULT_COMPRESSION`, which zlib treats as 6.
 
@@ -33,21 +35,21 @@ fn level_to_compression(level: i32) -> flate2::Compression {
 
 enum Encoder {
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Raw(flate2::write::DeflateEncoder<Vec<u8>>),
+    Zlib(flate2::write::ZlibEncoder<Vec<u8>>),
 }
 
 impl Encoder {
     fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Gzip(enc) => enc.write_all(data),
-            Self::Raw(enc) => enc.write_all(data),
+            Self::Zlib(enc) => enc.write_all(data),
         }
     }
 
     fn produced(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Gzip(enc) => enc.get_mut(),
-            Self::Raw(enc) => enc.get_mut(),
+            Self::Zlib(enc) => enc.get_mut(),
         }
     }
 
@@ -55,35 +57,35 @@ impl Encoder {
         match self {
             // Writing into a Vec cannot fail.
             Self::Gzip(enc) => enc.finish().expect("gzip finish into Vec"),
-            Self::Raw(enc) => enc.finish().expect("deflate finish into Vec"),
+            Self::Zlib(enc) => enc.finish().expect("zlib finish into Vec"),
         }
     }
 }
 
 enum Decoder {
     Gzip(flate2::write::GzDecoder<Vec<u8>>),
-    Raw(flate2::write::DeflateDecoder<Vec<u8>>),
+    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
 }
 
 impl Decoder {
     fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Gzip(dec) => dec.write_all(data),
-            Self::Raw(dec) => dec.write_all(data),
+            Self::Zlib(dec) => dec.write_all(data),
         }
     }
 
     fn produced(&mut self) -> &[u8] {
         match self {
             Self::Gzip(dec) => dec.get_mut(),
-            Self::Raw(dec) => dec.get_mut(),
+            Self::Zlib(dec) => dec.get_mut(),
         }
     }
 
     fn finish(self) -> Vec<u8> {
         match self {
             Self::Gzip(dec) => dec.finish().expect("gzip decoder finish"),
-            Self::Raw(dec) => dec.finish().expect("deflate decoder finish"),
+            Self::Zlib(dec) => dec.finish().expect("zlib decoder finish"),
         }
     }
 }
@@ -105,7 +107,7 @@ impl GzCompress {
     pub fn new(level: i32, raw: bool) -> crate::Result<Self> {
         let compression = level_to_compression(level);
         let encoder = if raw {
-            Encoder::Raw(flate2::write::DeflateEncoder::new(Vec::new(), compression))
+            Encoder::Zlib(flate2::write::ZlibEncoder::new(Vec::new(), compression))
         } else {
             Encoder::Gzip(flate2::write::GzEncoder::new(Vec::new(), compression))
         };
@@ -123,7 +125,7 @@ impl std::fmt::Debug for Encoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Gzip(_) => "GzipEncoder",
-            Self::Raw(_) => "DeflateEncoder",
+            Self::Zlib(_) => "ZlibEncoder",
         })
     }
 }
@@ -132,7 +134,7 @@ impl std::fmt::Debug for Decoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Gzip(_) => "GzipDecoder",
-            Self::Raw(_) => "DeflateDecoder",
+            Self::Zlib(_) => "ZlibDecoder",
         })
     }
 }
@@ -190,7 +192,7 @@ impl GzDecompress {
     #[must_use]
     pub fn new(raw: bool) -> Self {
         let decoder = if raw {
-            Decoder::Raw(flate2::write::DeflateDecoder::new(Vec::new()))
+            Decoder::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
         } else {
             Decoder::Gzip(flate2::write::GzDecoder::new(Vec::new()))
         };

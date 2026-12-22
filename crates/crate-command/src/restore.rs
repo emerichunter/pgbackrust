@@ -32,7 +32,7 @@
     clippy::unnecessary_unwrap
 )]
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
@@ -43,7 +43,7 @@ use crate_config::config::{
     cfg_option_str, cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
-use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot};
+use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_instance_of, error_type};
@@ -52,11 +52,15 @@ use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_cipher_spe
 use crate_info::manifest::{
     Manifest, ManifestFile, ManifestLink, manifest_load, manifest_path_pg, manifest_validate,
 };
+use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
 use crate_log::{log_info, log_warn};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
 use crate_types::Buffer;
 use crate_types::String as PgString;
+
+use crate::block_delta::{block_delta_new, block_delta_next};
+use crate::block_map::block_map_new_read;
 
 const INFO_BACKUP: &str = "backup.info";
 const BACKUP_MANIFEST: &str = "backup.manifest";
@@ -65,6 +69,8 @@ const PG_CONTROL: &str = "pg_data/global/pg_control";
 const TABLESPACE_MAP: &str = "pg_data/tablespace_map";
 const BACKUP_MANIFEST_FILE: &str = "backup.manifest";
 const READ_BUFFER_SIZE: usize = 64 * 1024;
+const BLOCK_INCR_EXT: &str = ".pgbi";
+const BUNDLE_DIR: &str = "bundle";
 
 /// Restore the selected backup using the loaded configuration.
 ///
@@ -257,18 +263,6 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
 
     manifest_validate(&manifest, false)?;
 
-    if manifest.data.block_incr
-        || manifest
-            .file_list
-            .iter()
-            .any(|file| file.block_incr_map_size != 0 || file.bundle_id != 0)
-    {
-        return Err(Error::throw(
-            error_type("feature-not-supported"),
-            "block-incremental and bundled restores are not implemented yet",
-        ));
-    }
-
     let compress = compress_type(manifest.data.backup_option_compress_type);
 
     create_manifest_paths(&manifest, pg_path)?;
@@ -296,6 +290,7 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             file,
             compress,
             &data_cipher,
+            &manifest,
             false,
         )?;
     }
@@ -311,6 +306,7 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             file,
             compress,
             &data_cipher,
+            &manifest,
             invalidate,
         )?;
     } else {
@@ -613,6 +609,7 @@ fn restore_file(
     file: &ManifestFile,
     compress: CompressType,
     cipher: &CipherSpec,
+    manifest: &Manifest,
     invalidate_pg_control: bool,
 ) -> Result<()> {
     let relative = manifest_path_pg(&file.name).log_text();
@@ -629,10 +626,47 @@ fn restore_file(
         return Ok(());
     }
 
+    // A block-incremental file is reconstructed from its block map and the super blocks it
+    // references, rather than copied whole.
+    if file.block_incr_map_size != 0 {
+        return restore_file_block_incr(
+            RestoreFileParam {
+                repo_path,
+                stanza,
+                destination: &destination,
+                file,
+                compress,
+                cipher,
+                invalidate_pg_control,
+            },
+            current_label,
+            manifest,
+        );
+    }
+
     let source_label = file.reference.as_ref().map_or_else(
         || current_label.to_string(),
         |reference| reference.log_text(),
     );
+
+    // A bundled file lives inside its bundle at `bundle_offset`, stored with raw compression and
+    // encryption when the backup is block-incremental.
+    if file.bundle_id != 0 {
+        return restore_file_bundled(
+            RestoreFileParam {
+                repo_path,
+                stanza,
+                destination: &destination,
+                file,
+                compress,
+                cipher,
+                invalidate_pg_control,
+            },
+            &source_label,
+            manifest.data.bundle_raw,
+        );
+    }
+
     let repo_file = format!(
         "{repo_path}/backup/{stanza}/{source_label}/{}{}",
         file.name.log_text(),
@@ -656,6 +690,371 @@ fn restore_file(
     }
 
     restore_stream(&repo_file, &destination, file, compress, cipher)
+}
+
+/// The repository path of a block-incremental file: the map and super blocks share this layout,
+/// either inside a bundle or as a standalone `.pgbi` file.
+fn block_incr_repo_path(
+    repo_path: &str,
+    stanza: &str,
+    label: &str,
+    name: &str,
+    bundle_id: u64,
+) -> String {
+    if bundle_id != 0 {
+        format!("{repo_path}/backup/{stanza}/{label}/{BUNDLE_DIR}/{bundle_id}")
+    } else {
+        format!("{repo_path}/backup/{stanza}/{label}/{name}{BLOCK_INCR_EXT}")
+    }
+}
+
+/// Inputs shared by the per-file restore writers. Upstream passes these as a long parameter list;
+/// grouping them removes the long signature without silencing a lint.
+struct RestoreFileParam<'a> {
+    repo_path: &'a str,
+    stanza: &'a str,
+    destination: &'a str,
+    file: &'a ManifestFile,
+    compress: CompressType,
+    cipher: &'a CipherSpec,
+    invalidate_pg_control: bool,
+}
+
+/// Restore a block-incremental file: read its block map, rebuild the read list, fetch each super
+/// block from its reference and write the blocks back into the restored file.
+fn restore_file_block_incr(
+    param: RestoreFileParam<'_>,
+    current_label: &str,
+    manifest: &Manifest,
+) -> Result<()> {
+    let RestoreFileParam {
+        repo_path,
+        stanza,
+        destination,
+        file,
+        compress,
+        cipher,
+        invalidate_pg_control,
+    } = param;
+    let source_label = file.reference.as_ref().map_or_else(
+        || current_label.to_string(),
+        |reference| reference.log_text(),
+    );
+
+    // The block map lives at the end of the file's stored bytes.
+    let storage_path = block_incr_repo_path(
+        repo_path,
+        stanza,
+        &source_label,
+        file.name.log_text().as_str(),
+        file.bundle_id,
+    );
+    let map_offset = file.bundle_offset + file.size_repo - file.block_incr_map_size;
+    let map_stored = read_file_range(&storage_path, map_offset, file.block_incr_map_size)?;
+
+    let map_plain = if cipher.cipher_type() != CIPHER_TYPE_NONE {
+        decrypt_one_shot_raw(cipher.pass(), cipher.digest(), &map_stored)?
+    } else {
+        map_stored
+    };
+
+    let map_buffer = Buffer::from_bytes(&map_plain);
+    let mut map_read = crate_io::Read::new_open(BufferRead::new(&map_buffer))?;
+    let block_map = block_map_new_read(
+        &mut map_read,
+        file.block_incr_size as usize,
+        file.block_incr_checksum_size as usize,
+    )?;
+
+    let mut delta = block_delta_new(
+        &block_map,
+        file.block_incr_size as usize,
+        file.block_incr_checksum_size as usize,
+        None,
+        cipher,
+        compress,
+    )?;
+
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(file.mode)
+        .open(destination)
+        .map_err(|error| {
+            Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open file '{destination}' for write"),
+            )
+        })?;
+
+    for read_idx in 0..delta.read_list.len() {
+        let read = delta.read_list[read_idx].clone();
+        let ref_label = manifest.reference_list.get(read.reference).log_text();
+        let super_path = block_incr_repo_path(
+            repo_path,
+            stanza,
+            &ref_label,
+            file.name.log_text().as_str(),
+            read.bundle_id,
+        );
+        let stored = read_file_range(&super_path, read.offset, read.size)?;
+        let stored_buffer = Buffer::from_bytes(&stored);
+        let mut super_read = crate_io::Read::new_open(BufferRead::new(&stored_buffer))?;
+
+        while let Some(write) = block_delta_next(&mut delta, &read, &mut super_read)? {
+            output
+                .seek(SeekFrom::Start(write.offset))
+                .map_err(|error| {
+                    Error::throw_sys(
+                        error_type("file-write"),
+                        error.raw_os_error().unwrap_or(0),
+                        format!("unable to seek file '{destination}'"),
+                    )
+                })?;
+            output.write_all(&write.block).map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-write"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to write restored file '{destination}'"),
+                )
+            })?;
+        }
+    }
+
+    output.sync_all().map_err(|error| {
+        Error::throw_sys(
+            error_type("file-sync"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to sync file '{destination}' after write"),
+        )
+    })?;
+    drop(output);
+
+    // The reconstructed file must checksum against the manifest exactly like a whole-file copy.
+    let actual = hash_file(destination)?;
+    verify_checksum_hash(file, &actual, destination)?;
+
+    // pg_control (the only file ever invalidated) is not stored block-incrementally, but handle
+    // the flag here for symmetry: invalidate the checkpoint after the checksum has confirmed the
+    // reconstructed bytes.
+    if invalidate_pg_control {
+        let mut data = std::fs::read(destination).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open file '{destination}' for read"),
+            )
+        })?;
+        pg_control_checkpoint_invalidate(&mut data)
+            .map_err(|message| Error::throw(error_type("format"), message))?;
+        overwrite_file(destination, &data)?;
+    }
+
+    finish_file(destination, file)
+}
+
+/// Overwrite an existing restored file in place, then re-apply its mode and time via the caller.
+fn overwrite_file(destination: &str, data: &[u8]) -> Result<()> {
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(destination)
+        .map_err(|error| {
+            Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open file '{destination}' for write"),
+            )
+        })?;
+    handle.write_all(data).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-write"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to write file '{destination}'"),
+        )
+    })?;
+    handle.sync_all().map_err(|error| {
+        Error::throw_sys(
+            error_type("file-sync"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to sync file '{destination}' after write"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Restore a bundled (non block-incremental) file from its bundle.
+fn restore_file_bundled(
+    param: RestoreFileParam<'_>,
+    source_label: &str,
+    bundle_raw: bool,
+) -> Result<()> {
+    let RestoreFileParam {
+        repo_path,
+        stanza,
+        destination,
+        file,
+        compress,
+        cipher,
+        invalidate_pg_control,
+    } = param;
+    let path = format!(
+        "{repo_path}/backup/{stanza}/{source_label}/{BUNDLE_DIR}/{}",
+        file.bundle_id
+    );
+    let stored = read_file_range(&path, file.bundle_offset, file.size_repo)?;
+    let mut plain = decrypt_decompress(&stored, compress, cipher, bundle_raw)?;
+
+    assert!(!invalidate_pg_control || file.name.log_text() == PG_CONTROL);
+    verify_checksum(file, &plain, destination)?;
+
+    if invalidate_pg_control {
+        pg_control_checkpoint_invalidate(&mut plain)
+            .map_err(|message| Error::throw(error_type("format"), message))?;
+    }
+
+    write_file(destination, &plain, file)
+}
+
+/// Read `limit` bytes from `path` starting at `offset`.
+fn read_file_range(path: &str, offset: u64, limit: u64) -> Result<Vec<u8>> {
+    let mut input = std::fs::File::open(path).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{path}' for read"),
+        )
+    })?;
+    input.seek(SeekFrom::Start(offset)).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-read"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to seek file '{path}'"),
+        )
+    })?;
+
+    let mut out = Vec::with_capacity(limit as usize);
+    let mut remaining = limit;
+    let mut chunk = vec![0u8; READ_BUFFER_SIZE];
+    while remaining > 0 {
+        let want = (remaining as usize).min(READ_BUFFER_SIZE);
+        let read = input.read(&mut chunk[..want]).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-read"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to read file '{path}'"),
+            )
+        })?;
+        if read == 0 {
+            return Err(Error::throw(error_type("file-read"), "unexpected eof"));
+        }
+        out.extend_from_slice(&chunk[..read]);
+        remaining -= read as u64;
+    }
+    Ok(out)
+}
+
+/// Decrypt (with raw or magic framing) and decompress (with or without raw framing) a stored
+/// file body.
+fn decrypt_decompress(
+    stored: &[u8],
+    compress: CompressType,
+    cipher: &CipherSpec,
+    raw: bool,
+) -> Result<Vec<u8>> {
+    let decrypted = if cipher.cipher_type() != CIPHER_TYPE_NONE {
+        if raw {
+            decrypt_one_shot_raw(cipher.pass(), cipher.digest(), stored)?
+        } else {
+            decrypt_one_shot(cipher.pass(), cipher.digest(), stored)?
+        }
+    } else {
+        stored.to_vec()
+    };
+
+    if compress == CompressType::None {
+        return Ok(decrypted);
+    }
+
+    let mut filter = compress.decompress_filter(raw)?;
+    let mut out = Vec::with_capacity(decrypted.len().saturating_mul(2).max(READ_BUFFER_SIZE));
+    let mut buffer = Buffer::new(READ_BUFFER_SIZE);
+
+    filter.process_in_out(Some(&Buffer::from_bytes(&decrypted)), &mut buffer);
+
+    loop {
+        out.extend_from_slice(buffer.bytes());
+        if buffer.used() < READ_BUFFER_SIZE {
+            break;
+        }
+        buffer = Buffer::new(READ_BUFFER_SIZE);
+        filter.process_in_out(Some(&Buffer::new(0)), &mut buffer);
+    }
+
+    while !filter.done() {
+        buffer = Buffer::new(READ_BUFFER_SIZE);
+        filter.process_in_out(None, &mut buffer);
+        if buffer.used() == 0 {
+            break;
+        }
+        out.extend_from_slice(buffer.bytes());
+    }
+
+    Ok(out)
+}
+
+/// Compute the SHA-1 of a file byte stream.
+fn hash_file(path: &str) -> Result<Vec<u8>> {
+    let mut input = std::fs::File::open(path).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{path}' for read"),
+        )
+    })?;
+    let mut hash = CryptoHash::new(HASH_TYPE_SHA1)?;
+    let mut chunk = vec![0u8; READ_BUFFER_SIZE];
+    loop {
+        let read = input.read(&mut chunk).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-read"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to read file '{path}'"),
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&chunk[..read]);
+    }
+    Ok(hash.final_hash())
+}
+
+/// Assert a reconstructed file's checksum matches the manifest, reusing [`verify_checksum`]'s
+/// error shape (which removes the corrupt file before failing).
+fn verify_checksum_hash(file: &ManifestFile, actual: &[u8], destination: &str) -> Result<()> {
+    let expected = file.checksum_sha1.as_ref().ok_or_else(|| {
+        Error::throw(
+            error_type("format"),
+            format!("missing checksum for file '{}'", file.name.log_text()),
+        )
+    })?;
+
+    if actual != expected {
+        let _ = std::fs::remove_file(destination);
+        return Err(Error::throw(
+            error_type("checksum"),
+            format!(
+                "error restoring '{}': actual checksum '{}' does not match expected checksum '{}'",
+                file.name.log_text(),
+                encode_hex(actual),
+                encode_hex(expected)
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn verify_checksum(file: &ManifestFile, data: &[u8], destination: &str) -> Result<()> {
