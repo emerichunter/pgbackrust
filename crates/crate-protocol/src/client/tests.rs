@@ -818,3 +818,181 @@ fn nested_pack_field_parses() {
     );
     assert!(reader.read_end().is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// The C-shaped surface
+//
+// `client.h` declares `protocolClient*` as free functions, so they exist under those exact names
+// (the parity checker maps each `FN_EXTERN` to its full snake_case name for a header named
+// `client.h`). A header-shaped entry point that nothing ever calls is a stub with a doc comment, so
+// these two tests drive the whole surface against the same raw-framing peer the method tests use.
+// ---------------------------------------------------------------------------
+
+/// Start a client through the C-shaped constructor (`protocolClientNew`).
+fn start_client_free<F>(handler: F) -> (ProtocolClient, thread::JoinHandle<()>)
+where
+    F: FnOnce(&mut UnixStream) + Send + 'static,
+{
+    let (client_stream, mut peer_stream) = UnixStream::pair().expect("socketpair");
+    let handle = thread::spawn(move || {
+        write_greeting(&mut peer_stream, "test");
+        handler(&mut peer_stream);
+    });
+
+    let (read, write) = client_end(client_stream);
+    let client = protocol_client_new("test client", "test", read, write).expect("new client");
+
+    (client, handle)
+}
+
+#[test]
+fn free_entry_points_session_lifecycle() {
+    let (client, handle) = start_client_free(|peer| {
+        // The first request on the wire is the noop: `protocolClientKeepAlive` on a fresh client is
+        // idle for less than PROTOCOL_KEEP_ALIVE_TIME and must send nothing.
+        let noop = read_request(peer).expect("noop");
+        assert_eq!(noop.command, PROTOCOL_COMMAND_NOOP);
+        write_response(
+            peer,
+            noop.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            None,
+        );
+
+        // `protocolClientRequest` on the client itself.
+        let request = read_request(peer).expect("request");
+        assert_eq!(request.command, c_simple());
+        write_response(
+            peer,
+            request.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            Some(str_data("output7")),
+        );
+
+        // `protocolClientSession*`.
+        let open = read_request(peer).expect("session open");
+        assert_eq!(open.command_type, ProtocolCommandType::Open as u64);
+        write_response(
+            peer,
+            open.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            Some(bool_data(true)),
+        );
+
+        let process = read_request(peer).expect("session request");
+        assert_eq!(process.command_type, ProtocolCommandType::Process as u64);
+        write_response(
+            peer,
+            process.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            Some(str_data("output8")),
+        );
+
+        let close = read_request(peer).expect("session close");
+        assert_eq!(close.command_type, ProtocolCommandType::Close as u64);
+        write_response(
+            peer,
+            close.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            true,
+            Some(bool_data(true)),
+        );
+
+        // The client was told not to exit, so its free must close the connection without sending an
+        // exit request: a successful parse here (instead of None) means the flag was ignored.
+        assert!(
+            read_request(peer).is_none(),
+            "protocolClientNoExit must suppress the exit request on free"
+        );
+    });
+
+    assert!(
+        client.io_read_fd().is_some(),
+        "the read fd accessor reports the socket"
+    );
+    client.no_exit();
+
+    protocol_client_keep_alive(&client).expect("keep alive");
+    protocol_client_no_op(&client).expect("noop");
+
+    let mut param = pack_new();
+    param
+        .write_u32(7, WriteParam::Default)
+        .expect("write param");
+    assert_eq!(
+        read_str_result(
+            protocol_client_request(&client, c_simple(), Some(param)).expect("request")
+        ),
+        "output7"
+    );
+
+    let session = protocol_client_session_new(&client, c_complex(), false);
+    assert!(read_bool_result(
+        protocol_client_session_open(&session, None).expect("session open")
+    ));
+    assert_eq!(
+        read_str_result(protocol_client_session_request(&session, None).expect("session request")),
+        "output8"
+    );
+    protocol_client_session_to_log(&session, &mut String::new());
+    let _ = protocol_client_session_close(&session).expect("session close");
+    protocol_client_to_log(&client, &mut String::new());
+
+    drop(session);
+    drop(client);
+    handle.join().expect("peer thread");
+}
+
+#[test]
+fn free_entry_points_async_request_and_cancel() {
+    let (client, handle) = start_client_free(|peer| {
+        let request1 = read_request(peer).expect("session 1 request");
+        let request2 = read_request(peer).expect("session 2 request");
+
+        // The client reads session 2's queued response during the cancel, then session 1's.
+        write_response(
+            peer,
+            request2.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            None,
+        );
+        write_response(
+            peer,
+            request1.session_id,
+            PROTOCOL_MESSAGE_TYPE_RESPONSE,
+            false,
+            Some(str_data("output1")),
+        );
+
+        let _ = read_request(peer);
+    });
+
+    let session1 = protocol_client_session_new(&client, c_simple(), true);
+    protocol_client_session_request_async(&session1, None).expect("async 1");
+    assert!(
+        session1.queued(),
+        "an async request leaves the session waiting for its response"
+    );
+
+    let session2 = protocol_client_session_new(&client, c_simple(), true);
+    protocol_client_session_request_async(&session2, None).expect("async 2");
+
+    protocol_client_session_cancel(&session2).expect("cancel 2");
+    assert_eq!(
+        read_str_result(protocol_client_session_response(&session1).expect("response 1")),
+        "output1"
+    );
+    assert!(
+        !session1.queued(),
+        "consuming the response clears the queued flag"
+    );
+
+    drop(session1);
+    drop(client);
+    handle.join().expect("peer thread");
+}
