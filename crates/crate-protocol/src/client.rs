@@ -198,8 +198,8 @@ fn now_msec() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Adapt a [`crate_io::IoRead`] to the [`crate_pack`] IO trait.
-struct PackIoReadAdapter<'a> {
-    read: &'a mut dyn IoRead,
+pub(crate) struct PackIoReadAdapter<'a> {
+    pub(crate) read: &'a mut dyn IoRead,
 }
 
 impl crate_pack::io::PackIoRead for PackIoReadAdapter<'_> {
@@ -213,8 +213,8 @@ impl crate_pack::io::PackIoRead for PackIoReadAdapter<'_> {
 }
 
 /// Adapt a [`crate_io::IoWrite`] to the [`crate_pack`] IO trait.
-struct PackIoWriteAdapter<'a> {
-    write: &'a mut dyn IoWrite,
+pub(crate) struct PackIoWriteAdapter<'a> {
+    pub(crate) write: &'a mut dyn IoWrite,
 }
 
 impl crate_pack::io::PackIoWrite for PackIoWriteAdapter<'_> {

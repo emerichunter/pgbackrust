@@ -16,6 +16,13 @@ pub enum ProtocolMessageType {
     Error = 2,
 }
 
+impl Default for ProtocolMessageType {
+    /// The C `ProtocolServerResponseParam.type` default (`protocolMessageTypeResponse`).
+    fn default() -> Self {
+        Self::Response
+    }
+}
+
 /// Numeric value of [`ProtocolMessageType::Response`].
 pub const PROTOCOL_MESSAGE_TYPE_RESPONSE: u32 = 0;
 /// Numeric value of [`ProtocolMessageType::Request`].

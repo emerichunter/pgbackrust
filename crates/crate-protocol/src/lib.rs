@@ -1,8 +1,8 @@
-//! # crate-protocol — PgBackRust protocol client
+//! # crate-protocol — PgBackRust protocol client and server
 //!
-//! Faithful reimplementation of the pgBackRest protocol *client* (`src/protocol/client.h` and
-//! `src/protocol/client.c`). The server, helper and parallel executor are later rounds; this crate
-//! currently ships the client and its session state machine.
+//! Faithful reimplementation of the pgBackRest protocol (`src/protocol/client.h`/`client.c` and
+//! `src/protocol/server.h`/`server.c`). The helper and parallel executor are later rounds; this
+//! crate ships the client and the server, which can be wired to each other over a pair of streams.
 //!
 //! ## Scope
 //!
@@ -15,6 +15,11 @@
 //! 3. **Asynchronous session** — [`ProtocolClientSession::session_request_async`] followed by
 //!    [`ProtocolClientSession::session_response`].
 //!
+//! The server ([`ProtocolServer`]) sends the greeting the client checks, then loops reading
+//! requests, dispatching each to a [`ProtocolServerHandler`], and writing the response or an error.
+//! [`protocol_server_process`] is the loop; [`protocol_server_request`]/[`protocol_server_response`]
+//! are the pieces for callers that need to process the first request before starting the loop.
+//!
 //! ## Ownership adaptation
 //!
 //! Upstream returns a `PackRead *` backed by a memory context and frees objects through
@@ -22,6 +27,10 @@
 //! hands the caller `Option<Vec<u8>>`; a `crate_pack::PackRead` is built over those bytes with
 //! [`crate_pack::PackRead::new`]. Session cleanup that upstream runs through the free callback is
 //! run from `Drop` (and from the explicit [`ProtocolClientSession::free`]).
+//!
+//! On the server side the upstream `void *sessionData` becomes a `Box<dyn Any + Send>` held by the
+//! server's session list; the `Send` bound is what lets the server run on its own thread in the
+//! tests, mirroring the upstream child process.
 //!
 //! ## Security fix `5ea2bf58c748` (mandatory)
 //!
@@ -33,9 +42,17 @@
 
 pub mod client;
 pub mod protocol;
+pub mod server;
 
 pub use client::{ProtocolClient, ProtocolClientSession, pack_new};
 pub use protocol::{
     PROTOCOL_MESSAGE_TYPE_ERROR, PROTOCOL_MESSAGE_TYPE_REQUEST, PROTOCOL_MESSAGE_TYPE_RESPONSE,
     ProtocolCommandType, ProtocolMessageType,
+};
+pub use server::{
+    ProtocolServer, ProtocolServerHandler, ProtocolServerRequestResult,
+    ProtocolServerResponseParam, ProtocolServerResult, protocol_server_error, protocol_server_new,
+    protocol_server_process, protocol_server_request, protocol_server_response,
+    protocol_server_result_close_set, protocol_server_result_data, protocol_server_result_new,
+    protocol_server_result_session_data_set, protocol_server_result_to_log, protocol_server_to_log,
 };
