@@ -16,6 +16,9 @@ crate-pack = { workspace = true }
 # PROJECT_NAME / PROJECT_VERSION for the greeting check live in crate-format (the same
 # `version.h` constants that crate-info uses). std-only otherwise (AGENTS.md R8).
 crate-format = { path = "../crate-format" }
+# The helper's locality predicates read `pg-host`/`repo-host` and the command name, which is the
+# same config surface `src/protocol/helper.c` uses (cfgOptionIdxTest, cfgCommandName).
+crate-config = { path = "../crate-config" }
 
 [lints]
 workspace = true

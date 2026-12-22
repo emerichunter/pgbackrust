@@ -146,6 +146,12 @@ impl fmt::Debug for SessionState {
 /// Protocol client object (`ProtocolClient`).
 pub struct ProtocolClient {
     shared: Rc<RefCell<ClientShared>>,
+    /// Whether this value owns the client state and must run the free resource on drop.
+    ///
+    /// The helper keeps the owning value in its cache and hands callers non-owning handles
+    /// ([`ProtocolClient::share`]); dropping a handle must not shut the client down. Upstream has
+    /// the same split implicitly: `protocolHelperFree()` owns the `ProtocolClient *` it frees.
+    owns: bool,
 }
 
 impl fmt::Debug for ProtocolClient {
@@ -878,7 +884,29 @@ impl ProtocolClient {
             exit_on_free: true,
         }));
 
-        Ok(Self { shared })
+        Ok(Self { shared, owns: true })
+    }
+
+    /// A non-owning handle to the same client state.
+    ///
+    /// The helper stores the owning client in its cache and returns a handle; dropping the handle
+    /// leaves the client running so a later [`crate::helper::protocol_helper_free`] can shut it
+    /// down. This is the Rust equivalent of upstream returning a borrowed `ProtocolClient *`.
+    #[must_use]
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            shared: Rc::clone(&self.shared),
+            owns: false,
+        }
+    }
+
+    /// Whether two clients refer to the same underlying state (identity check).
+    ///
+    /// Used by the helper to match a handle against its cache entry; it also lets a caller verify
+    /// that a cached client was returned rather than a fresh pair.
+    #[must_use]
+    pub fn shares_state(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
     }
 
     /// The read file descriptor, if any (`protocolClientIoReadFd`).
@@ -924,6 +952,19 @@ impl ProtocolClient {
         }
 
         Ok(())
+    }
+
+    /// The last time data was put to the server (`keepAliveTime`), for the keep-alive test.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn keep_alive_time(&self) -> u64 {
+        self.shared.borrow().keep_alive_time
+    }
+
+    /// Set the keep-alive time (`keepAliveTime`), for the keep-alive test.
+    #[cfg(test)]
+    pub(crate) fn keep_alive_time_set(&self, time: u64) {
+        self.shared.borrow_mut().keep_alive_time = time;
     }
 
     /// Simple request that does not require a session or async (`protocolClientRequest`).
@@ -1003,7 +1044,9 @@ impl ProtocolClient {
 
 impl Drop for ProtocolClient {
     fn drop(&mut self) {
-        client_free_resource(&self.shared);
+        if self.owns {
+            client_free_resource(&self.shared);
+        }
     }
 }
 
@@ -1193,6 +1236,7 @@ impl ProtocolClientSession {
         if let Some(client) = &client {
             ProtocolClient {
                 shared: Rc::clone(client),
+                owns: false,
             }
             .to_log(debug_log);
         }

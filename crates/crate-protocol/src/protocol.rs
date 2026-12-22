@@ -1,8 +1,9 @@
-//! Protocol constants and enumerations from `src/protocol/client.h`.
+//! Protocol constants and enumerations from `src/protocol/client.h` and `src/protocol/helper.h`.
 //!
-//! The C `STRID5(...)` macro bakes a precomputed `StringId` into the binary. [`str_id_from_zn`]
+//! The C `STRID5(...)` macro bakes a precomputed `StringId` into the binary. `str_id_from_zn`
 //! produces the identical value for these strings; `command_type_ids_match_string_id_encoding`
-//! in `client.rs` asserts the literals below against it.
+//! in `client.rs` and `storage_type_ids_match_encoding` in `helper.rs` assert the literals below
+//! against it.
 
 /// Message types used by the protocol (`ProtocolMessageType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,46 @@ pub const PROTOCOL_GREETING_NAME: u64 = 0x2b42e0;
 pub const PROTOCOL_GREETING_SERVICE: u64 = 0x1469b48b30;
 /// Greeting key `version` (`STRID5("version", 0x39e99c8b60)`).
 pub const PROTOCOL_GREETING_VERSION: u64 = 0x39e99c8b60;
+
+/// Protocol storage type (`ProtocolStorageType`, `src/protocol/helper.h`).
+///
+/// The discriminants are the upstream `STRID5` values; the text name is what the enum renders to
+/// on the wire (`strNewStrId`), e.g. `--remote-type=repo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum ProtocolStorageType {
+    /// PostgreSQL storage (`protocolStorageTypePg`, `STRID5("pg", 0xf00)`).
+    Pg = 0xf00,
+    /// Repository storage (`protocolStorageTypeRepo`, `STRID5("repo", 0x7c0b20)`).
+    Repo = 0x7c0b20,
+}
+
+impl ProtocolStorageType {
+    /// The text name used on the wire (`strNewStrId(protocolStorageType)`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pg => "pg",
+            Self::Repo => "repo",
+        }
+    }
+
+    /// The `StringId` value of the storage type.
+    #[must_use]
+    pub const fn str_id(self) -> u64 {
+        self as u64
+    }
+}
+
+/// `PROTOCOL_SERVICE_LOCAL` — service name for a local protocol pair.
+pub const PROTOCOL_SERVICE_LOCAL: &str = "local";
+/// `PROTOCOL_SERVICE_REMOTE` — service name for a remote protocol connection.
+pub const PROTOCOL_SERVICE_REMOTE: &str = "remote";
+
+/// `STRID5("local", 0xc08dec0)` — `protocolClientTypeLocal` (`helper.c`).
+pub const PROTOCOL_CLIENT_TYPE_LOCAL: u64 = 0xc08dec0;
+/// `STRID5("remote", 0xb47b4b20)` — `protocolClientTypeRemote` (`helper.c`).
+pub const PROTOCOL_CLIENT_TYPE_REMOTE: u64 = 0xb47b4b20;
 
 /// Command `config` (`STRID5("config", 0xe9339e30)`).
 pub const PROTOCOL_COMMAND_CONFIG: u64 = 0xe9339e30;

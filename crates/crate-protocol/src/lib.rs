@@ -41,13 +41,20 @@
 //! `session_free_after_error_removes_from_list` in `client.rs`.
 
 pub mod client;
+pub mod helper;
 pub mod protocol;
 pub mod server;
 
 pub use client::{ProtocolClient, ProtocolClientSession, pack_new};
+pub use helper::{
+    ProtocolIoServer, ProtocolLocalWorker, ProtocolSocketServer, ProtocolSocketSession,
+    pg_is_local, pg_is_local_verify, protocol_free, protocol_helper_free, protocol_keep_alive,
+    protocol_local_get, protocol_local_worker_set, protocol_server, repo_is_local,
+};
 pub use protocol::{
     PROTOCOL_MESSAGE_TYPE_ERROR, PROTOCOL_MESSAGE_TYPE_REQUEST, PROTOCOL_MESSAGE_TYPE_RESPONSE,
-    ProtocolCommandType, ProtocolMessageType,
+    PROTOCOL_SERVICE_LOCAL, PROTOCOL_SERVICE_REMOTE, ProtocolCommandType, ProtocolMessageType,
+    ProtocolStorageType,
 };
 pub use server::{
     ProtocolServer, ProtocolServerHandler, ProtocolServerRequestResult,
