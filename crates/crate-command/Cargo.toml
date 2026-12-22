@@ -20,6 +20,12 @@ crate-log = { workspace = true }
 crate-io = { workspace = true }
 crate-system = { workspace = true }
 crate-crypto = { workspace = true }
+# The async archive-push half drives the protocol parallel executor over one local client per
+# worker (`cmdArchivePushAsync`, `archive/push/push.c`). The executor and the local protocol pair
+# live in crate-protocol (rounds 28-29); this is the wiring the round requires, not an external
+# dependency (AGENTS.md R8 is about crates.io packages).
+crate-protocol = { path = "../crate-protocol" }
+crate-pack = { workspace = true }
 
 
 [lints]

@@ -3,13 +3,17 @@
 //! # Parity
 //! - `archivePushFileChecksum` — `archive/push/file.c:127-158`.
 //! - `archivePushFile` — `archive/push/file.c:161-444`.
-//! - `cmdArchivePush` (synchronous) — `archive/push/push.c:341-479`.
-//! - `walSegmentFind`/`walSegmentFindOne` — `archive/find.c`.
+//! - `cmdArchivePush` (synchronous and `--archive-async` branch) — `archive/push/push.c:341-479`.
+//! - `cmdArchivePushAsync` — `archive/push/push.c:825-1100`, the parallel worker over the local
+//!   protocol pair, plus its `archivePushProcessList`/`archivePushAsyncSkip` helpers.
+//! - `archiveAsyncStatus`/`archiveAsyncStatusOkWrite`/`archiveAsyncStatusErrorWrite`/
+//!   `archiveAsyncErrorClear` — `archive/common.c:53-235`, the spool queue status files.
+//! - `walSegmentFind`/`walSegmentFindNew`/`walSegmentFindOne` — `archive/find.c`.
 //! - `walIsSegment`/`walIsPartial`/`walPath`/`walSegmentNext` — `archive/common.c`.
 //! - `cmdLockAcquire` — `command/lock.c:83-118`, including the `6ee76f8202ae` fix.
 //!
-//! The async half (`cmdArchivePushAsync`, the spool queue and the push protocol) is deliberately
-//! not here: it lands in round 27. `cmdArchivePush` refuses `--archive-async` rather than pretend.
+//! The push *protocol* handler itself (`archivePushFileProtocol`) is out of scope here: the async
+//! worker builds the job parameter pack and reads the result pack, which is the caller half.
 //!
 //! # Compatibility
 //!
@@ -18,31 +22,47 @@
 //! cipher. The checksum is over the raw segment bytes, so the reference implementation accepts the
 //! file with `info` and `archive-get` regardless of the compression or cipher filters applied.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate_config::config::{
-    cfg_command_name, cfg_command_param, cfg_option_bool, cfg_option_display,
-    cfg_option_group_idx_total, cfg_option_group_name, cfg_option_idx_str, cfg_option_int,
-    cfg_option_str, cfg_option_str_id, cfg_option_str_null, cfg_option_test, cfg_option_uint64,
+    LockType, cfg_bin, cfg_command, cfg_command_name, cfg_command_param, cfg_command_role,
+    cfg_lock_type, cfg_option_bool, cfg_option_display, cfg_option_group_idx_to_key,
+    cfg_option_group_idx_total, cfg_option_group_name, cfg_option_idx_name, cfg_option_idx_str,
+    cfg_option_int, cfg_option_name, cfg_option_str, cfg_option_str_id, cfg_option_str_null,
+    cfg_option_test, cfg_option_uint, cfg_option_uint64,
 };
-use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_config::exec::cfg_exec_param;
+use crate_config::load::cfg_load_log_file_name;
+use crate_config::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 use crate_crypto::hash::HASH_TYPE_SHA1;
 use crate_crypto::hash::hash_one;
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
-use crate_error::{Error, Result, error_type};
+use crate_error::{Error, Result, error_type, error_type_code, throw_code};
 use crate_format::cipher_block_format::cipher_block_format_filter_group_write_add;
 use crate_info::info::info_cipher_spec_from_map;
 use crate_info::info_archive::info_archive_load_file;
 use crate_io::compress::CompressType;
 use crate_io::filter_group::FilterGroup;
 use crate_log::{log_info, log_warn};
+use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::control::pg_control_from_file;
 use crate_postgres::wal::pg_wal_from_file;
+use crate_protocol::{
+    ProtocolParallelJob, ProtocolParallelJobProvider, ProtocolStorageType, pack_new,
+    protocol_keep_alive, protocol_local_get, protocol_parallel_client_add, protocol_parallel_done,
+    protocol_parallel_new, protocol_parallel_process, protocol_parallel_result,
+};
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
     MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
 };
+use crate_types::variant::{var_new_str_z, var_str};
 use crate_types::{EncodingType, encode_to_str};
+
+use crate::async_exec::cmd_async_exec;
 
 /// `ARCHIVE_PUSH_ERROR_MSG` (`archive/push/file.h:19`).
 pub const ARCHIVE_PUSH_ERROR_MSG: &str = "archive-push command encountered error(s):\n{}";
@@ -62,6 +82,323 @@ const STATUS_EXT_READY: &str = ".ready";
 
 /// `HASH_TYPE_SHA1_SIZE_HEX` = 40 characters.
 const HASH_TYPE_SHA1_SIZE_HEX: usize = 40;
+
+/// `STATUS_EXT_ERROR` (`archive/common.h:27`).
+const STATUS_EXT_ERROR: &str = ".error";
+
+/// `STATUS_EXT_OK` (`archive/common.h:30`).
+const STATUS_EXT_OK: &str = ".ok";
+
+/// `STATUS_FILE_GLOBAL` (`archive/common.c:34`).
+const STATUS_FILE_GLOBAL: &str = "global";
+
+/// `STATUS_FILE_GLOBAL_ERROR` (`archive/common.c:37`).
+const STATUS_FILE_GLOBAL_ERROR: &str = "global.error";
+
+/// `MSEC_PER_SEC` (`common/time.h`).
+const MSEC_PER_SEC: u64 = 1000;
+
+// ── Wait (`common/wait.c`) ──────────────────────────────────────────────────
+
+/// The wait handler (`Wait`, `common/wait.c`): a Fibonacci backoff used by the archive status
+/// loops. `wait_more` returns true while time or the two guaranteed retries remain.
+struct Wait {
+    /// Total time to wait, in milliseconds (`waitTime`).
+    wait_time: u64,
+    /// Next sleep time (`sleepTime`).
+    sleep_time: u64,
+    /// Previous sleep time, the other half of the Fibonacci step (`sleepPrevTime`).
+    sleep_prev_time: u64,
+    /// The time the wait began (`beginTime`).
+    begin_time: std::time::Instant,
+    /// Retries remaining (`retry`).
+    retry: u32,
+}
+
+impl Wait {
+    /// A new wait handler (`waitNew()`).
+    ///
+    /// # Panics
+    /// If `wait_time` exceeds `999999000`, matching the upstream assert.
+    #[must_use]
+    fn new(wait_time: u64) -> Self {
+        assert!(
+            wait_time <= 999_999_000,
+            "assertion 'waitTime <= 999999000' failed"
+        );
+
+        // First sleep is 1/10s for waits of a second or more, else a tenth of the wait.
+        let sleep_time = if wait_time >= MSEC_PER_SEC {
+            MSEC_PER_SEC / 10
+        } else {
+            wait_time / 10
+        };
+
+        Self {
+            wait_time,
+            sleep_time,
+            sleep_prev_time: 0,
+            begin_time: std::time::Instant::now(),
+            retry: 2,
+        }
+    }
+
+    /// Time left for the next wait (`waitRemains()`).
+    fn remains(&mut self) -> u64 {
+        let mut result = 0;
+
+        if self.sleep_time > 0 {
+            let elapsed = self.begin_time.elapsed().as_millis() as u64;
+
+            if elapsed < self.wait_time {
+                result = self.wait_time - elapsed;
+
+                let mut sleep = self.sleep_time + self.sleep_prev_time;
+                if sleep > result {
+                    sleep = result;
+                }
+                self.sleep_prev_time = self.sleep_time;
+                self.sleep_time = sleep;
+            } else if self.retry != 0 {
+                result = self.sleep_time;
+            } else {
+                self.sleep_time = 0;
+            }
+
+            if self.retry > 0 {
+                self.retry -= 1;
+            }
+        }
+
+        result
+    }
+
+    /// Wait and return true if the caller has more time or retries left (`waitMore()`).
+    fn more(&mut self) -> bool {
+        if self.remains() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.sleep_time));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// ── archive/common.c ────────────────────────────────────────────────────────
+
+/// Archive mode, used by the functions common to archive-push and archive-get
+/// (`ArchiveMode`, `archive/common.h:12-16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveMode {
+    /// `archiveModeGet`.
+    Get,
+    /// `archiveModePush`.
+    Push,
+}
+
+/// The spool queue directory for `mode` (`archiveAsyncSpoolQueue()`).
+fn archive_async_spool_queue(mode: ArchiveMode) -> String {
+    let spool = cfg_option_str(ConfigOption::SpoolPath);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let queue = if mode == ArchiveMode::Get {
+        "in"
+    } else {
+        "out"
+    };
+    format!("{spool}/archive/{stanza}/{queue}")
+}
+
+/// Remove the error files for `archive_file` (`archiveAsyncErrorClear()`).
+///
+/// Upstream's `storageRemoveP` defaults to `errorOnMissing = false`, so a missing file is silently
+/// ignored but any other removal failure still throws.
+///
+/// # Errors
+/// `file-remove` when a file is present but cannot be removed.
+pub fn archive_async_error_clear(mode: ArchiveMode, archive_file: &str) -> Result<()> {
+    let queue = archive_async_spool_queue(mode);
+
+    remove_ignore_missing(&format!("{queue}/{archive_file}{STATUS_EXT_ERROR}"))?;
+    remove_ignore_missing(&format!("{queue}/{STATUS_FILE_GLOBAL_ERROR}"))?;
+
+    Ok(())
+}
+
+/// Remove a file, ignoring a missing one (`storageRemove()` with `errorOnMissing = false`).
+///
+/// # Errors
+/// `file-remove` when the file exists but the removal fails.
+fn remove_ignore_missing(path: &str) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::throw_sys(
+            error_type("file-remove"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to remove file '{path}'"),
+        )),
+    }
+}
+
+/// Check for ok/error status files in the spool in/out directory (`archiveAsyncStatus()`).
+///
+/// Returns true when an ok file exists (the segment has been pushed). `throw_on_error` decides
+/// whether an error file throws; `warn_on_ok` whether a non-empty ok file logs its warning.
+///
+/// # Errors
+/// `format` when a status file is malformed, and the code/message carried by an error file when
+/// `throw_on_error` is set.
+pub fn archive_async_status(
+    mode: ArchiveMode,
+    wal_segment: &str,
+    throw_on_error: bool,
+    warn_on_ok: bool,
+) -> Result<bool> {
+    let queue = archive_async_spool_queue(mode);
+
+    let ok_file = format!("{wal_segment}{STATUS_EXT_OK}");
+    let ok_path = format!("{queue}/{ok_file}");
+    let ok_exists = Path::new(&ok_path).exists();
+
+    let mut error_file = None;
+    let mut error_exists = false;
+
+    if !ok_exists {
+        let file = format!("{wal_segment}{STATUS_EXT_ERROR}");
+        if Path::new(&format!("{queue}/{file}")).exists() {
+            error_file = Some(file);
+            error_exists = true;
+        } else if Path::new(&format!("{queue}/{STATUS_FILE_GLOBAL_ERROR}")).exists() {
+            error_file = Some(STATUS_FILE_GLOBAL_ERROR.to_string());
+            error_exists = true;
+        }
+    }
+
+    if !ok_exists && !error_exists {
+        return Ok(false);
+    }
+
+    let status_file = if ok_exists {
+        ok_file
+    } else {
+        error_file.unwrap_or_default()
+    };
+    let content = std::fs::read(format!("{queue}/{status_file}")).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{queue}/{status_file}' for read"),
+        )
+    })?;
+
+    let mut code = 0i32;
+    let mut message = String::new();
+
+    if !content.is_empty() {
+        let Some(linefeed) = content.iter().position(|&b| b == b'\n') else {
+            return Err(Error::throw(
+                error_type("format"),
+                format!("{status_file} content must have at least two lines"),
+            ));
+        };
+
+        if content.len() == linefeed + 1 {
+            return Err(Error::throw(
+                error_type("format"),
+                format!("{status_file} message must be > 0"),
+            ));
+        }
+
+        let code_str = String::from_utf8_lossy(&content[..linefeed]);
+        code = code_str.trim().parse::<i32>().map_err(|_| {
+            Error::throw(
+                error_type("format"),
+                format!("{status_file} code '{}' is not an integer", code_str.trim()),
+            )
+        })?;
+        message = String::from_utf8_lossy(&content[linefeed + 1..])
+            .trim()
+            .to_string();
+    }
+
+    if ok_exists {
+        // If there is content it is a warning; a non-zero code means a renamed error file.
+        if !content.is_empty() && warn_on_ok {
+            if code != 0 {
+                message = format!(
+                    "WAL segment '{wal_segment}' was not pushed due to error [{code}] and was manually skipped: {message}"
+                );
+            }
+
+            log_warn("command/archive/common", "archiveAsyncStatus", &message)?;
+        }
+
+        return Ok(true);
+    }
+
+    if throw_on_error {
+        if content.is_empty() {
+            return Err(Error::throw(
+                error_type("assert"),
+                format!("status file '{status_file}' has no content"),
+            ));
+        }
+
+        return Err(throw_code(code, message));
+    }
+
+    Ok(false)
+}
+
+/// Write an ok status file (`archiveAsyncStatusOkWrite()`).
+///
+/// # Errors
+/// A storage error when the file cannot be written.
+pub fn archive_async_status_ok_write(
+    mode: ArchiveMode,
+    wal_segment: &str,
+    warning: Option<&str>,
+) -> Result<()> {
+    let queue = archive_async_spool_queue(mode);
+    let path = format!("{queue}/{wal_segment}{STATUS_EXT_OK}");
+    let content = warning.map_or_else(Vec::new, |w| format!("0\n{w}").into_bytes());
+
+    std::fs::write(&path, content).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-write"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{path}' for write"),
+        )
+    })
+}
+
+/// Write an error status file (`archiveAsyncStatusErrorWrite()`).
+///
+/// # Errors
+/// A storage error when the file cannot be written.
+///
+/// # Panics
+/// If `code == 0`, matching the upstream assert.
+pub fn archive_async_status_error_write(
+    mode: ArchiveMode,
+    wal_segment: Option<&str>,
+    code: i32,
+    message: &str,
+) -> Result<()> {
+    assert!(code != 0, "assertion 'code != 0' failed");
+
+    let queue = archive_async_spool_queue(mode);
+    let error_file = wal_segment.unwrap_or(STATUS_FILE_GLOBAL);
+    let path = format!("{queue}/{error_file}{STATUS_EXT_ERROR}");
+
+    std::fs::write(&path, format!("{code}\n{message}")).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-write"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{path}' for write"),
+        )
+    })
+}
 
 // ── file.h types ────────────────────────────────────────────────────────────
 
@@ -169,7 +506,7 @@ pub fn wal_path(wal_file: &str, pg_path: Option<&str>, command: &str) -> Result<
                 "option '{}' must be specified when relative wal paths are used\n\
                  HINT: is %f passed to {} instead of %p?\n\
                  HINT: PostgreSQL may pass relative paths even with %p depending on the environment.",
-                crate_config::config::cfg_option_name(ConfigOption::PgPath),
+                crate_config::config::cfg_option_idx_name(ConfigOption::PgPath, 0),
                 command
             ),
         ));
@@ -207,8 +544,8 @@ pub fn wal_path(wal_file: &str, pg_path: Option<&str>, command: &str) -> Result<
                 format!(
                     "PostgreSQL working directory '{current}' is not the same as option {} '{pg_path}'\n\
                      HINT: is the PostgreSQL data_directory configured the same as the {} option?",
-                    crate_config::config::cfg_option_name(ConfigOption::PgPath),
-                    crate_config::config::cfg_option_name(ConfigOption::PgPath)
+                    crate_config::config::cfg_option_idx_name(ConfigOption::PgPath, 0),
+                    crate_config::config::cfg_option_idx_name(ConfigOption::PgPath, 0)
                 ),
             ));
         }
@@ -262,13 +599,6 @@ fn archive_repo_path(stanza: &str, archive_id: &str, file: &str) -> String {
     }
 }
 
-/// The directory that holds a segment's repository files.
-fn wal_segment_dir(repo_idx: u32, archive_id: &str, prefix: &str) -> String {
-    let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx as usize);
-    let stanza = cfg_option_str(ConfigOption::Stanza);
-    format!("{repo_root}/archive/{stanza}/{archive_id}/{prefix}")
-}
-
 /// Does `name` match the repository file for `wal_segment`? Mirrors the expression in
 /// `walSegmentFind()` (`find.c:84-86`).
 fn wal_segment_file_matches(name: &str, wal_segment: &str) -> bool {
@@ -293,10 +623,11 @@ fn wal_segment_file_matches(name: &str, wal_segment: &str) -> bool {
     if rest.len() < HASH_TYPE_SHA1_SIZE_HEX {
         return false;
     }
-    let hash = &rest[..HASH_TYPE_SHA1_SIZE_HEX];
-    if !hash
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    // Compare the hash bytes rather than a `&str` slice: a multi-byte character inside the hash
+    // would make a string index panic, and upstream matches the regexp over bytes.
+    if !rest.as_bytes()[..HASH_TYPE_SHA1_SIZE_HEX]
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
     {
         return false;
     }
@@ -305,6 +636,195 @@ fn wal_segment_file_matches(name: &str, wal_segment: &str) -> bool {
         &rest[HASH_TYPE_SHA1_SIZE_HEX..],
         "" | ".gz" | ".bz2" | ".lz4" | ".zst"
     )
+}
+
+/// The stateful WAL segment finder (`WalSegmentFind`, `archive/find.h`).
+///
+/// Upstream keeps a cached directory listing keyed by the segment prefix so a run of segments that
+/// share the first 16 characters is found from one list. The list is rebuilt when the prefix
+/// changes, when it has been drained, or on every call when `single` is set (the single-segment
+/// path filters the listing with the segment expression instead of filtering in Rust).
+pub struct WalSegmentFind {
+    /// Repository root the segment directory is read from.
+    repo_root: String,
+    /// Archive id the segments live under.
+    archive_id: String,
+    /// Optimise for a single segment: filter the listing and drop it after each find.
+    single: bool,
+    /// Timeout for each find, in milliseconds.
+    timeout: u64,
+    /// Prefix the cached list was built for, `None` when there is no list.
+    prefix: Option<String>,
+    /// Cached listing, `None` when it must be rebuilt.
+    list: Option<Vec<String>>,
+}
+
+impl WalSegmentFind {
+    /// A new finder (`walSegmentFindNew()`).
+    #[must_use]
+    pub fn new(repo_root: &str, archive_id: &str, single: bool, timeout: u64) -> Self {
+        Self {
+            repo_root: repo_root.to_string(),
+            archive_id: archive_id.to_string(),
+            single,
+            timeout,
+            prefix: None,
+            list: None,
+        }
+    }
+
+    /// Find one WAL segment (`walSegmentFind()`).
+    ///
+    /// # Errors
+    /// `archive-duplicate` when more than one file matches, `archive-timeout` when the segment is
+    /// not found before `timeout`, and storage errors from listing.
+    pub fn find(&mut self, wal_segment: &str) -> Result<Option<String>> {
+        assert!(wal_is_segment(wal_segment));
+
+        let prefix = &wal_segment[0..16];
+        let dir = format!(
+            "{}/archive/{}/{}/{}",
+            self.repo_root,
+            cfg_option_str(ConfigOption::Stanza),
+            self.archive_id,
+            prefix
+        );
+
+        let mut wait = Wait::new(self.timeout);
+        let mut result: Option<String> = None;
+
+        loop {
+            // Rebuild the list when it is missing or the prefix changed.
+            if self.list.is_none() || self.prefix.as_deref() != Some(prefix) {
+                let mut list = list_dir_names(&dir)?;
+                if self.single {
+                    list.retain(|name| wal_segment_file_matches(name, wal_segment));
+                }
+                self.prefix = Some(prefix.to_string());
+                self.list = Some(list);
+            }
+
+            if let Some(list) = self.list.as_mut() {
+                if !list.is_empty() {
+                    // For `single` the listing was already filtered, so every entry matches. For
+                    // the multi-segment path drop non-matching entries from the front and then
+                    // count the matching run.
+                    let mut matches: Vec<String> = Vec::new();
+
+                    if self.single {
+                        matches.clone_from(list);
+                    } else {
+                        while let Some(first) = list.first() {
+                            if wal_segment_file_matches(first, wal_segment) {
+                                break;
+                            }
+                            list.remove(0);
+                        }
+
+                        let mut match_idx = 0;
+                        while match_idx < list.len()
+                            && wal_segment_file_matches(&list[match_idx], wal_segment)
+                        {
+                            matches.push(list[match_idx].clone());
+                            match_idx += 1;
+                        }
+                    }
+
+                    if matches.len() > 1 {
+                        let error = Error::throw(
+                            error_type("archive-duplicate"),
+                            format!(
+                                "duplicates found in archive for WAL segment {}: {}\n\
+                                 HINT: are multiple primaries archiving to this stanza?",
+                                wal_segment,
+                                matches.join(", ")
+                            ),
+                        );
+                        self.list = None;
+                        return Err(error);
+                    }
+
+                    if matches.len() == 1 {
+                        result = Some(matches[0].clone());
+                    }
+
+                    // Drop the matching entries so a later find on the same list skips them.
+                    if !self.single {
+                        while let Some(first) = list.first() {
+                            if !wal_segment_file_matches(first, wal_segment) {
+                                break;
+                            }
+                            list.remove(0);
+                        }
+                    }
+                }
+
+                // Drop the list when it has been drained or when finding a single segment.
+                if self.single || self.list.as_ref().is_some_and(Vec::is_empty) {
+                    self.list = None;
+                }
+            }
+
+            if result.is_some() || !wait.more() {
+                break;
+            }
+        }
+
+        if result.is_none() && self.timeout != 0 {
+            return Err(Error::throw(
+                error_type("archive-timeout"),
+                format!(
+                    "WAL segment {wal_segment} was not archived before the {}ms timeout\n\
+                     HINT: check the archive_command to ensure that all options are correct (especially --stanza).\n\
+                     HINT: check the PostgreSQL server log for errors.\n\
+                     HINT: run the 'start' command if the stanza was previously stopped.",
+                    self.timeout
+                ),
+            ));
+        }
+
+        Ok(result)
+    }
+}
+
+/// Find a WAL segment in the repository (`walSegmentFind()`). See [`WalSegmentFind::find`].
+///
+/// # Errors
+/// As [`WalSegmentFind::find`].
+pub fn wal_segment_find(this: &mut WalSegmentFind, wal_segment: &str) -> Result<Option<String>> {
+    this.find(wal_segment)
+}
+
+/// A new [`WalSegmentFind`] (`walSegmentFindNew()`).
+#[must_use]
+pub fn wal_segment_find_new(
+    repo_root: &str,
+    archive_id: &str,
+    single: bool,
+    timeout: u64,
+) -> WalSegmentFind {
+    WalSegmentFind::new(repo_root, archive_id, single, timeout)
+}
+
+/// Sorted names in a directory, or an empty list when the directory is missing
+/// (`storageListP()` with `errorOnMissing = false`).
+fn list_dir_names(dir: &str) -> Result<Vec<String>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            Ok(names)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(Error::throw_sys(
+            error_type("path-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to list file info for path '{dir}'"),
+        )),
+    }
 }
 
 /// Find a single WAL segment in a repository (`walSegmentFindOne()`, `find.c:204-230`).
@@ -319,67 +839,9 @@ pub fn wal_segment_find_one(
     wal_segment: &str,
     timeout_ms: u64,
 ) -> Result<Option<String>> {
-    assert!(wal_is_segment(wal_segment));
-
-    let prefix = &wal_segment[0..16];
-    let dir = wal_segment_dir(repo_idx, archive_id, prefix);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-
-    loop {
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                let mut matches: Vec<String> = entries
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|name| wal_segment_file_matches(name, wal_segment))
-                    .collect();
-                matches.sort();
-
-                if matches.len() > 1 {
-                    return Err(Error::throw(
-                        error_type("archive-duplicate"),
-                        format!(
-                            "duplicates found in archive for WAL segment {}: {}\n\
-                             HINT: are multiple primaries archiving to this stanza?",
-                            wal_segment,
-                            matches.join(", ")
-                        ),
-                    ));
-                }
-                if let Some(found) = matches.into_iter().next() {
-                    return Ok(Some(found));
-                }
-            }
-            // A missing directory means the segment is simply not archived yet.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Error::throw_sys(
-                    error_type("path-open"),
-                    error.raw_os_error().unwrap_or(0),
-                    format!("unable to list file info for path '{dir}'"),
-                ));
-            }
-        }
-
-        if timeout_ms == 0 || std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    if timeout_ms != 0 {
-        return Err(Error::throw(
-            error_type("archive-timeout"),
-            format!(
-                "WAL segment {wal_segment} was not archived before the {timeout_ms}ms timeout\n\
-                 HINT: check the archive_command to ensure that all options are correct (especially --stanza).\n\
-                 HINT: check the PostgreSQL server log for errors.\n\
-                 HINT: run the 'start' command if the stanza was previously stopped."
-            ),
-        ));
-    }
-
-    Ok(None)
+    let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx as usize);
+    let mut find = wal_segment_find_new(&repo_root, archive_id, true, timeout_ms);
+    find.find(wal_segment)
 }
 
 // ── checksum ────────────────────────────────────────────────────────────────
@@ -678,25 +1140,69 @@ fn archive_push_drop_warning(wal_file: &str, queue_max: u64) -> String {
     )
 }
 
-/// Render a byte count the way `strSizeFormat()` does (base 1024, no space).
+/// Render a byte count the way `strSizeFormat()` does (`common/type/string.c:1088`).
+///
+/// The suffix is capped at `GB` (a terabyte renders as `1024GB`), the quotient carries one decimal
+/// digit, and the fractional part is trimmed. The arithmetic is integer-only to match
+/// `cvtDivToZ()` exactly rather than approximate it with floating point.
 fn size_format(size: u64) -> String {
-    const UNIT: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
-    if size == 0 {
-        return "0B".to_string();
+    if size < 1024 {
+        return format!("{size}B");
     }
-    let mut value = size as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNIT.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{size}{}", UNIT[unit])
-    } else if (value.fract() - 0.0).abs() < f64::EPSILON {
-        format!("{}{}", value as u64, UNIT[unit])
+
+    let (divisor, suffix) = if size < 1024 * 1024 {
+        (1024u64, "KB")
+    } else if size < 1024 * 1024 * 1024 {
+        (1024 * 1024, "MB")
     } else {
-        format!("{value:.1}{}", UNIT[unit])
+        (1024 * 1024 * 1024, "GB")
+    };
+
+    // strSizeFormat() drops the precision when scaling would overflow uint64.
+    let precision = if size > u64::MAX / 10 { 0u32 } else { 1 };
+    let mut multiplier = 10u64.pow(precision);
+    let round = size <= u64::MAX / (multiplier * 10);
+    if round {
+        multiplier *= 10;
     }
+
+    let mut digits: Vec<u8> = (size * multiplier / divisor).to_string().into_bytes();
+
+    // cvtRound(): drop the rightmost digit, carrying when it is >= 5.
+    if round {
+        if digits[digits.len() - 1] >= b'5' {
+            let mut carry_idx = digits.len() - 1;
+            while carry_idx > 0 {
+                carry_idx -= 1;
+                if digits[carry_idx] == b'9' {
+                    digits[carry_idx] = b'0';
+                } else {
+                    digits[carry_idx] += 1;
+                    break;
+                }
+            }
+            // A carry past the leading digit gains a new leading 1.
+            if digits[0] == b'0' {
+                digits.insert(0, b'1');
+            }
+        }
+        digits.pop();
+    }
+
+    let mut text = String::from_utf8(digits).unwrap_or_default();
+
+    // cvtFraction(): insert the decimal point and trim trailing zeros.
+    if precision > 0 {
+        text.insert(text.len() - precision as usize, '.');
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+
+    format!("{text}{suffix}")
 }
 
 /// Get the list of WAL files ready to be pushed according to PostgreSQL
@@ -719,6 +1225,120 @@ fn archive_push_ready_list(wal_path_dir: &str) -> Result<Vec<String>> {
         .collect();
     result.sort();
     Ok(result)
+}
+
+/// Items in `this` that are not in `anti`, both sorted (`strLstMergeAnti()`).
+fn str_lst_merge_anti(this: &[String], anti: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut anti_idx = 0;
+
+    for item in this {
+        let mut add = true;
+
+        while anti_idx < anti.len() {
+            match item.as_str().cmp(anti[anti_idx].as_str()) {
+                std::cmp::Ordering::Less => break,
+                std::cmp::Ordering::Equal => {
+                    add = false;
+                    anti_idx += 1;
+                    break;
+                }
+                std::cmp::Ordering::Greater => anti_idx += 1,
+            }
+        }
+
+        if add {
+            result.push(item.clone());
+        }
+    }
+
+    result
+}
+
+/// Does `name` match `WAL_TIMELINE_HISTORY_REGEXP` (`^[0-F]{8}.history$`)?
+fn wal_timeline_history_matches(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 16 {
+        return false;
+    }
+    if !bytes[..8]
+        .iter()
+        .all(|&b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        return false;
+    }
+    // Byte 8 is the regex `.` (any single character); bytes 9.. are compared literally so a
+    // non-ASCII byte at position 8 cannot make a string index panic.
+    &bytes[9..] == b"history"
+}
+
+/// Determine which WAL files need to be pushed when in async mode
+/// (`archivePushProcessList()`, `push.c:151-224`).
+///
+/// # Errors
+/// A storage error when the spool out or archive_status directory is missing, or when a status
+/// file cannot be removed.
+fn archive_push_process_list(wal_path_dir: &str) -> Result<Vec<String>> {
+    let queue = archive_async_spool_queue(ArchiveMode::Push);
+
+    // The spool out path is created by the foreground before the worker is forked, and upstream
+    // lists it with `errorOnMissing = true`.
+    if !Path::new(&queue).exists() {
+        return Err(Error::throw(
+            error_type("path-missing"),
+            format!("path '{queue}' does not exist"),
+        ));
+    }
+
+    let status_list = list_dir_names(&queue)?;
+
+    let mut ok_list = Vec::new();
+
+    for status_file in &status_list {
+        if let Some(stripped) = status_file.strip_suffix(STATUS_EXT_OK) {
+            ok_list.push(stripped.to_string());
+        } else {
+            let path = format!("{queue}/{status_file}");
+            std::fs::remove_file(&path).map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-remove"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to remove file '{path}'"),
+                )
+            })?;
+        }
+    }
+
+    ok_list.sort();
+
+    // Read the ready files from the archive_status directory.
+    let ready_list = archive_push_ready_list(wal_path_dir)?;
+
+    // Remove ok files that are not in the ready list.
+    for ok_remove in str_lst_merge_anti(&ok_list, &ready_list) {
+        let path = format!("{queue}/{ok_remove}{STATUS_EXT_OK}");
+        std::fs::remove_file(&path).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-remove"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to remove file '{path}'"),
+            )
+        })?;
+    }
+
+    // Return all ready files that are not in the ok list, timeline history files first.
+    let mut process_list = str_lst_merge_anti(&ready_list, &ok_list);
+    let mut history_total = 0;
+
+    for process_idx in 0..process_list.len() {
+        if wal_timeline_history_matches(&process_list[process_idx]) {
+            let wal_file = process_list.remove(process_idx);
+            process_list.insert(history_total, wal_file);
+            history_total += 1;
+        }
+    }
+
+    Ok(process_list)
 }
 
 /// Has the WAL process list grown large enough to drop? (`archivePushDrop()`, `push.c:85-110`).
@@ -954,10 +1574,10 @@ fn lock_stop_test() -> Result<()> {
     Ok(())
 }
 
-/// Push a WAL segment to the repository, synchronously (`cmdArchivePush()`, sync branch).
+/// Push a WAL segment to the repository (`cmdArchivePush()`).
 ///
-/// The `--archive-async` branch belongs to round 27 with the async push; this entry point refuses
-/// the option rather than silently misbehaving.
+/// The synchronous branch pushes inline. With `--archive-async` it spools and waits for the forked
+/// worker: [`cmd_archive_push_async_branch`].
 ///
 /// # Errors
 /// Propagates the WAL path/parameter errors, a stop file, the archive check and any push error.
@@ -985,10 +1605,7 @@ pub fn cmd_archive_push() -> Result<()> {
         .unwrap_or_else(|| wal_file.clone());
 
     if cfg_option_bool(ConfigOption::ArchiveAsync) {
-        return Err(Error::throw(
-            error_type("feature-not-supported"),
-            "archive-push async mode is implemented in the async push (round 27)",
-        ));
+        return cmd_archive_push_async_branch(&wal_file, &archive_file);
     }
 
     let wal_dir = Path::new(&wal_file)
@@ -1059,8 +1676,903 @@ pub fn cmd_archive_push() -> Result<()> {
     Ok(())
 }
 
-// ── command/lock.c ──────────────────────────────────────────────────────────
+// ── archive/push/push.c: async half ─────────────────────────────────────────
 
+/// `LOCK_FILE_EXT` (`common/lock.h:31`).
+const LOCK_FILE_EXT: &str = ".lock";
+
+/// `PROTOCOL_COMMAND_ARCHIVE_PUSH_FILE` = `STRID5("ap-f", 0x36e010)`
+/// (`archive/push/protocol.h:15`).
+const PROTOCOL_COMMAND_ARCHIVE_PUSH_FILE: u64 = 0x36e010;
+
+/// Lock primitives the async branch needs while it forks its worker (`cmdLockAcquireP`).
+///
+/// The real backend is `common/lock.c`'s `flock` on a persistent lock file, which lives in
+/// `crate-system::os` and is not ported yet. This implementation takes an exclusive lock file
+/// (`O_CREAT|O_EXCL`) for the brief window between acquiring and forking, so two foreground
+/// processes still cannot both launch a worker. It is a documented stand-in; the flock semantics
+/// (advisory, crash-safe, and shared with the rest of the command layer) arrive with the lock
+/// primitive round.
+struct ArchiveLockFileOps {
+    /// Lock directory (`lock-path`).
+    lock_path: String,
+    /// Files this process created and must remove on release.
+    files: Vec<String>,
+}
+
+impl ArchiveLockFileOps {
+    /// A new lock set for the current config.
+    fn new() -> Self {
+        Self {
+            lock_path: cfg_option_str(ConfigOption::LockPath),
+            files: Vec::new(),
+        }
+    }
+}
+
+impl LockOps for ArchiveLockFileOps {
+    fn acquire(&mut self, lock_name: &str, return_on_no_lock: bool) -> Result<bool> {
+        let path = format!("{}/{lock_name}", self.lock_path);
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                self.files.push(path);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if return_on_no_lock {
+                    Ok(false)
+                } else {
+                    Err(Error::throw(
+                        error_type("lock-acquire"),
+                        format!("lock file '{path}' already exists"),
+                    ))
+                }
+            }
+            Err(error) => Err(Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open lock file '{path}'"),
+            )),
+        }
+    }
+
+    fn release(&mut self, _return_on_no_lock: bool) -> Result<bool> {
+        for file in self.files.drain(..) {
+            let _ = std::fs::remove_file(file);
+        }
+        Ok(true)
+    }
+}
+
+/// The archive lock file names (`cmdLockList()`, `command/lock.c:44-74`).
+fn archive_lock_list() -> Vec<String> {
+    if cfg_lock_type() == LockType::None {
+        return Vec::new();
+    }
+
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let mut result = Vec::new();
+
+    for repo_idx in 0..cfg_option_group_idx_total(ConfigOptionGroup::Repo) {
+        let key = cfg_option_group_idx_to_key(ConfigOptionGroup::Repo, repo_idx);
+        result.push(format!("{stanza}-archive-{key}{LOCK_FILE_EXT}"));
+    }
+
+    result
+}
+
+/// The async branch of `cmdArchivePush()` (`push.c:382-478`): spool and wait for the async worker.
+///
+/// # Errors
+/// `option-required` when `pg-path` is unset, the archive timeout when the segment is not pushed,
+/// and any spool error.
+fn cmd_archive_push_async_branch(wal_file: &str, archive_file: &str) -> Result<()> {
+    if !cfg_option_test(ConfigOption::PgPath) {
+        return Err(Error::throw(
+            error_type("option-required"),
+            format!(
+                "'{}' command in async mode requires option '{}'",
+                cfg_command_name(),
+                cfg_option_idx_name(ConfigOption::PgPath, 0)
+            ),
+        ));
+    }
+
+    let mut forked = false;
+    let mut throw_on_error = false;
+    let mut wait = Wait::new(cfg_option_uint64(ConfigOption::ArchiveTimeout));
+
+    let pushed = loop {
+        let pushed = archive_async_status(ArchiveMode::Push, archive_file, throw_on_error, true)?;
+
+        // Start the async worker the first time the segment is not already pushed.
+        if !pushed && !forked {
+            let mut lock_ops = ArchiveLockFileOps::new();
+            let lock_list = archive_lock_list();
+
+            if cmd_lock_acquire(&mut lock_ops, &lock_list, true, false)? {
+                // The worker must not output on the console.
+                let mut option_replace = HashMap::new();
+                option_replace.insert(
+                    cfg_option_name(ConfigOption::LogLevelConsole),
+                    "off".to_string(),
+                );
+                option_replace.insert(
+                    cfg_option_name(ConfigOption::LogLevelStderr),
+                    "off".to_string(),
+                );
+
+                let mut command_exec = cfg_exec_param(
+                    ConfigCommand::ArchivePush,
+                    ConfigCommandRole::Async,
+                    Some(&option_replace),
+                    true,
+                    false,
+                );
+                command_exec.insert(0, cfg_bin());
+                command_exec.push(
+                    Path::new(wal_file)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                );
+
+                // Create the spool out path in the foreground so a permission error reaches the
+                // PostgreSQL log immediately instead of only the async log.
+                let queue = archive_async_spool_queue(ArchiveMode::Push);
+                if let Err(error) = std::fs::create_dir_all(&queue) {
+                    lock_ops.release(true)?;
+                    return Err(Error::throw_sys(
+                        error_type("path-create"),
+                        error.raw_os_error().unwrap_or(0),
+                        format!("unable to create path '{queue}'"),
+                    ));
+                }
+
+                archive_async_error_clear(ArchiveMode::Push, archive_file)?;
+
+                // Release the lock so the worker can acquire it.
+                lock_ops.release(true)?;
+
+                cmd_async_exec("archive-push", &command_exec);
+                forked = true;
+            }
+        }
+
+        throw_on_error = true;
+
+        if pushed || !wait.more() {
+            break pushed;
+        }
+    };
+
+    if !pushed {
+        return Err(Error::throw(
+            error_type("archive-timeout"),
+            format!(
+                "unable to push WAL file '{archive_file}' to the archive asynchronously after {} second(s)\n\
+                 HINT: check '{}' for errors.",
+                cfg_option_display(ConfigOption::ArchiveTimeout),
+                cfg_load_log_file_name(ConfigCommandRole::Async)
+            ),
+        ));
+    }
+
+    log_info(
+        "command/archive/push/push",
+        "cmdArchivePush",
+        &format!("pushed WAL file '{archive_file}' to the archive asynchronously"),
+    )?;
+
+    Ok(())
+}
+
+/// The async push worker's job state (`ArchivePushAsyncData`, `push.c:487-500`).
+struct ArchivePushAsyncData {
+    /// Path to `pg_wal`.
+    wal_path: String,
+    /// WAL files to process.
+    wal_file_list: Vec<String>,
+    /// Current index in the list to be processed.
+    wal_file_idx: usize,
+    /// Maximum WAL files in a batch.
+    batch_max: usize,
+    /// Total WAL files scheduled in the current batch.
+    batch_total: usize,
+    /// Compression for WAL segments.
+    compress_type: CompressType,
+    /// Compression level for WAL files.
+    compress_level: i32,
+    /// Archive info.
+    archive_info: ArchivePushCheckResult,
+    /// Was a repo removed since WAL files were last skipped?
+    repo_removed: bool,
+    /// Stop scheduling jobs when a job errored or no repos remain.
+    error_found: bool,
+    /// A skip that could not complete (e.g. a duplicate checksum), held until the caller re-raises
+    /// it because [`ProtocolParallelJobProvider`] cannot return an error.
+    skip_error: Option<Error>,
+}
+
+/// Find the WAL file in all remaining repos (`archivePushAsyncFind()`).
+///
+/// Returns the WAL segment file found in each repo, an empty list when the WAL file is not a
+/// segment, or `None` when the WAL file is missing from a repo.
+fn archive_push_async_find(
+    repo_list: &[ArchivePushFileRepoData],
+    wal_find_list: &mut [WalSegmentFind],
+    wal_file: &str,
+) -> Result<Option<Vec<String>>> {
+    assert!(!repo_list.is_empty());
+
+    let mut file_list = Vec::new();
+    let mut found = true;
+
+    for (repo_list_idx, repo_data) in repo_list.iter().enumerate() {
+        let outcome: Result<bool> = (|| {
+            if wal_is_segment(wal_file) {
+                match wal_find_list[repo_list_idx].find(wal_file)? {
+                    Some(wal_segment_file) => {
+                        file_list.push(wal_segment_file);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            } else {
+                let repo_root =
+                    cfg_option_idx_str(ConfigOption::RepoPath, repo_data.repo_idx as usize);
+                let path = format!(
+                    "{repo_root}/archive/{}/{}/{wal_file}",
+                    cfg_option_str(ConfigOption::Stanza),
+                    repo_data.archive_id
+                );
+                Ok(Path::new(&path).exists())
+            }
+        })();
+
+        // Treat an error as missing (upstream `CATCH_ANY`).
+        match outcome {
+            Ok(true) => {}
+            _ => {
+                found = false;
+                break;
+            }
+        }
+    }
+
+    if found { Ok(Some(file_list)) } else { Ok(None) }
+}
+
+/// Skip WAL files that are already in all remaining repos (`archivePushAsyncSkip()`).
+///
+/// # Errors
+/// `archive-duplicate` when the newest skipped segment has a different checksum in a repo.
+fn archive_push_async_skip(data: &mut ArchivePushAsyncData) -> Result<()> {
+    let repo_list = data.archive_info.repo_list.clone();
+    let skip_idx = data.wal_file_idx;
+
+    let mut wal_find_list: Vec<WalSegmentFind> = repo_list
+        .iter()
+        .map(|repo_data| {
+            let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, repo_data.repo_idx as usize);
+            wal_segment_find_new(&repo_root, &repo_data.archive_id, false, 0)
+        })
+        .collect();
+
+    // Skip to the first WAL file that is missing from a remaining repo.
+    let mut wal_segment: Option<String> = None;
+    let mut wal_segment_file_list: Vec<String> = Vec::new();
+
+    while data.wal_file_idx < data.wal_file_list.len() {
+        let wal_file = data.wal_file_list[data.wal_file_idx].clone();
+        let Some(file_list) = archive_push_async_find(&repo_list, &mut wal_find_list, &wal_file)?
+        else {
+            break;
+        };
+
+        if wal_is_segment(&wal_file) {
+            wal_segment = Some(wal_file);
+            wal_segment_file_list = file_list;
+        }
+
+        data.wal_file_idx += 1;
+    }
+
+    // Error when the newest skipped WAL segment has a different checksum in a repo.
+    if let Some(wal_segment) = &wal_segment {
+        let checksum = archive_push_file_checksum(&format!("{}/{}", data.wal_path, wal_segment))?;
+
+        for (repo_list_idx, repo_data) in repo_list.iter().enumerate() {
+            let wal_segment_file = wal_segment_file_list
+                .get(repo_list_idx)
+                .map(String::as_str)
+                .unwrap_or("");
+            let start = wal_segment.len() + 1;
+            let repo_checksum = wal_segment_file
+                .get(start..start + HASH_TYPE_SHA1_SIZE_HEX)
+                .unwrap_or("");
+
+            if checksum != repo_checksum {
+                return Err(Error::throw(
+                    error_type("archive-duplicate"),
+                    format!(
+                        "WAL file '{wal_segment}' already exists in the {} archive with a different checksum",
+                        repo_name(repo_data.repo_idx)
+                    ),
+                ));
+            }
+        }
+    }
+
+    let skip_total = data.wal_file_idx - skip_idx;
+
+    if skip_total > 0 {
+        let error_code = error_type_code(error_type("command"));
+        let error_message = format!(
+            "archive-push command encountered error(s):\n{}",
+            data.archive_info.error_list.join("\n")
+        );
+
+        let first = &data.wal_file_list[skip_idx];
+        let last = &data.wal_file_list[data.wal_file_idx - 1];
+        let ellipsis = if skip_total == 1 {
+            String::new()
+        } else {
+            format!("...{last}")
+        };
+
+        log_warn(
+            "command/archive/push/push",
+            "archivePushAsyncSkip",
+            &format!(
+                "skipped {skip_total} WAL file(s) already in all remaining repos (will be retried): \
+                 {first}{ellipsis}: [{error_code}] {error_message}"
+            ),
+        )?;
+
+        // Write the global error only when no job has been scheduled.
+        if skip_idx == 0 {
+            archive_async_status_error_write(ArchiveMode::Push, None, error_code, &error_message)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove repos that errored from the repo list (`archivePushAsyncRepoRemove()`).
+fn archive_push_async_repo_remove(
+    data: &mut ArchivePushAsyncData,
+    job_result: &mut PackRead<'_>,
+    wal_file: &str,
+) -> Result<()> {
+    job_result.read_array_begin(IdParam::Default)?;
+
+    while !job_result.read_null(IdParam::Default)? {
+        let repo_idx = job_result.read_u32(ReadParam::Default)?;
+
+        if let Some(pos) = data
+            .archive_info
+            .repo_list
+            .iter()
+            .position(|repo| repo.repo_idx == repo_idx)
+        {
+            data.archive_info.repo_list.remove(pos);
+            data.archive_info.error_list.push(format!(
+                "{}: skipped after error pushing WAL file '{wal_file}'",
+                repo_name(repo_idx)
+            ));
+            data.repo_removed = true;
+            break;
+        }
+    }
+
+    job_result.read_array_end()?;
+    Ok(())
+}
+
+/// The parallel job provider over the async data (`archivePushAsyncCallback()`).
+struct ArchivePushAsyncProvider {
+    /// Shared job state, read and mutated by the provider and the result loop.
+    data: Rc<RefCell<ArchivePushAsyncData>>,
+}
+
+impl ProtocolParallelJobProvider for ArchivePushAsyncProvider {
+    fn job(&mut self, client_idx: u32) -> Option<ProtocolParallelJob> {
+        archive_push_async_callback(&mut self.data.borrow_mut(), client_idx)
+    }
+}
+
+/// Build the next job for `client_idx` (`archivePushAsyncCallback()`).
+///
+/// The skip for a removed repo runs here rather than before the batch: upstream calls it from this
+/// callback once a job has removed a repo, which is mid-batch once the in-flight results are
+/// processed. A skip that throws is stashed on `skip_error` (this trait cannot return a `Result`)
+/// and re-raised by the caller before the next round of results.
+fn archive_push_async_callback(
+    data: &mut ArchivePushAsyncData,
+    client_idx: u32,
+) -> Option<ProtocolParallelJob> {
+    // No special logic based on the client; just take the next job.
+    let _ = client_idx;
+
+    // A skip from an earlier callback already failed; stop handing out work.
+    if data.skip_error.is_some() {
+        return None;
+    }
+
+    let schedule = !data.error_found && data.batch_total < data.batch_max;
+
+    // Skip WAL files once when a repo has been removed.
+    if schedule && data.repo_removed {
+        if let Err(error) = archive_push_async_skip(data) {
+            data.skip_error = Some(error);
+            return None;
+        }
+        data.repo_removed = false;
+    }
+
+    if !schedule || data.wal_file_idx >= data.wal_file_list.len() {
+        return None;
+    }
+
+    let wal_file = data.wal_file_list[data.wal_file_idx].clone();
+    data.wal_file_idx += 1;
+    data.batch_total += 1;
+
+    let param = archive_push_async_param(data, &wal_file);
+    let key = var_new_str_z(wal_file.as_bytes());
+
+    Some(crate_protocol::protocol_parallel_job_new(
+        &key,
+        PROTOCOL_COMMAND_ARCHIVE_PUSH_FILE,
+        Some(param),
+    ))
+}
+
+/// Pack the parameters for one archive-push-file job (`archivePushAsyncCallback()`).
+fn archive_push_async_param(data: &ArchivePushAsyncData, wal_file: &str) -> PackWrite<'static> {
+    let mut param = pack_new();
+
+    param
+        .write_str(
+            Some(format!("{}/{}", data.wal_path, wal_file).as_bytes()),
+            WriteParam::Default,
+        )
+        .expect("archive-push-file wal source pack");
+    param
+        .write_bool(
+            cfg_option_bool(ConfigOption::ArchiveHeaderCheck),
+            WriteParam::Default,
+        )
+        .expect("archive-push-file header check pack");
+    param
+        .write_bool(
+            cfg_option_bool(ConfigOption::ArchiveModeCheck),
+            WriteParam::Default,
+        )
+        .expect("archive-push-file mode check pack");
+    param
+        .write_u32(data.archive_info.pg_version, WriteParam::Default)
+        .expect("archive-push-file pg version pack");
+    param
+        .write_u64(data.archive_info.pg_system_id, WriteParam::Default)
+        .expect("archive-push-file pg system id pack");
+    param
+        .write_str(Some(wal_file.as_bytes()), WriteParam::Default)
+        .expect("archive-push-file archive file pack");
+    param
+        .write_u32(data.compress_type.id() as u32, WriteParam::Default)
+        .expect("archive-push-file compress type pack");
+    param
+        .write_i32(data.compress_level, WriteParam::Default)
+        .expect("archive-push-file compress level pack");
+
+    let error_list: Vec<Vec<u8>> = data
+        .archive_info
+        .error_list
+        .iter()
+        .map(|item| item.as_bytes().to_vec())
+        .collect();
+    param
+        .write_str_lst(Some(error_list.as_slice()), IdParam::Default)
+        .expect("archive-push-file prior error list pack");
+
+    param
+        .write_array_begin(IdParam::Default)
+        .expect("archive-push-file repo array begin");
+
+    for repo in &data.archive_info.repo_list {
+        param
+            .write_obj_begin(IdParam::Default)
+            .expect("archive-push-file repo object begin");
+        param
+            .write_u32(repo.repo_idx, WriteParam::Default)
+            .expect("archive-push-file repo index");
+        param
+            .write_str(Some(repo.archive_id.as_bytes()), WriteParam::Default)
+            .expect("archive-push-file archive id");
+        param
+            .write_u32(repo.format, WriteParam::Default)
+            .expect("archive-push-file repo format");
+        repo.cipher_spec_archive
+            .pack(&mut param)
+            .expect("archive-push-file repo cipher spec pack");
+        param
+            .write_str(
+                repo.cipher_id_archive.as_deref().map(str::as_bytes),
+                WriteParam::Default,
+            )
+            .expect("archive-push-file archive cipher id");
+        param
+            .write_obj_end()
+            .expect("archive-push-file repo object end");
+    }
+
+    param
+        .write_array_end()
+        .expect("archive-push-file repo array end");
+
+    param
+}
+
+/// Read a string list (`pckReadStrLstP()`): `None` for a null field, else the strings.
+fn read_str_lst(pack: &mut PackRead<'_>) -> Result<Option<Vec<String>>> {
+    if pack.read_null(IdParam::Default)? {
+        return Ok(None);
+    }
+
+    pack.read_array_begin(IdParam::Default)?;
+    let mut result = Vec::new();
+
+    while !pack.read_null(IdParam::Default)? {
+        let value = pack.read_str(IdParam::Default)?.unwrap_or_default();
+        result.push(String::from_utf8_lossy(&value).into_owned());
+    }
+
+    pack.read_array_end()?;
+    Ok(Some(result))
+}
+
+/// Log a warning with a process id (`LOG_WARN_PID`).
+fn log_warn_pid(process_id: u32, message: &str) -> Result<()> {
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Warn,
+        process_id,
+        0,
+        "command/archive/push/push",
+        "cmdArchivePushAsync",
+        message,
+    )
+}
+
+/// Log a detail line with a process id (`LOG_DETAIL_PID_FMT`).
+fn log_detail_pid(process_id: u32, message: &str) -> Result<()> {
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Detail,
+        process_id,
+        0,
+        "command/archive/push/push",
+        "cmdArchivePushAsync",
+        message,
+    )
+}
+
+/// The async version of archive push (`cmdArchivePushAsync()`, `push.c:825-1100`).
+///
+/// # Errors
+/// Any error from the queue scan, the archive check, the executor, or a repo write; a global error
+/// file is written before the error is re-thrown, exactly as the upstream `CATCH_FATAL` does.
+///
+/// # Panics
+/// If the command/role assert fails.
+pub fn cmd_archive_push_async() -> Result<()> {
+    assert!(
+        cfg_command() == ConfigCommand::ArchivePush
+            && cfg_command_role() == ConfigCommandRole::Async,
+        "assertion 'cfgCommand() == cfgCmdArchivePush && cfgCommandRole() == cfgCmdRoleAsync' failed"
+    );
+
+    pg_is_local_verify()?;
+
+    let command_param = cfg_command_param();
+    if command_param.len() != 1 {
+        return Err(Error::throw(
+            error_type("param-required"),
+            "WAL path to push required",
+        ));
+    }
+
+    let data = Rc::new(RefCell::new(ArchivePushAsyncData {
+        wal_path: command_param[0].clone(),
+        wal_file_list: Vec::new(),
+        wal_file_idx: 0,
+        batch_max: 0,
+        batch_total: 0,
+        compress_type: compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType)),
+        compress_level: compress_level(),
+        archive_info: ArchivePushCheckResult {
+            pg_version: 0,
+            pg_system_id: 0,
+            repo_list: Vec::new(),
+            error_list: Vec::new(),
+        },
+        repo_removed: false,
+        error_found: false,
+        skip_error: None,
+    }));
+
+    match cmd_archive_push_async_inner(Rc::clone(&data)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // On any global error write a single error file to cover all unprocessed files.
+            let _ = archive_async_status_error_write(
+                ArchiveMode::Push,
+                None,
+                error.code(),
+                error.message(),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`cmd_archive_push_async`], factored so the global-error catch covers every path.
+fn cmd_archive_push_async_inner(data: Rc<RefCell<ArchivePushAsyncData>>) -> Result<()> {
+    lock_stop_test()?;
+
+    let wal_path = data.borrow().wal_path.clone();
+
+    // Get the list of WAL files ready for processing.
+    let wal_file_list = archive_push_process_list(&wal_path)?;
+
+    if wal_file_list.is_empty() {
+        return Err(Error::throw(
+            error_type("assert"),
+            "no WAL files to process",
+        ));
+    }
+
+    // Determine if the queue has grown large enough that all WAL should be dropped. The queue is
+    // measured against the ready list rather than the process list.
+    let drop = cfg_option_test(ConfigOption::ArchivePushQueueMax)
+        && archive_push_drop(&wal_path, &archive_push_ready_list(&wal_path)?)?;
+
+    {
+        let mut data = data.borrow_mut();
+        data.wal_file_list = wal_file_list;
+        data.batch_max = data.wal_file_list.len();
+    }
+
+    // If not dropping, limit the batch to archive-push-batch-size, measured in segments.
+    if !drop {
+        let wal_segment = data
+            .borrow()
+            .wal_file_list
+            .iter()
+            .find(|wal_file| wal_is_segment(wal_file))
+            .cloned();
+
+        if let Some(wal_segment) = wal_segment {
+            let path = format!("{wal_path}/{wal_segment}");
+            let segment_size = std::fs::metadata(&path)
+                .map_err(|error| {
+                    Error::throw_sys(
+                        error_type("file-open"),
+                        error.raw_os_error().unwrap_or(0),
+                        format!("unable to get info for path/file '{path}'"),
+                    )
+                })?
+                .len();
+
+            if segment_size == 0 {
+                return Err(Error::throw(
+                    error_type("format"),
+                    format!("size of WAL segment '{wal_segment}' is 0"),
+                ));
+            }
+
+            let mut data = data.borrow_mut();
+            let batch_max = cfg_option_uint64(ConfigOption::ArchivePushBatchSize) / segment_size;
+            if batch_max < data.batch_max as u64 {
+                data.batch_max = if batch_max == 0 {
+                    1
+                } else {
+                    batch_max as usize
+                };
+            }
+        }
+    }
+
+    {
+        let data = data.borrow();
+        let first = &data.wal_file_list[0];
+        let last = &data.wal_file_list[data.batch_max - 1];
+        log_info(
+            "command/archive/push/push",
+            "cmdArchivePushAsync",
+            &format!(
+                "push {} WAL file(s) to archive: {first}{}",
+                data.batch_max,
+                if data.batch_max == 1 {
+                    String::new()
+                } else {
+                    format!("...{last}")
+                }
+            ),
+        )?;
+    }
+
+    if drop {
+        // Drop files if queue max has been exceeded.
+        let wal_file_list = data.borrow().wal_file_list.clone();
+        for wal_file in &wal_file_list {
+            let warning = archive_push_drop_warning(
+                wal_file,
+                cfg_option_uint64(ConfigOption::ArchivePushQueueMax),
+            );
+            archive_async_status_ok_write(ArchiveMode::Push, wal_file, Some(&warning))?;
+            log_warn("command/archive/push/push", "cmdArchivePushAsync", &warning)?;
+        }
+
+        return Ok(());
+    }
+
+    // Check archive info for each repo. Repos that fail the check are not in the repo list.
+    {
+        let mut data = data.borrow_mut();
+        data.archive_info = archive_push_check(true)?;
+        data.repo_removed = !data.archive_info.error_list.is_empty();
+    }
+
+    // Process a batch, repeating when a repo was removed after the last job in the batch.
+    loop {
+        data.borrow_mut().batch_total = 0;
+
+        let provider = ArchivePushAsyncProvider {
+            data: Rc::clone(&data),
+        };
+        let mut parallel = protocol_parallel_new(
+            cfg_option_uint64(ConfigOption::ProtocolTimeout) / 2,
+            Box::new(provider),
+        );
+
+        for process_idx in 1..=cfg_option_uint(ConfigOption::ProcessMax) {
+            let client = protocol_local_get(ProtocolStorageType::Repo, 0, process_idx)?;
+            protocol_parallel_client_add(&mut parallel, &client)?;
+        }
+
+        loop {
+            let completed = protocol_parallel_process(&mut parallel)?;
+
+            // A skip that threw in the callback aborts the batch before any result is processed,
+            // matching the upstream throw out of `protocolParallelProcess`.
+            if let Some(error) = data.borrow_mut().skip_error.take() {
+                return Err(error);
+            }
+
+            for _ in 0..completed {
+                protocol_keep_alive();
+
+                let job = protocol_parallel_result(&mut parallel)
+                    .expect("a completed job must be returned");
+                let process_id = job.process_id();
+                let wal_file = var_str(job.key()).log_text();
+                let mut error_code = job.error_code();
+                let mut error_message = job.error_message().unwrap_or_default().to_string();
+
+                if error_code == 0 {
+                    let mut pack = job.result();
+                    let (file_warn_list, file_error) = {
+                        let pack = pack.as_mut().expect("a successful job has a result pack");
+                        let file_warn_list = read_str_lst(pack)?.unwrap_or_default();
+                        let file_error = pack
+                            .read_str(IdParam::Default)?
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                        (file_warn_list, file_error)
+                    };
+
+                    if file_error.is_none() {
+                        // Output file warnings and log success.
+                        for warning in &file_warn_list {
+                            log_warn_pid(process_id, warning)?;
+                        }
+                        log_detail_pid(
+                            process_id,
+                            &format!("pushed WAL file '{wal_file}' to the archive"),
+                        )?;
+
+                        let warning = if file_warn_list.is_empty() {
+                            None
+                        } else {
+                            Some(file_warn_list.join("\n"))
+                        };
+                        archive_async_status_ok_write(
+                            ArchiveMode::Push,
+                            &wal_file,
+                            warning.as_deref(),
+                        )?;
+                    } else {
+                        // One or more repos errored; remove them and record the error.
+                        {
+                            let mut data = data.borrow_mut();
+                            let pack = pack.as_mut().expect("job result pack");
+                            archive_push_async_repo_remove(&mut data, pack, &wal_file)?;
+
+                            if data.archive_info.repo_list.is_empty() {
+                                data.error_found = true;
+                            }
+                        }
+
+                        error_code = error_type_code(error_type("command"));
+                        error_message = file_error.unwrap_or_default();
+                    }
+                } else {
+                    data.borrow_mut().error_found = true;
+                }
+
+                if error_code != 0 {
+                    log_warn_pid(
+                        process_id,
+                        &format!(
+                            "could not push WAL file '{wal_file}' to the archive (will be retried): \
+                             [{error_code}] {error_message}"
+                        ),
+                    )?;
+                    archive_async_status_error_write(
+                        ArchiveMode::Push,
+                        Some(&wal_file),
+                        error_code,
+                        &error_message,
+                    )?;
+                }
+            }
+
+            if protocol_parallel_done(&mut parallel) {
+                break;
+            }
+        }
+
+        let (repo_removed, error_found, wal_file_idx, total) = {
+            let data = data.borrow();
+            (
+                data.repo_removed,
+                data.error_found,
+                data.wal_file_idx,
+                data.wal_file_list.len(),
+            )
+        };
+
+        if !(repo_removed && !error_found && wal_file_idx < total) {
+            break;
+        }
+    }
+
+    if data.borrow().error_found {
+        log_warn(
+            "command/archive/push/push",
+            "cmdArchivePushAsync",
+            "stopped archive-push after an error, remaining WAL will be processed on the next run",
+        )?;
+    }
+
+    Ok(())
+}
+
+/// `compress-level` for the async worker, falling back to the type default when unset.
+fn compress_level() -> i32 {
+    if cfg_option_test(ConfigOption::CompressLevel) {
+        cfg_option_int(ConfigOption::CompressLevel)
+    } else {
+        compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType)).level_default()
+    }
+}
+
+// ── command/lock.c ──────────────────────────────────────────────────────────
 /// Per-lock primitive used by [`cmd_lock_acquire`].
 ///
 /// The real backend lives in `crate-common` (not ported yet); this seam keeps the acquire loop
@@ -1142,6 +2654,33 @@ mod tests {
     fn checksum_missing_file_is_a_file_open_error() {
         let error = archive_push_file_checksum("/no/such/wal/segment").expect_err("must fail");
         assert_eq!(error.name(), "file-open");
+    }
+
+    #[test]
+    fn size_format_matches_str_size_format() {
+        // Vectors from upstream test/src/module/common/type/stringTest.c:361-370. The suffix is
+        // capped at GB, so a huge value stays in GB rather than rolling up to TB.
+        assert_eq!(size_format(0), "0B");
+        assert_eq!(size_format(1023), "1023B");
+        assert_eq!(size_format(1024), "1KB");
+        assert_eq!(size_format(2200), "2.1KB");
+        assert_eq!(size_format(1048576), "1MB");
+        assert_eq!(size_format(20162900), "19.2MB");
+        assert_eq!(size_format(1073741824), "1GB");
+        assert_eq!(size_format(1073741824 + 107374183), "1.1GB");
+        assert_eq!(size_format(u64::MAX / 10), "1717986918.3GB");
+        assert_eq!(size_format(u64::MAX), "17179869183GB");
+    }
+
+    #[test]
+    fn wal_timeline_history_matches_only_the_history_regexp() {
+        assert!(wal_timeline_history_matches("00000002.history"));
+        assert!(wal_timeline_history_matches("000000FF.history"));
+        // `.` matches any single byte in position 8.
+        assert!(wal_timeline_history_matches("00000002Xhistory"));
+        assert!(!wal_timeline_history_matches("00000002.histor"));
+        assert!(!wal_timeline_history_matches("0000000G.history"));
+        assert!(!wal_timeline_history_matches("00000002.history.bak"));
     }
 
     #[test]
