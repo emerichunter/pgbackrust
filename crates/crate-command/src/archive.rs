@@ -41,14 +41,18 @@ use crate_crypto::hash::HASH_TYPE_SHA1;
 use crate_crypto::hash::hash_one;
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type, error_type_code, throw_code};
-use crate_format::cipher_block_format::cipher_block_format_filter_group_write_add;
+use crate_format::cipher_block_format::{
+    cipher_block_format_filter_group_write_add, cipher_block_format_new,
+};
+use crate_format::cipher_spec_map::CipherSpecMap;
 use crate_info::info::info_cipher_spec_from_map;
 use crate_info::info_archive::info_archive_load_file;
+use crate_info::info_pg::{info_pg_archive_id, pg_version_to_str};
 use crate_io::compress::CompressType;
 use crate_io::filter_group::FilterGroup;
 use crate_log::{log_info, log_warn};
 use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
-use crate_postgres::control::pg_control_from_file;
+use crate_postgres::control::{PgControl, pg_control_buffer_from_file, pg_control_from_file};
 use crate_postgres::wal::pg_wal_from_file;
 use crate_protocol::{
     ProtocolParallelJob, ProtocolParallelJobProvider, ProtocolStorageType, pack_new,
@@ -59,6 +63,7 @@ use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
     MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
 };
+use crate_storage::write::STORAGE_FILE_TEMP_EXT;
 use crate_types::variant::{var_new_str_z, var_str};
 use crate_types::{EncodingType, encode_to_str};
 
@@ -2619,6 +2624,909 @@ pub fn cmd_lock_acquire(
     }
 
     Ok(result)
+}
+
+// ── archive/get/get.c ───────────────────────────────────────────────────────
+
+/// `FOUND_IN_ARCHIVE_MSG` (`archive/get/get.c:36`).
+pub const FOUND_IN_ARCHIVE_MSG: &str = "found {} in the archive";
+
+/// `FOUND_IN_REPO_ARCHIVE_MSG` (`archive/get/get.c:37`).
+pub const FOUND_IN_REPO_ARCHIVE_MSG: &str = "found {} in the {}: {} archive";
+
+/// `UNABLE_TO_FIND_IN_ARCHIVE_MSG` (`archive/get/get.c:38`).
+pub const UNABLE_TO_FIND_IN_ARCHIVE_MSG: &str = "unable to find {} in the archive";
+
+/// `REPO_INVALID_OR_ERR_MSG` (`archive/get/get.c:40`).
+pub const REPO_INVALID_OR_ERR_MSG: &str = "some repositories were invalid or encountered errors";
+
+/// `PG_CONTROL_CHECKPOINT_INVALID` (`postgres/interface.h`).
+const PG_CONTROL_CHECKPOINT_INVALID: u64 = 0xDEAD;
+
+/// `PG_FILE_BACKUPLABEL` (`postgres/interface.h`).
+const PG_FILE_BACKUPLABEL: &str = "backup_label";
+
+/// A file in the repository to get (`ArchiveGetFile`, `get/file.h:16-22`).
+#[derive(Clone, Debug)]
+pub struct ArchiveGetFile {
+    /// File in the repo (with path, checksum, ext, etc.).
+    pub file: String,
+    /// Repository index.
+    pub repo_idx: u32,
+    /// Repository archive id.
+    pub archive_id: String,
+    /// Repository archive cipher keys.
+    pub cipher_spec_archive: CipherSpecMap,
+}
+
+/// Result of [`archive_get_file`] (`ArchiveGetFileResult`, `get/file.h:24-28`).
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveGetFileResult {
+    /// Index of the file from the actual list that was retrieved.
+    pub actual_idx: u32,
+    /// Warnings from a successful operation.
+    pub warn_list: Vec<String>,
+}
+
+/// A requested archive file mapped to the actual files found (`ArchiveFileMap`, `get.c:45-50`).
+#[derive(Clone, Debug)]
+pub struct ArchiveFileMap {
+    /// Archive file requested by archive_command.
+    pub request: String,
+    /// Actual files in various repos/archiveIds.
+    pub actual_list: Vec<ArchiveGetFile>,
+    /// Warnings that need to be reported by the async process.
+    pub warn_list: Vec<String>,
+}
+
+/// Result of [`archive_get_check`] (`ArchiveGetCheckResult`, `get.c:52-61`).
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveGetCheckResult {
+    /// List of mapped archive files, i.e. found in the repo.
+    pub archive_file_map_list: Vec<ArchiveFileMap>,
+    /// Global error type name if there was an error.
+    pub error_type: Option<String>,
+    /// Error file if there was an error.
+    pub error_file: Option<String>,
+    /// Error message if there was an error.
+    pub error_message: String,
+    /// Warnings that need to be reported by the async process.
+    pub warn_list: Vec<String>,
+}
+
+/// Cached path within an archiveId (`ArchiveGetFindCachePath`, `get.c:82-86`).
+struct ArchiveGetFindCachePath {
+    path: String,
+    file_list: Vec<String>,
+}
+
+/// Cached archiveId (`ArchiveGetFindCacheArchive`, `get.c:88-92`).
+struct ArchiveGetFindCacheArchive {
+    archive_id: String,
+    path_list: Vec<ArchiveGetFindCachePath>,
+}
+
+/// Cached repo (`ArchiveGetFindCacheRepo`, `get.c:94-100`).
+struct ArchiveGetFindCacheRepo {
+    repo_idx: u32,
+    cipher_spec_archive: CipherSpecMap,
+    archive_list: Vec<ArchiveGetFindCacheArchive>,
+    warn_list: Vec<String>,
+}
+
+/// Add an error to an error list and warn if the error is not already in the list
+/// (`archiveGetErrorAdd()`, `get.c:64-79`).
+fn archive_get_error_add(
+    warn_list: &mut Vec<String>,
+    log: bool,
+    repo_idx: u32,
+    error_type_name: &str,
+    message: &str,
+) -> Result<()> {
+    let warn = format!("{}: [{}] {}", repo_name(repo_idx), error_type_name, message);
+
+    if !warn_list.contains(&warn) {
+        if log {
+            log_warn("command/archive/get/get", "archiveGetErrorAdd", &warn)?;
+        }
+        warn_list.push(warn);
+    }
+
+    Ok(())
+}
+
+/// The base name of a path, mirroring `strBaseZ()` (`common/type/string.c:341-355`).
+fn base_name(path: &str) -> String {
+    match path.rfind('/') {
+        Some(idx) => path[idx + 1..].to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// The compression type a file name implies, mirroring `compressTypeFromName()`
+/// (`common/compress/helper.c:156-174`).
+fn compress_type_from_name(name: &str) -> CompressType {
+    if name.ends_with(".gz") {
+        CompressType::Gz
+    } else if name.ends_with(".bz2") {
+        CompressType::Bz2
+    } else if name.ends_with(".lz4") {
+        CompressType::Lz4
+    } else if name.ends_with(".zst") {
+        CompressType::Zst
+    } else {
+        CompressType::None
+    }
+}
+
+/// Read `pg_control` from a PostgreSQL data directory, mapping the parse error to upstream's type.
+fn pg_control_from_pg_path(pg_path: &str) -> Result<PgControl> {
+    let storage = PosixStorage::new(pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+    let version_force = cfg_option_str_null(ConfigOption::PgVersionForce);
+
+    let buffer = pg_control_buffer_from_file(&storage, version_force.as_deref())?;
+
+    PgControl::from_bytes(&buffer[..512]).map_err(|message| {
+        if message.starts_with("unexpected control version") {
+            Error::throw(error_type("version-not-supported"), message)
+        } else if message.contains("checksum") {
+            Error::throw(error_type("checksum"), message)
+        } else {
+            Error::throw(error_type("format"), message)
+        }
+    })
+}
+
+/// List a directory that must exist (`storageListP()` with `errorOnMissing = true`).
+///
+/// # Errors
+/// `path-missing` when the directory does not exist, and `path-open` on any other listing failure.
+fn list_dir_names_required(dir: &str) -> Result<Vec<String>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            Ok(names)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Error::throw(
+            error_type("path-missing"),
+            format!("unable to list file info for missing path '{dir}'"),
+        )),
+        Err(error) => Err(Error::throw_sys(
+            error_type("path-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to list file info for path '{dir}'"),
+        )),
+    }
+}
+
+/// Find a single archive file in one repository (`archiveGetFind()` body, `get.c:143-253`).
+///
+/// # Errors
+/// Any storage error from listing the segment directory or testing a file's existence.
+fn archive_get_find_repo(
+    archive_file_request: &str,
+    is_segment: bool,
+    path: &str,
+    single: bool,
+    cache_repo: &mut ArchiveGetFindCacheRepo,
+    match_list: &mut Vec<ArchiveGetFile>,
+) -> Result<()> {
+    let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, cache_repo.repo_idx as usize);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+
+    for cache_archive in cache_repo.archive_list.iter_mut() {
+        let archive_id = cache_archive.archive_id.clone();
+
+        if is_segment {
+            let dir = format!("{repo_root}/archive/{stanza}/{archive_id}/{path}");
+            let all_files = list_dir_names(&dir)?;
+
+            let segment_list: Vec<String> = if single {
+                all_files
+                    .into_iter()
+                    .filter(|file| wal_segment_file_matches(file, archive_file_request))
+                    .collect()
+            } else {
+                let file_list = match cache_archive
+                    .path_list
+                    .iter()
+                    .find(|entry| entry.path == path)
+                {
+                    Some(entry) => entry.file_list.clone(),
+                    None => {
+                        cache_archive.path_list.push(ArchiveGetFindCachePath {
+                            path: path.to_string(),
+                            file_list: all_files.clone(),
+                        });
+                        all_files
+                    }
+                };
+
+                file_list
+                    .into_iter()
+                    .filter(|file| wal_segment_file_matches(file, archive_file_request))
+                    .collect()
+            };
+
+            for segment in segment_list {
+                match_list.push(ArchiveGetFile {
+                    file: format!("{archive_id}/{path}/{segment}"),
+                    repo_idx: cache_repo.repo_idx,
+                    archive_id: archive_id.clone(),
+                    cipher_spec_archive: cache_repo.cipher_spec_archive.clone(),
+                });
+            }
+        } else {
+            let file_path =
+                format!("{repo_root}/archive/{stanza}/{archive_id}/{archive_file_request}");
+            if Path::new(&file_path).exists() {
+                match_list.push(ArchiveGetFile {
+                    file: format!("{archive_id}/{archive_file_request}"),
+                    repo_idx: cache_repo.repo_idx,
+                    archive_id: archive_id.clone(),
+                    cipher_spec_archive: cache_repo.cipher_spec_archive.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Find a single archive file in the repository (`archiveGetFind()`, `get.c:102-359`).
+///
+/// # Errors
+/// Only for errors that cannot be attributed to a repository: the log write of a warning.
+fn archive_get_find(
+    archive_file_request: &str,
+    get_check_result: &mut ArchiveGetCheckResult,
+    cache_repo_list: &mut [ArchiveGetFindCacheRepo],
+    warn_list: &[String],
+    single: bool,
+) -> Result<bool> {
+    let is_segment = wal_is_segment(archive_file_request);
+    let path = if is_segment {
+        archive_file_request[..16].to_string()
+    } else {
+        String::new()
+    };
+
+    let mut match_list: Vec<ArchiveGetFile> = Vec::new();
+    let mut file_warn_list: Vec<String> = warn_list.to_vec();
+    let mut repo_error_total = 0usize;
+
+    for cache_repo in cache_repo_list.iter_mut() {
+        if let Err(error) = archive_get_find_repo(
+            archive_file_request,
+            is_segment,
+            &path,
+            single,
+            cache_repo,
+            &mut match_list,
+        ) {
+            repo_error_total += 1;
+            let repo_idx = cache_repo.repo_idx;
+            archive_get_error_add(
+                &mut cache_repo.warn_list,
+                true,
+                repo_idx,
+                error.name(),
+                error.message(),
+            )?;
+            archive_get_error_add(
+                &mut file_warn_list,
+                false,
+                repo_idx,
+                error.name(),
+                error.message(),
+            )?;
+        }
+    }
+
+    assert!(repo_error_total <= cache_repo_list.len());
+
+    if repo_error_total == cache_repo_list.len() {
+        assert!(!file_warn_list.is_empty());
+
+        get_check_result.error_type = Some("repo-invalid".to_string());
+        get_check_result.error_file = Some(archive_file_request.to_string());
+        get_check_result.error_message = UNABLE_TO_FIND_VALID_REPO_MSG.to_string();
+        get_check_result.warn_list = file_warn_list;
+    } else if !match_list.is_empty() {
+        let mut error = false;
+
+        if is_segment && match_list.len() > 1 {
+            // Count the number of unique hashes. Upstream extracts `strSubN(file, 25, 40)`; the
+            // offset is reproduced as-is because it is the specification, even though the file
+            // also carries the archive id before the segment.
+            let mut hash_list: Vec<String> = Vec::new();
+            for file in &match_list {
+                let hash = file.file.get(25..65).unwrap_or("").to_string();
+                if !hash_list.contains(&hash) {
+                    hash_list.push(hash);
+                }
+            }
+
+            if hash_list.len() > 1 {
+                let mut repo_key_last = 0usize;
+                let mut message = String::new();
+                let mut first = true;
+
+                match_list.sort_by(|a, b| a.file.cmp(&b.file));
+
+                for file in &match_list {
+                    let repo_key = cfg_option_group_idx_to_key(
+                        ConfigOptionGroup::Repo,
+                        file.repo_idx as usize,
+                    );
+
+                    if repo_key != repo_key_last {
+                        message.push_str(&format!("\n{}:", repo_name(file.repo_idx)));
+                        repo_key_last = repo_key;
+                        first = true;
+                    }
+
+                    if first {
+                        first = false;
+                    } else {
+                        message.push(',');
+                    }
+
+                    message.push_str(&format!(" {}", file.file));
+                }
+
+                get_check_result.error_type = Some("archive-duplicate".to_string());
+                get_check_result.error_file = Some(archive_file_request.to_string());
+                get_check_result.error_message = format!(
+                    "duplicates found for WAL segment {}:{}\n\
+                     HINT: are multiple primaries archiving to this stanza?",
+                    archive_file_request, message
+                );
+                get_check_result.warn_list = file_warn_list.clone();
+
+                error = true;
+            }
+        }
+
+        if !error {
+            get_check_result.archive_file_map_list.push(ArchiveFileMap {
+                request: archive_file_request.to_string(),
+                actual_list: match_list,
+                warn_list: file_warn_list,
+            });
+
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// Check for a list of archive files in the repository (`archiveGetCheck()`, `get.c:361-525`).
+///
+/// # Errors
+/// `format` when the restored `pg_control` is invalid without `backup_label`, and the
+/// `pg_control` read/parse errors.
+fn archive_get_check(archive_request_list: &[String]) -> Result<ArchiveGetCheckResult> {
+    assert!(!archive_request_list.is_empty());
+
+    let mut result = ArchiveGetCheckResult::default();
+    let mut warn_list: Vec<String> = Vec::new();
+
+    let pg_path = cfg_option_str(ConfigOption::PgPath);
+    let control = pg_control_from_pg_path(&pg_path)?;
+
+    if control.checkpoint == PG_CONTROL_CHECKPOINT_INVALID
+        && !Path::new(&format!("{pg_path}/{PG_FILE_BACKUPLABEL}")).exists()
+    {
+        return Err(Error::throw(
+            error_type("format"),
+            "pg_control from backup is not valid without backup_label\n\
+             HINT: was the backup_label file removed?",
+        ));
+    }
+
+    let mut cache_repo_list: Vec<ArchiveGetFindCacheRepo> = Vec::new();
+
+    for repo_idx in 0..cfg_option_group_idx_total(ConfigOptionGroup::Repo) {
+        let repo_idx = repo_idx as u32;
+
+        // If a repo was specified then skip all other repos.
+        if cfg_option_test(ConfigOption::Repo)
+            && cfg_option_uint(ConfigOption::Repo)
+                != cfg_option_group_idx_to_key(ConfigOptionGroup::Repo, repo_idx as usize) as u32
+        {
+            continue;
+        }
+
+        let outcome: Result<ArchiveGetFindCacheRepo> = (|| {
+            let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx as usize);
+            let stanza = cfg_option_str(ConfigOption::Stanza);
+            let info_path = format!("{repo_root}/archive/{stanza}/archive.info");
+
+            let repo_cipher = repo_cipher_spec(repo_idx as usize);
+            let cipher_pass = if repo_cipher.cipher_type() == CIPHER_TYPE_NONE {
+                None
+            } else {
+                Some(repo_cipher.pass())
+            };
+            let info = info_archive_load_file(&info_path, cipher_pass)?;
+
+            let mut cache_repo = ArchiveGetFindCacheRepo {
+                repo_idx,
+                cipher_spec_archive: info.cipher_spec_map.clone(),
+                archive_list: Vec::new(),
+                warn_list: Vec::new(),
+            };
+
+            let mut archive_path_list: Option<Vec<String>> = None;
+
+            for pg_idx in 0..info.data_total() {
+                let pg_data = info.data(pg_idx as u32);
+
+                // Only use the archive id if it matches the current cluster.
+                if pg_data.system_id == control.system_id && pg_data.version == control.version {
+                    let archive_id = info_pg_archive_id(pg_data).log_text();
+                    let mut found = true;
+
+                    // If the archiveId is in the past make sure the path exists.
+                    if pg_idx != 0 {
+                        if archive_path_list.is_none() {
+                            archive_path_list =
+                                Some(list_dir_names(&format!("{repo_root}/archive/{stanza}"))?);
+                        }
+                        if !archive_path_list
+                            .as_ref()
+                            .is_some_and(|list| list.contains(&archive_id))
+                        {
+                            found = false;
+                        }
+                    }
+
+                    if found {
+                        cache_repo.archive_list.push(ArchiveGetFindCacheArchive {
+                            archive_id,
+                            path_list: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            if cache_repo.archive_list.is_empty() {
+                archive_get_error_add(
+                    &mut warn_list,
+                    true,
+                    repo_idx,
+                    "archive-mismatch",
+                    &format!(
+                        "unable to retrieve the archive id for database version '{}' and system-id '{}'",
+                        pg_version_to_str(control.version).log_text(),
+                        control.system_id
+                    ),
+                )?;
+            }
+
+            Ok(cache_repo)
+        })();
+
+        match outcome {
+            Ok(cache_repo) => {
+                if !cache_repo.archive_list.is_empty() {
+                    cache_repo_list.push(cache_repo);
+                }
+            }
+            Err(error) => {
+                archive_get_error_add(
+                    &mut warn_list,
+                    true,
+                    repo_idx,
+                    error.name(),
+                    error.message(),
+                )?;
+            }
+        }
+    }
+
+    if cache_repo_list.is_empty() {
+        assert!(!warn_list.is_empty());
+
+        result.error_type = Some("repo-invalid".to_string());
+        result.error_message = UNABLE_TO_FIND_VALID_REPO_MSG.to_string();
+        result.warn_list = warn_list;
+    } else {
+        result.warn_list = warn_list.clone();
+
+        for request in archive_request_list {
+            if !archive_get_find(
+                request,
+                &mut result,
+                &mut cache_repo_list,
+                &warn_list,
+                archive_request_list.len() == 1,
+            )? {
+                break;
+            }
+        }
+
+        result
+            .archive_file_map_list
+            .sort_by(|a, b| a.request.cmp(&b.request));
+    }
+
+    Ok(result)
+}
+
+/// Build a list of WAL segments based on a beginning WAL and number of WAL in the range
+/// (`walSegmentRange()`, `archive/common.c:391-421`).
+///
+/// # Panics
+/// When `range` is zero or a segment is not exactly 24 characters.
+#[must_use]
+pub fn wal_segment_range(
+    wal_segment_begin: &str,
+    wal_segment_size: u32,
+    range: u32,
+) -> Vec<String> {
+    assert!(range > 0, "assertion 'range > 0' failed");
+
+    let mut result = vec![wal_segment_begin.to_string()];
+    let mut current = wal_segment_begin.to_string();
+
+    for _ in 0..range.saturating_sub(1) {
+        let next = wal_segment_next(&current, wal_segment_size);
+        result.push(next.clone());
+        current = next;
+    }
+
+    result
+}
+
+/// Clean the queue and prepare a list of WAL segments that the async process should get
+/// (`queueNeed()`, `get.c:530-601`).
+///
+/// # Errors
+/// `path-missing` when the spool in directory does not exist, and storage errors from listing or
+/// removing queue files.
+pub fn queue_need(
+    wal_segment: &str,
+    found: bool,
+    queue_size: u64,
+    wal_segment_size: u64,
+) -> Result<Vec<String>> {
+    let wal_segment_first = if found {
+        wal_segment_next(wal_segment, wal_segment_size as u32)
+    } else {
+        wal_segment.to_string()
+    };
+
+    // The queue total must be at least 2 or it doesn't make sense to have async turned on at all.
+    let mut wal_segment_queue_total = (queue_size / wal_segment_size) as u32;
+    if wal_segment_queue_total < 2 {
+        wal_segment_queue_total = 2;
+    }
+
+    let mut ideal_queue = wal_segment_range(
+        &wal_segment_first,
+        wal_segment_size as u32,
+        wal_segment_queue_total,
+    );
+    ideal_queue.sort();
+
+    let queue = archive_async_spool_queue(ArchiveMode::Get);
+    let mut actual_queue = list_dir_names_required(&queue)?;
+    actual_queue.sort();
+
+    let mut keep_queue: Vec<String> = Vec::new();
+
+    for file in &actual_queue {
+        if ideal_queue.contains(file) {
+            keep_queue.push(file.clone());
+        } else if !file.ends_with(STATUS_EXT_OK)
+            || !actual_queue
+                .iter()
+                .any(|entry| entry.as_str() == &file[..file.len() - STATUS_EXT_OK.len()])
+        {
+            let path = format!("{queue}/{file}");
+            std::fs::remove_file(&path).map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-remove"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to remove file '{path}'"),
+                )
+            })?;
+        }
+    }
+
+    keep_queue.sort();
+
+    let mut result = Vec::new();
+    for segment in &ideal_queue {
+        if !keep_queue.contains(segment) {
+            result.push(segment.clone());
+        }
+    }
+
+    Ok(result)
+}
+
+/// Run one filter over `input`, collecting every byte it produces.
+///
+/// `output_capacity` must be large enough to hold one call's output for filters that do not
+/// report pending data (the cipher format filter appends what fits and drops the rest), while
+/// filters that do report `input_same` (the decompressors) are drained in a loop.
+fn run_filter(
+    filter: &mut Box<dyn crate_io::filter::Filter>,
+    input: &[u8],
+    output_capacity: usize,
+) -> Vec<u8> {
+    let mut result: Vec<u8> = Vec::new();
+    let mut out = crate_types::Buffer::new(output_capacity);
+    filter.process_in_out(Some(&crate_types::Buffer::from_bytes(input)), &mut out);
+    result.extend_from_slice(out.bytes());
+
+    while filter.input_same() {
+        let mut more = crate_types::Buffer::new(output_capacity);
+        filter.process_in_out(None, &mut more);
+        if more.used() == 0 {
+            break;
+        }
+        result.extend_from_slice(more.bytes());
+    }
+
+    while !filter.done() {
+        let mut more = crate_types::Buffer::new(output_capacity);
+        filter.process_in_out(None, &mut more);
+        if more.used() == 0 {
+            break;
+        }
+        result.extend_from_slice(more.bytes());
+    }
+
+    result
+}
+
+/// Decrypt and decompress a stored repository file (`archiveGetFile()` filter setup, `file.c:62-78`).
+fn decrypt_decompress_repo_file(actual: &ArchiveGetFile, stored: &[u8]) -> Result<Vec<u8>> {
+    let mut data = stored.to_vec();
+
+    // Add decrypt filter to read the format header.
+    if !actual.cipher_spec_archive.is_empty() {
+        let mut filter = cipher_block_format_new(&actual.cipher_spec_archive, 0);
+        data = run_filter(&mut filter, &data, data.len().saturating_add(1024));
+    }
+
+    // If file is compressed then add the decompression filter.
+    let compress_type = compress_type_from_name(&actual.file);
+    if compress_type != CompressType::None {
+        let mut filter = compress_type.decompress_filter(false)?;
+        data = run_filter(&mut filter, &data, 64 * 1024);
+    }
+
+    Ok(data)
+}
+
+/// Write the plaintext to the destination with a temp-then-rename (`storageNewWriteP` +
+/// `storageCopyP`, `file.c:60-88`).
+///
+/// The destination write is atomic so a failed get never leaves a partial file under the final
+/// name; the temporary file is removed when the write fails.
+fn write_destination(storage: &PosixStorage, wal_destination: &str, data: &[u8]) -> Result<()> {
+    let mut opts = write_options_default();
+    opts.create_path = false;
+    opts.sync_file = false;
+    opts.sync_path = false;
+    opts.atomic = true;
+
+    let tmp = format!("{wal_destination}.{STORAGE_FILE_TEMP_EXT}");
+    let mut write = storage.new_write(wal_destination, &opts);
+
+    write.open()?;
+
+    if let Err(error) = write.write(data) {
+        drop(write);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    if let Err(error) = write.close() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+/// Copy one actual repository file to the destination (`archiveGetFile()` body, `file.c:56-89`).
+fn archive_get_file_copy(
+    storage: &PosixStorage,
+    actual: &ArchiveGetFile,
+    wal_destination: &str,
+) -> Result<()> {
+    let repo_root = cfg_option_idx_str(ConfigOption::RepoPath, actual.repo_idx as usize);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let source_path = format!("{repo_root}/archive/{stanza}/{}", actual.file);
+
+    let stored = std::fs::read(&source_path).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{source_path}' for read"),
+        )
+    })?;
+
+    let plain = decrypt_decompress_repo_file(actual, &stored)?;
+
+    write_destination(storage, wal_destination, &plain)
+}
+
+/// Copy a file from the archive to the specified destination (`archiveGetFile()`, `file.c:36-105`).
+///
+/// # Errors
+/// `file-read` when no file in `actual_list` could be copied.
+pub fn archive_get_file(
+    storage: &PosixStorage,
+    request: &str,
+    actual_list: &[ArchiveGetFile],
+    wal_destination: &str,
+) -> Result<ArchiveGetFileResult> {
+    assert!(!actual_list.is_empty());
+
+    let mut result = ArchiveGetFileResult::default();
+    let mut copied = false;
+
+    // Check all files in the actual list and return as soon as one is copied.
+    for (actual_idx, actual) in actual_list.iter().enumerate() {
+        match archive_get_file_copy(storage, actual, wal_destination) {
+            Ok(()) => {
+                result.actual_idx = actual_idx as u32;
+                copied = true;
+            }
+            Err(error) => {
+                result.warn_list.push(format!(
+                    "{}: {} [{}] {}",
+                    repo_name(actual.repo_idx),
+                    actual.file,
+                    error.name(),
+                    error.message()
+                ));
+            }
+        }
+
+        if copied {
+            break;
+        }
+    }
+
+    if !copied {
+        assert!(!result.warn_list.is_empty());
+        return Err(Error::throw(
+            error_type("file-read"),
+            format!(
+                "unable to get {}:\n{}",
+                request,
+                result.warn_list.join("\n")
+            ),
+        ));
+    }
+
+    Ok(result)
+}
+
+/// Get a single WAL segment synchronously (`archiveGetSingle()`, `get.c:607-664`).
+///
+/// Returns 0 if the segment was found and copied, else 1.
+///
+/// # Errors
+/// The global check error (e.g. `repo-invalid`) and any `archive_get_file` error.
+fn archive_get_single(wal_segment: &str, wal_destination: &str) -> Result<i32> {
+    let mut result = 1;
+
+    let archive_request_list = vec![wal_segment.to_string()];
+    let check_result = archive_get_check(&archive_request_list)?;
+
+    // If there was an error then throw it.
+    if let Some(error_type_name) = &check_result.error_type {
+        return Err(throw_code(
+            error_type_code(error_type(error_type_name)),
+            check_result.error_message.clone(),
+        ));
+    }
+
+    if !check_result.archive_file_map_list.is_empty() {
+        // There can only be one file mapping since only one file was requested.
+        assert_eq!(check_result.archive_file_map_list.len(), 1);
+        let file_map = &check_result.archive_file_map_list[0];
+
+        let storage = PosixStorage::new("/", MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true);
+        let file_result = archive_get_file(
+            &storage,
+            &file_map.request,
+            &file_map.actual_list,
+            wal_destination,
+        )?;
+
+        // Output file warnings.
+        for warn in &file_result.warn_list {
+            log_warn("command/archive/get/get", "archiveGetSingle", warn)?;
+        }
+
+        let file = &file_map.actual_list[file_result.actual_idx as usize];
+
+        log_info(
+            "command/archive/get/get",
+            "archiveGetSingle",
+            &format!(
+                "found {} in the {}: {} archive",
+                wal_segment,
+                repo_name(file.repo_idx),
+                file.archive_id
+            ),
+        )?;
+
+        result = 0;
+    } else {
+        log_info(
+            "command/archive/get/get",
+            "archiveGetSingle",
+            &format!("unable to find {wal_segment} in the archive"),
+        )?;
+    }
+
+    Ok(result)
+}
+
+/// Get a WAL segment from the archive (`cmdArchiveGet()`, `get.c:667-879`).
+///
+/// This is the synchronous entry point: the segment is always fetched in this process. The
+/// `--archive-async` branch (spool queue, `cmdArchiveGetAsync`, timeout) is delivered by the
+/// archive-async slice for this command.
+/// Returns 0 when the segment was found, 1 when it was not.
+///
+/// # Errors
+/// `param-required`/`param-invalid` for the argument count, the `wal_path` errors, and any
+/// `archive_get_single` error.
+pub fn cmd_archive_get() -> Result<i32> {
+    // PostgreSQL must be local.
+    pg_is_local_verify()?;
+
+    let command_param = cfg_command_param();
+
+    if command_param.len() != 2 {
+        if command_param.is_empty() {
+            return Err(Error::throw(
+                error_type("param-required"),
+                "WAL segment to get required",
+            ));
+        }
+
+        if command_param.len() == 1 {
+            return Err(Error::throw(
+                error_type("param-required"),
+                "path to copy WAL segment required",
+            ));
+        }
+
+        return Err(Error::throw(
+            error_type("param-invalid"),
+            "extra parameters found",
+        ));
+    }
+
+    // Get the segment name.
+    let wal_segment = base_name(&command_param[0]);
+
+    // Destination is wherever we were told to move the WAL segment.
+    let wal_destination = wal_path(
+        &command_param[1],
+        cfg_option_str_null(ConfigOption::PgPath).as_deref(),
+        &cfg_command_name(),
+    )?;
+
+    archive_get_single(&wal_segment, &wal_destination)
 }
 
 #[cfg(test)]
