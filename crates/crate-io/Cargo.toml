@@ -16,6 +16,7 @@ flate2 = { workspace = true }
 lzzzz = { workspace = true }
 zstd = { workspace = true }
 crate-types = { workspace = true }
+openssl = "0.10"
 # No external crates (AGENTS.md R8): std-only port. O_DIRECT is expressed as a documented
 # OpenFlags variant and rejected with an explicit error because std::fs cannot set it
 # without libc (approved gap, see src/io.rs).

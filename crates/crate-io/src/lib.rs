@@ -14,6 +14,7 @@
 //! | [`fd_write`] | `src/common/io/fdWrite.c` |
 //! | fd helpers | `src/common/io/fd.c` |
 //! | [`socket`] | `src/common/io/socket/address.c`, `client.c`, `server.c`, `session.c` |
+//! | [`tls`] | `src/common/io/tls/common.c`, `client.c`, `server.c`, `session.c` |
 //!
 //! # Scope and tracked gaps
 //!
@@ -72,6 +73,7 @@ pub mod io;
 pub mod limit_read;
 pub mod read;
 pub mod socket;
+pub mod tls;
 pub mod write;
 
 pub use crate_error::{Error, Result};

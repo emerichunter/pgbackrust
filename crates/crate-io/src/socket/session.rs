@@ -51,7 +51,7 @@ pub enum SocketStream {
 
 impl SocketStream {
     /// Duplicate the handle (a `dup(2)`), so read and write can each own the stream.
-    fn try_clone(&self) -> std::io::Result<Self> {
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             SocketStream::Tcp(stream) => stream.try_clone().map(SocketStream::Tcp),
             SocketStream::Unix(stream) => stream.try_clone().map(SocketStream::Unix),
@@ -176,12 +176,26 @@ pub trait IoSession {
     fn role(&self) -> IoSessionRole;
     /// Session file descriptor, `-1` after close (`ioSessionFd`).
     fn fd(&self) -> i32;
+    /// Is the session authenticated (`ioSessionAuthenticated`)? The exact meaning depends on the
+    /// driver; TLS sets it from the client/server certificate.
+    fn authenticated(&self) -> bool {
+        false
+    }
     /// Peer name, if the driver set one (`ioSessionPeerName`).
     fn peer_name(&self) -> Option<&str>;
     /// Read interface (`ioSessionIoReadP`).
     fn io_read(&mut self, ignore_unexpected_eof: bool) -> &mut dyn IoRead;
     /// Write interface (`ioSessionIoWrite`).
     fn io_write(&mut self) -> &mut dyn IoWrite;
+    /// Duplicate the connected byte stream, if the session is socket-backed.
+    ///
+    /// Upstream TLS binds the raw descriptor with `SSL_set_fd()` and reads/writes the socket
+    /// directly, so it needs a stream whose `read` returns available bytes. The buffered
+    /// [`IoRead`] interface fills its whole destination before returning, which would stall a TLS
+    /// record read; this accessor provides the raw stream instead. `None` for non-socket sessions.
+    fn try_clone_stream(&self) -> Option<SocketStream> {
+        None
+    }
     /// Close the session (`ioSessionClose`), idempotent.
     fn close(&mut self);
 }
@@ -193,6 +207,7 @@ pub struct SocketSession {
     port: u32,
     timeout: u64,
     fd: i32,
+    stream: SocketStream,
     read: Read<SocketDriver>,
     write: Write<SocketDriver>,
     peer_name: Option<String>,
@@ -243,6 +258,10 @@ impl IoSession for SocketSession {
         self.peer_name.as_deref()
     }
 
+    fn try_clone_stream(&self) -> Option<SocketStream> {
+        self.stream.try_clone().ok()
+    }
+
     fn io_read(&mut self, _ignore_unexpected_eof: bool) -> &mut dyn IoRead {
         &mut self.read
     }
@@ -283,12 +302,16 @@ pub fn sck_session_new(
     stream.option_set();
 
     let read_stream = stream.try_clone().map_err(socket_write_error)?;
+    let write_stream = stream.try_clone().map_err(socket_write_error)?;
 
     let read = Read::new_open(SocketDriver {
         stream: read_stream,
         eof: false,
     })?;
-    let write = Write::new_open(SocketDriver { stream, eof: false })?;
+    let write = Write::new_open(SocketDriver {
+        stream: write_stream,
+        eof: false,
+    })?;
 
     Ok(SocketSession {
         role,
@@ -296,6 +319,7 @@ pub fn sck_session_new(
         port,
         timeout,
         fd,
+        stream,
         read,
         write,
         peer_name: None,
