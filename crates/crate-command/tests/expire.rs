@@ -5,13 +5,17 @@
 //! info file and the filesystem. The command is then driven through the real config loader.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate_command::expire::cmd_expire;
+use crate_command::expire::{cmd_expire, expire_backup_cipher};
 use crate_config::load::cfg_load;
-use crate_crypto::spec::CipherSpec;
+use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
+use crate_format::cipher_spec_map::cipher_spec_map_add;
+use crate_info::info_archive::{InfoArchive, info_archive_load_file, info_archive_save_file};
 use crate_info::info_backup::{
     BackupType, InfoBackup, InfoBackupData, info_backup_load_file, info_backup_save_file,
 };
+use crate_log::LogLevel;
 use crate_types::String as PgString;
 
 const STANZA: &str = "test";
@@ -78,6 +82,9 @@ fn backup_data(
 }
 
 /// Write `backup.info` (and its `.copy`) and create a directory with a manifest for every backup.
+///
+/// An `archive.info` at the same format and with the same database history is written too, because
+/// `expire` cross-checks the two info files (`checkStanzaInfoFormat`).
 fn build_repo(root: &Path, backups: &[InfoBackupData]) -> PathBuf {
     let repo = root.join("repo");
     let dir = backup_dir(&repo);
@@ -100,7 +107,21 @@ fn build_repo(root: &Path, backups: &[InfoBackupData]) -> PathBuf {
         std::fs::write(backup_path.join("backup.manifest"), b"").expect("write manifest");
     }
 
+    let archive_dir = archive_dir(&repo);
+    std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+    let archive = InfoArchive::new(PG_VERSION, PG_SYSTEM_ID, 5, None);
+    info_archive_save_file(
+        &archive,
+        archive_dir.join("archive.info").to_str().unwrap(),
+        &CipherSpec::none(),
+    )
+    .expect("write archive.info");
+
     repo
+}
+
+fn archive_dir(repo: &Path) -> PathBuf {
+    repo.join("archive").join(STANZA)
 }
 
 fn load_expire_config(repo: &Path, log: &Path, extra: &[&str]) {
@@ -368,5 +389,684 @@ fn an_invalid_set_label_is_rejected() {
     assert_eq!(
         error.message(),
         "'not-a-label' is not a valid backup label format"
+    );
+}
+
+// ── Archive retention ────────────────────────────────────────────────────────────────────────────
+
+/// Create `<repo>/archive/<stanza>/<archive_id>/<major>/<segment>` for segment suffixes 1..=count.
+fn archive_generate(repo: &Path, archive_id: &str, major: &str, count: u32) {
+    let dir = archive_dir(repo).join(archive_id).join(major);
+    std::fs::create_dir_all(&dir).expect("create archive major path");
+    for idx in 1..=count {
+        let segment = format!("{major}{idx:08X}");
+        std::fs::write(dir.join(segment), b"").expect("write segment");
+    }
+}
+
+/// The segment file names under `<archive_id>/<major>`, sorted ascending.
+fn archive_segments(repo: &Path, archive_id: &str, major: &str) -> Vec<std::string::String> {
+    let dir = archive_dir(repo).join(archive_id).join(major);
+    let mut names: Vec<std::string::String> = std::fs::read_dir(dir)
+        .map(|iter| {
+            iter.flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `backup_data` with the archive start/stop fields set.
+fn backup_data_archive(
+    label: &str,
+    pg_id: u32,
+    ts_start: i64,
+    ts_stop: i64,
+    archive_start: &str,
+    archive_stop: &str,
+) -> InfoBackupData {
+    let mut backup = backup_data(label, BackupType::Full, None, pg_id, ts_start, ts_stop);
+    backup.backup_archive_start = Some(PgString::from_bytes(archive_start.as_bytes()));
+    backup.backup_archive_stop = Some(PgString::from_bytes(archive_stop.as_bytes()));
+    backup
+}
+
+#[test]
+fn archive_retention_by_count_keeps_wal_a_retained_backup_references() {
+    let _guard = config_lock();
+    let root = temp_root("archive-count");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let f3 = "20240103-000000F";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data_archive(
+                f1,
+                1,
+                1_700_000_000,
+                1_700_000_100,
+                "000000010000000000000002",
+                "000000010000000000000002",
+            ),
+            backup_data_archive(
+                f2,
+                1,
+                1_700_100_000,
+                1_700_100_100,
+                "000000010000000000000004",
+                "000000010000000000000005",
+            ),
+            backup_data_archive(
+                f3,
+                1,
+                1_700_200_000,
+                1_700_200_100,
+                "000000010000000000000007",
+                "000000010000000000000007",
+            ),
+        ],
+    );
+    archive_generate(&repo, "16-1", "0000000100000000", 10);
+
+    load_expire_config(
+        &repo,
+        &log,
+        &["--repo1-retention-full=3", "--repo1-retention-archive=2"],
+    );
+    cmd_expire().expect("expire");
+
+    // The archive id is kept because a retained backup (F2) references it, and the segments needed
+    // to make F1/F2 consistent are kept while the unreferenced segments are removed.
+    assert!(
+        archive_dir(&repo).join("16-1").is_dir(),
+        "the archive id referenced by a retained backup must survive"
+    );
+    assert_eq!(
+        archive_segments(&repo, "16-1", "0000000100000000"),
+        vec![
+            "000000010000000000000002",
+            "000000010000000000000004",
+            "000000010000000000000005",
+            "000000010000000000000006",
+            "000000010000000000000007",
+            "000000010000000000000008",
+            "000000010000000000000009",
+            "00000001000000000000000A",
+        ],
+        "segments 0001 and 0003 are unreferenced; 0002 is F1's start/stop and 0004+ is F2's"
+    );
+
+    // archive.info still parses and still lists its history.
+    let archive = info_archive_load_file(
+        archive_dir(&repo).join("archive.info").to_str().unwrap(),
+        None,
+    )
+    .expect("archive.info must still parse");
+    assert_eq!(archive.data_total(), 1);
+}
+
+#[test]
+fn archive_retention_by_time_removes_wal_before_the_retained_backup() {
+    let _guard = config_lock();
+    let root = temp_root("archive-time");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_secs() as i64;
+    let old = now - 40 * 86_400;
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let f3 = "20240103-000000F";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data_archive(
+                f1,
+                1,
+                old - 200,
+                old,
+                "000000010000000000000001",
+                "000000010000000000000001",
+            ),
+            backup_data_archive(
+                f2,
+                1,
+                old - 100,
+                old,
+                "000000010000000000000004",
+                "000000010000000000000004",
+            ),
+            backup_data_archive(
+                f3,
+                1,
+                now - 100,
+                now,
+                "000000010000000000000008",
+                "000000010000000000000008",
+            ),
+        ],
+    );
+    archive_generate(&repo, "16-1", "0000000100000000", 10);
+
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-full-type=time",
+            "--repo1-retention-full=30",
+        ],
+    );
+    cmd_expire().expect("expire");
+
+    // F1 was expired by the time-based full retention; archive retention defaults from the number
+    // of full backups retained, so everything before F2's archive start is removed.
+    assert!(
+        !has_dir(&repo, f1),
+        "the oldest full backup must be expired"
+    );
+    assert_eq!(
+        archive_segments(&repo, "16-1", "0000000100000000"),
+        vec![
+            "000000010000000000000004",
+            "000000010000000000000005",
+            "000000010000000000000006",
+            "000000010000000000000007",
+            "000000010000000000000008",
+            "000000010000000000000009",
+            "00000001000000000000000A",
+        ],
+        "WAL before F2's archive start must be removed"
+    );
+}
+
+// ── Backup-history retention ─────────────────────────────────────────────────────────────────────
+
+/// Create a `backup.history/<year>/<file>` entry.
+fn history_put(repo: &Path, year: &str, file: &str) {
+    let dir = backup_dir(repo).join("backup.history").join(year);
+    std::fs::create_dir_all(&dir).expect("create history year");
+    std::fs::write(dir.join(file), b"").expect("write history manifest");
+}
+
+#[test]
+fn history_retention_removes_old_years_and_manifests() {
+    let _guard = config_lock();
+    let root = temp_root("history");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20261201-000000F";
+    let f2 = "20261215-000000F";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data(f1, BackupType::Full, None, 1, 1_700_000_000, 1_700_000_100),
+            backup_data(f2, BackupType::Full, None, 1, 1_700_100_000, 1_700_100_100),
+        ],
+    );
+
+    history_put(&repo, "2023", "20230101-000000F.manifest.gz");
+    history_put(&repo, "2026", "20260101-000000F.manifest.gz");
+    history_put(&repo, "2026", &format!("{f1}.manifest.gz"));
+    history_put(&repo, "2026", &format!("{f2}.manifest.gz"));
+
+    load_expire_config(&repo, &log, &["--repo1-retention-history=15"]);
+    cmd_expire().expect("expire");
+
+    let history = backup_dir(&repo).join("backup.history");
+    assert!(
+        !history.join("2023").exists(),
+        "the 2023 history year must be removed"
+    );
+    assert!(
+        !history.join("2026/20260101-000000F.manifest.gz").exists(),
+        "a history manifest older than the retention period must be removed"
+    );
+    assert!(
+        history.join(format!("2026/{f1}.manifest.gz")).exists(),
+        "a history manifest for a current backup must be kept"
+    );
+    assert!(
+        history.join(format!("2026/{f2}.manifest.gz")).exists(),
+        "a history manifest for a current backup must be kept"
+    );
+}
+
+// ── Cipher key expiration ────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn backup_cipher_removes_expired_keys_and_keeps_retained_and_current() {
+    let _guard = config_lock();
+    let root = temp_root("cipher");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let repo = root.join("repo");
+    std::fs::create_dir_all(backup_dir(&repo)).expect("create backup dir");
+    load_expire_config(&repo, &log, &[]);
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let expired = "20230101-000000F";
+
+    let spec =
+        CipherSpec::new(CIPHER_TYPE_AES_256_CBC, 0, b"cipher-test-pass").expect("cipher spec");
+    let mut info = InfoBackup::new(PG_VERSION, PG_SYSTEM_ID, PG_CATALOG_VERSION, 6, Some(&spec));
+
+    // Key of a backup set that no longer exists, then the two retained sets (F2 becomes current).
+    cipher_spec_map_add(&mut info.cipher_spec_map, expired, &spec);
+    cipher_spec_map_add(&mut info.cipher_spec_map, f1, &spec);
+    cipher_spec_map_add(&mut info.cipher_spec_map, f2, &spec);
+
+    info.data_add(&backup_data(
+        f1,
+        BackupType::Full,
+        None,
+        1,
+        1_700_000_000,
+        1_700_000_100,
+    ));
+    info.data_add(&backup_data(
+        f2,
+        BackupType::Full,
+        None,
+        1,
+        1_700_100_000,
+        1_700_100_100,
+    ));
+
+    // A dry run still computes the removal set without writing.
+    expire_backup_cipher(&mut info, &[], 0, true).expect("expire backup cipher");
+
+    let mut ids: Vec<std::string::String> = (0..info.cipher_spec_map.len())
+        .map(|idx| info.cipher_spec_map.get_idx(idx).id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![f1.to_string(), f2.to_string()],
+        "the expired set's key is removed; the retained sets' keys and the current key are kept"
+    );
+    assert_eq!(info.cipher_spec_map.id_current(), Some(f2));
+}
+
+// ── Failure consistency ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_failed_run_leaves_backup_and_archive_info_consistent() {
+    let _guard = config_lock();
+    let root = temp_root("failure");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data_archive(
+                f1,
+                1,
+                1_700_000_000,
+                1_700_000_100,
+                "000000010000000000000002",
+                "000000010000000000000002",
+            ),
+            backup_data_archive(
+                f2,
+                1,
+                1_700_100_000,
+                1_700_100_100,
+                "000000010000000000000004",
+                "000000010000000000000004",
+            ),
+        ],
+    );
+    archive_generate(&repo, "16-1", "0000000100000000", 5);
+
+    // Make archive.info disagree with backup.info's history so archive expiration throws midway.
+    let mismatched = InfoArchive::new(PG_VERSION, PG_SYSTEM_ID + 1, 5, None);
+    info_archive_save_file(
+        &mismatched,
+        archive_dir(&repo).join("archive.info").to_str().unwrap(),
+        &CipherSpec::none(),
+    )
+    .expect("write mismatched archive.info");
+
+    load_expire_config(
+        &repo,
+        &log,
+        &["--repo1-retention-full=1", "--repo1-retention-archive=1"],
+    );
+    let error = cmd_expire().expect_err("archive expiration must fail");
+    assert_eq!(error.name(), "command");
+    assert!(
+        error.message().contains("1 error(s)"),
+        "{}",
+        error.message()
+    );
+
+    // backup.info was written before the failure and still parses; it lists exactly the backups that
+    // remain on disk. archive.info still parses.
+    let labels = labels(&repo);
+    assert_eq!(labels, vec![f2.to_string()]);
+    assert!(!has_dir(&repo, f1), "the expired backup directory is gone");
+    assert!(
+        has_dir(&repo, f2),
+        "the retained backup directory is on disk"
+    );
+
+    info_archive_load_file(
+        archive_dir(&repo).join("archive.info").to_str().unwrap(),
+        None,
+    )
+    .expect("archive.info must still parse");
+}
+
+// ── Oracle differential ──────────────────────────────────────────────────────────────────────────
+
+/// The reference pgBackRest binary. The differential skips when it is unavailable.
+const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle";
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create copy dir");
+    for entry in std::fs::read_dir(src).expect("read dir").flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy file");
+        }
+    }
+}
+
+/// The archive id directories on disk under `archive/<stanza>`, sorted.
+fn archive_ids(repo: &Path) -> Vec<std::string::String> {
+    let mut ids: Vec<std::string::String> = std::fs::read_dir(archive_dir(repo))
+        .map(|iter| {
+            iter.flatten()
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn expire_oracle_differential() {
+    let _guard = config_lock();
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: oracle missing at {ORACLE}");
+        return;
+    }
+
+    let root = temp_root("oracle");
+    let template = root.join("template");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let f3 = "20240103-000000F";
+    let template_repo = build_repo(
+        &template,
+        &[
+            backup_data_archive(
+                f1,
+                1,
+                1_700_000_000,
+                1_700_000_100,
+                "000000010000000000000002",
+                "000000010000000000000002",
+            ),
+            backup_data_archive(
+                f2,
+                1,
+                1_700_100_000,
+                1_700_100_100,
+                "000000010000000000000004",
+                "000000010000000000000005",
+            ),
+            backup_data_archive(
+                f3,
+                1,
+                1_700_200_000,
+                1_700_200_100,
+                "000000010000000000000007",
+                "000000010000000000000007",
+            ),
+        ],
+    );
+    archive_generate(&template_repo, "16-1", "0000000100000000", 10);
+
+    let oracle_repo = root.join("oracle-repo");
+    let our_repo = root.join("our-repo");
+    copy_dir(&template_repo, &oracle_repo);
+    copy_dir(&template_repo, &our_repo);
+
+    let oracle_log = root.join("oracle-log");
+    let our_log = root.join("our-log");
+    std::fs::create_dir_all(&oracle_log).expect("oracle log dir");
+    std::fs::create_dir_all(&our_log).expect("our log dir");
+
+    let conf = root.join("pgbackrest.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-file=info\n",
+            oracle_repo.display(),
+            oracle_log.display(),
+        ),
+    )
+    .expect("write oracle config");
+
+    let retention = ["--repo1-retention-full=2", "--repo1-retention-archive=1"];
+
+    let mut args = vec![
+        format!("--config={}", conf.display()),
+        "--stanza=test".to_string(),
+        "--allow-root".to_string(),
+        "expire".to_string(),
+    ];
+    args.extend(retention.iter().map(|value| (*value).to_string()));
+
+    let oracle = Command::new(ORACLE)
+        .args(&args)
+        .output()
+        .expect("run oracle expire");
+    assert!(
+        oracle.status.success(),
+        "oracle expire failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+
+    let our_log_file = our_log.join("test-expire.log");
+    crate_log::handler::init(
+        LogLevel::Off,
+        LogLevel::Off,
+        LogLevel::Info,
+        false,
+        0,
+        1,
+        false,
+    )
+    .expect("log init");
+    crate_log::handler::set_file(our_log_file.to_str().unwrap()).expect("log file");
+
+    load_expire_config(&our_repo, &our_log, &retention);
+    cmd_expire().expect("our expire");
+    crate_log::handler::close_file().expect("close log");
+
+    // The same backups survive and the same archive id is left.
+    let oracle_labels = labels(&oracle_repo);
+    let our_labels = labels(&our_repo);
+    assert_eq!(
+        our_labels, oracle_labels,
+        "the retained backup labels must match"
+    );
+    assert_eq!(our_labels, vec![f2.to_string(), f3.to_string()]);
+
+    assert_eq!(archive_ids(&oracle_repo), archive_ids(&our_repo));
+    assert_eq!(
+        archive_segments(&our_repo, "16-1", "0000000100000000"),
+        archive_segments(&oracle_repo, "16-1", "0000000100000000"),
+        "the retained WAL segments must match"
+    );
+
+    // Both archive.info files parse and agree on the history count.
+    let oracle_archive = info_archive_load_file(
+        archive_dir(&oracle_repo)
+            .join("archive.info")
+            .to_str()
+            .unwrap(),
+        None,
+    )
+    .expect("oracle archive.info");
+    let our_archive = info_archive_load_file(
+        archive_dir(&our_repo)
+            .join("archive.info")
+            .to_str()
+            .unwrap(),
+        None,
+    )
+    .expect("our archive.info");
+    assert_eq!(
+        our_archive.data_total(),
+        oracle_archive.data_total(),
+        "the archive history counts must match"
+    );
+
+    // Both logs record the same removal messages. The log file name and the timestamp prefix
+    // differ between the binaries, so only the message text from `repo1:` onward is compared.
+    let oracle_text = std::fs::read_dir(&oracle_log)
+        .expect("oracle log dir")
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect::<Vec<_>>()
+        .join("");
+    let our_text = std::fs::read_to_string(&our_log_file).expect("read our log");
+
+    let oracle_messages: Vec<std::string::String> = oracle_text
+        .lines()
+        .filter_map(|line| line.find("repo1: ").map(|pos| line[pos..].to_string()))
+        .collect();
+    assert!(
+        !oracle_messages.is_empty(),
+        "the oracle log had no repo messages"
+    );
+    for message in &oracle_messages {
+        assert!(
+            our_text.contains(message),
+            "our log must contain '{message}': {our_text}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_archive_expire_before_segment_is_rejected() {
+    let _guard = config_lock();
+    let root = temp_root("bad-segment");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let repo = build_repo(
+        &root,
+        &[backup_data(
+            f1,
+            BackupType::Full,
+            None,
+            1,
+            1_700_000_000,
+            1_700_000_100,
+        )],
+    );
+
+    load_expire_config(&repo, &log, &["--archive-expire-before=not-a-segment"]);
+    let error = cmd_expire().expect_err("invalid segment");
+    assert_eq!(error.name(), "option-invalid-value");
+    assert_eq!(
+        error.message(),
+        "'not-a-segment' is not a valid WAL segment name for option '--archive-expire-before'"
+    );
+}
+
+#[test]
+fn archive_expire_before_keeps_wal_at_and_after_the_segment() {
+    let _guard = config_lock();
+    let root = temp_root("archive-before");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let f3 = "20240103-000000F";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data_archive(
+                f1,
+                1,
+                1_700_000_000,
+                1_700_000_100,
+                "000000010000000000000002",
+                "000000010000000000000002",
+            ),
+            backup_data_archive(
+                f2,
+                1,
+                1_700_100_000,
+                1_700_100_100,
+                "000000010000000000000004",
+                "000000010000000000000005",
+            ),
+            backup_data_archive(
+                f3,
+                1,
+                1_700_200_000,
+                1_700_200_100,
+                "000000010000000000000007",
+                "000000010000000000000007",
+            ),
+        ],
+    );
+    archive_generate(&repo, "16-1", "0000000100000000", 10);
+
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-full=3",
+            "--repo1-retention-archive=2",
+            "--archive-expire-before=000000010000000000000003",
+        ],
+    );
+    cmd_expire().expect("expire");
+
+    // Only segment 0001 is strictly before the boundary; 0003 is preserved by the boundary range.
+    assert_eq!(
+        archive_segments(&repo, "16-1", "0000000100000000"),
+        vec![
+            "000000010000000000000002",
+            "000000010000000000000003",
+            "000000010000000000000004",
+            "000000010000000000000005",
+            "000000010000000000000006",
+            "000000010000000000000007",
+            "000000010000000000000008",
+            "000000010000000000000009",
+            "00000001000000000000000A",
+        ]
     );
 }
