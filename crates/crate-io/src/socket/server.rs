@@ -11,7 +11,7 @@
 use std::net::TcpListener;
 
 use crate::socket::address::{Address, addr_info_new, addr_info_to_name};
-use crate::socket::common::Wait;
+use crate::socket::common::{Wait, sck_init};
 use crate::socket::session::{
     IoSession, IoSessionRole, SocketSession, SocketStream, sck_session_new,
 };
@@ -65,9 +65,13 @@ impl SocketServer {
 
     /// The port the listener actually bound (useful when the caller asked for the OS to choose).
     ///
+    /// Upstream's `SocketServer` exposes no such accessor, so this stays crate-private and exists
+    /// for the bind test rather than as public surface.
+    ///
     /// # Errors
     /// `file-open` when the local address cannot be read.
-    pub fn local_port(&self) -> crate::Result<u16> {
+    #[cfg(test)]
+    pub(crate) fn local_port(&self) -> crate::Result<u16> {
         self.listener
             .local_addr()
             .map(|addr| addr.port())
@@ -127,6 +131,12 @@ pub fn sck_server_new(address: &str, port: u32, timeout: u64) -> crate::Result<S
     assert!(!address.is_empty(), "address must not be empty");
     assert!(port > 0, "port must be greater than zero");
 
+    // Upstream initializes the TCP settings in cfgLoad() (src/config/load.c:509) so they are in
+    // place before any socket is created; initializing here is the equivalent point, before a
+    // session is built. crate-io does not depend on crate-config, so the option defaults from
+    // build/config.yaml are applied: sck-block false, sck-keep-alive true, tcp-keep-alive-* unset.
+    sck_init(false, true, 0, 0, 0);
+
     let addr_info = addr_info_new(address, port)?;
     let address_found = addr_info.get(0).info.clone();
 
@@ -164,4 +174,30 @@ pub fn sck_server_new(address: &str, port: u32, timeout: u64) -> crate::Result<S
         timeout,
         listener,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `local_port` reports the port the OS chose when the listener was bound to port 0.
+    ///
+    /// `sck_server_new` asserts `port > 0` (upstream `sckServerNew`), so the ephemeral-port case
+    /// is exercised by binding the listener directly and reading the bound port back through the
+    /// accessor.
+    #[test]
+    fn local_port_reports_os_chosen_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = u32::from(listener.local_addr().expect("local addr").port());
+
+        let server = SocketServer {
+            address: "127.0.0.1".to_string(),
+            port,
+            name: format!("127.0.0.1:{port}"),
+            timeout: 5000,
+            listener,
+        };
+
+        assert_eq!(u32::from(server.local_port().expect("local port")), port);
+    }
 }

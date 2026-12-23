@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::socket::address::{
     Address, addr_info_new, addr_info_prefer, addr_info_sort, addr_info_to_name,
 };
-use crate::socket::common::Wait;
+use crate::socket::common::{Wait, sck_init};
 use crate::socket::session::{
     IoSession, IoSessionRole, SocketSession, SocketStream, sck_session_new,
 };
@@ -91,6 +91,12 @@ pub fn sck_client_new(
     timeout_session: u64,
 ) -> SocketClient {
     assert!(!host.is_empty(), "host must not be empty");
+
+    // Upstream initializes the TCP settings in cfgLoad() (src/config/load.c:509) so they are in
+    // place before any socket is created; initializing here is the equivalent point, before a
+    // session is built. crate-io does not depend on crate-config, so the option defaults from
+    // build/config.yaml are applied: sck-block false, sck-keep-alive true, tcp-keep-alive-* unset.
+    sck_init(false, true, 0, 0, 0);
 
     SocketClient {
         host: host.to_string(),

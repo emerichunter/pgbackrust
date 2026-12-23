@@ -48,32 +48,13 @@ pub fn sck_init(
     INIT.store(true, Ordering::Relaxed);
 }
 
-/// Whether [`sck_init`] has run, upstream `socketLocal.init`.
-#[must_use]
-pub fn sck_init_done() -> bool {
-    INIT.load(Ordering::Relaxed)
-}
-
-/// The stored connection defaults, upstream `socketLocal` (`block`, `keepAlive`, and the
-/// keep-alive count/idle/interval).
-#[must_use]
-pub fn sck_settings() -> (bool, bool, i32, i32, i32) {
-    (
-        BLOCK.load(Ordering::Relaxed),
-        KEEP_ALIVE.load(Ordering::Relaxed),
-        TCP_KEEP_ALIVE_COUNT.load(Ordering::Relaxed),
-        TCP_KEEP_ALIVE_IDLE.load(Ordering::Relaxed),
-        TCP_KEEP_ALIVE_INTERVAL.load(Ordering::Relaxed),
-    )
-}
-
 /// Apply the socket options upstream sets in `sckOptionSet()`.
 ///
 /// `TCP_NODELAY` is applied to a TCP stream (upstream disables the Nagle algorithm). Non-blocking
 /// mode, `FD_CLOEXEC` and the keep-alive timers need raw `fcntl(2)`/`setsockopt(2)` and cannot be
 /// expressed in std, so they are the documented gap of this module. Upstream asserts `sckInit()`
-/// has run; the port applies `TCP_NODELAY` regardless so the transport is usable standalone, and
-/// [`sck_init_done`] reports whether the defaults were set.
+/// has run before `sckOptionSet()`; the socket client and server constructors initialize the
+/// defaults so that holds for every session they build.
 pub fn sck_option_set(stream: &SocketStream) {
     if let SocketStream::Tcp(tcp) = stream {
         let _ = tcp.set_nodelay(true);
