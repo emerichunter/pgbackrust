@@ -9,6 +9,7 @@
 //! - [`restore`] — backup restore (`cmdRestore`), file materialisation, recovery configuration
 //! - [`restore_timeline`] — timeline verification for restore
 //! - [`restore_recovery`] — recovery file generation (`postgresql.auto.conf` / `recovery.conf`)
+//! - [`expire`] — backup expiration (`cmdExpire`): retention, adhoc/oldest expiration
 
 #![allow(missing_docs, missing_debug_implementations)]
 
@@ -20,6 +21,7 @@ pub mod block_delta;
 pub mod block_map;
 pub mod check;
 pub mod command;
+pub mod expire;
 pub mod info;
 pub mod restore;
 pub mod restore_recovery;
