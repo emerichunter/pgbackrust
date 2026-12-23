@@ -221,13 +221,13 @@ fn init_parse_data() -> ParseData {
 
     // Build the raw command string per option (indexed by ConfigOption discriminant). The
     // upstream codegen expands `command:`/`+inherit:`/`+role:`/`-command:` at build time; the
-    // Rust tables keep the raw declaration, so resolve them here.
+    // Rust tables keep the raw declaration, so resolve them here. The declaration comes from
+    // `OptionMeta` because `options.rs` does not resolve `inherit` — an option that inherits its
+    // command list (`pg-host-port` from `pg-host-cmd`) has none there and would look valid for
+    // every command.
     let mut option_cmd_strs: [&str; CFG_OPTION_TOTAL] = [""; CFG_OPTION_TOTAL];
-    for opt in OPTIONS.iter() {
-        if let Ok(pos) = name_to_idx.binary_search_by_key(&opt.name, |(n, _)| *n) {
-            let oidx = name_to_idx[pos].1;
-            option_cmd_strs[oidx] = opt.command.unwrap_or("");
-        }
+    for (oidx, meta) in OPTION_META.iter().enumerate() {
+        option_cmd_strs[oidx] = meta.command.unwrap_or("");
     }
 
     let mut role_cache: Vec<Option<[u32; CFG_COMMAND_ROLE_TOTAL]>> = vec![None; CFG_OPTION_TOTAL];

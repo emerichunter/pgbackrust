@@ -477,6 +477,18 @@ pub fn cfg_option_idx_display(opt: ConfigOption, idx: usize) -> String {
     disp.unwrap_or_else(|| "null".to_string())
 }
 
+/// The default value for an option index, or `None` when the option has no default.
+///
+/// Port of `cfgOptionIdxDefaultValue()` (`config.c:439-453`): the string the parse layer stored
+/// for the default. Booleans are stored as `y`/`n` (the raw form the help and log output use),
+/// which is what upstream's `cfgParseOptionValuePack()` writes.
+#[must_use]
+pub fn cfg_option_idx_default_value(opt: ConfigOption, idx: usize) -> Option<String> {
+    lock().options[opt_idx(opt)].index[idx]
+        .default_value
+        .clone()
+}
+
 // ──── Option name ────────────────────────────────────────────────────
 
 #[must_use]
@@ -697,7 +709,9 @@ pub fn cfg_option_idx_set(
     value: Option<CfgValue>,
 ) {
     let mut g = lock();
+    let opt_type = cfg_parse_option_type(opt);
     let o = &mut g.options[opt_idx(opt)];
+    let is_seq = o.sequence;
     let v = &mut o.index[idx];
     v.source = source;
     v.display = None;
@@ -711,6 +725,19 @@ pub fn cfg_option_idx_set(
             v.set = false;
             v.value = None;
         }
+    }
+
+    // `cfgOptionIdxSet()` updates the default when the source is default (config.c:1024-1036):
+    // setting a default to null is how `cfgLoadUpdateOption()` removes one (the deprecated
+    // `compress` alias is invalidated this way so `help` shows no default for it).
+    if source == ConfigSource::Default {
+        let mut seq = v.sequence;
+        let default_value = match &v.value {
+            Some(val) => display_variant(val, opt_type, is_seq, &mut seq),
+            None => None,
+        };
+        v.sequence = seq;
+        v.default_value = default_value;
     }
 }
 

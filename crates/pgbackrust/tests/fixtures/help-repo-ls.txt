@@ -1,0 +1,137 @@
+pgBackRest 2.61.0dev - 'repo-ls' command help
+
+List files in a repository.
+
+Similar to the unix ls command but works on any supported repository type. This
+command accepts a path, absolute or relative to the repository path defined by
+the --repo-path option, and is primarily for administration, investigation, and
+testing. It is not a required part of a normal pgBackRest setup.
+
+The default text output prints one file name per line. JSON output is available
+by specifying --output=json.
+
+If more than one repository is configured, the command will default to the
+highest priority repository (e.g. repo1) unless the --repo option is specified.
+
+Command Options:
+
+  --filter                            filter output with a regular expression
+  --output                            output format [default=text]
+  --recurse                           include all subpaths in output [default=n]
+  --sort                              sort output ascending, descending, or
+                                      none [default=asc]
+
+General Options:
+
+  --allow-root                        allow the command to run as the root user
+                                      [default=n]
+  --buffer-size                       buffer size for I/O operations
+                                      [default=1MiB]
+  --cmd-ssh                           SSH client command [default=ssh]
+  --compress-level-network            network compression level [default=1]
+  --config                            pgBackRest configuration file
+                                      [default=/etc/pgbackrest/pgbackrest.conf]
+  --config-include-path               path to additional pgBackRest
+                                      configuration files
+                                      [default=/etc/pgbackrest/conf.d]
+  --config-path                       base path of pgBackRest configuration
+                                      files [default=/etc/pgbackrest]
+  --io-timeout                        I/O timeout [default=1m]
+  --neutral-umask                     use a neutral umask [default=y]
+  --priority                          set process priority
+  --protocol-timeout                  protocol timeout [default=31m]
+  --sck-keep-alive                    keep-alive enable [default=y]
+  --tcp-keep-alive-count              keep-alive count
+  --tcp-keep-alive-idle               keep-alive idle time
+  --tcp-keep-alive-interval           keep-alive interval time
+  --tls-cipher-12                     allowed TLSv1.2 cipher suites
+  --tls-cipher-13                     allowed TLSv1.3 cipher suites
+  --tls-min-version                   minimum TLS version [default=1.2]
+
+Log Options:
+
+  --log-level-console                 level for console logging [default=warn]
+  --log-level-file                    level for file logging [default=info]
+  --log-level-stderr                  level for stderr logging [default=off]
+  --log-path                          path where log files are stored
+                                      [default=/var/log/pgbackrest]
+  --log-subprocess                    enable logging in subprocesses [default=n]
+  --log-timestamp                     enable timestamp in logging [default=y]
+
+Repository Options:
+
+  --repo                              set repository
+  --repo-azure-account                azure repository account
+  --repo-azure-container              azure repository container
+  --repo-azure-endpoint               azure repository endpoint
+  --repo-azure-key                    azure repository key
+  --repo-azure-key-type               azure repository key type
+  --repo-azure-uri-style              azure URI Style
+  --repo-cipher-pass                  repository cipher passphrase
+  --repo-cipher-type                  cipher used to encrypt the repository
+                                      [default=none]
+  --repo-gcs-bucket                   GCS repository bucket
+  --repo-gcs-endpoint                 GCS repository endpoint
+  --repo-gcs-key                      GCS repository key
+  --repo-gcs-key-type                 GCS repository key type
+  --repo-gcs-kms-key-name             GCS repository KMS key name
+  --repo-gcs-user-project             GCS project ID
+  --repo-host                         repository host when operating remotely
+  --repo-host-ca-file                 repository host certificate authority file
+  --repo-host-ca-path                 repository host certificate authority path
+  --repo-host-cert-file               repository host certificate file
+  --repo-host-cmd                     repository host pgBackRest command
+  --repo-host-config                  pgBackRest repository host configuration
+                                      file
+  --repo-host-config-include-path     pgBackRest repository host configuration
+                                      include path
+  --repo-host-config-path             pgBackRest repository host configuration
+                                      path
+  --repo-host-key-file                repository host key file
+  --repo-host-port                    repository host port when repo-host is set
+  --repo-host-type                    repository host protocol type
+  --repo-host-user                    repository host user when repo-host is set
+  --repo-io-mode                      I/O mode for a local repository
+                                      [default=default]
+  --repo-path                         path where backups and archive are stored
+                                      [default=/var/lib/pgbackrest]
+  --repo-s3-bucket                    S3 repository bucket
+  --repo-s3-endpoint                  S3 repository endpoint
+  --repo-s3-key                       S3 repository access key
+  --repo-s3-key-secret                S3 repository secret access key
+  --repo-s3-key-type                  S3 repository key type
+  --repo-s3-kms-context               S3 repository KMS encryption context
+  --repo-s3-kms-key-id                S3 repository KMS key
+  --repo-s3-process-cmd               S3 authentication process command
+  --repo-s3-region                    S3 repository region
+  --repo-s3-requester-pays            S3 repository requester pays
+  --repo-s3-role                      S3 repository role
+  --repo-s3-service                   S3 signing service
+  --repo-s3-sse-customer-key          S3 repository SSE customer key
+  --repo-s3-sts-host                  S3 repository STS endpoint
+  --repo-s3-token                     S3 repository security token
+  --repo-s3-uri-style                 S3 URI Style
+  --repo-sftp-host                    SFTP repository host
+  --repo-sftp-host-fingerprint        SFTP repository host fingerprint
+  --repo-sftp-host-key-check-type     SFTP host key check type
+  --repo-sftp-host-key-hash-type      SFTP repository host key hash type
+  --repo-sftp-host-port               SFTP repository host port
+  --repo-sftp-host-user               SFTP repository host user
+  --repo-sftp-known-host              SFTP known hosts file
+  --repo-sftp-private-key-file        SFTP private key file
+  --repo-sftp-private-key-passphrase  SFTP private key passphrase
+  --repo-sftp-public-key-file         SFTP public key file
+  --repo-storage-ca-file              repository storage CA file
+  --repo-storage-ca-path              repository storage CA path
+  --repo-storage-host                 repository storage host
+  --repo-storage-port                 repository storage port
+  --repo-storage-prefetch             repository storage prefetch
+  --repo-storage-read-over            repository storage read over
+  --repo-storage-tag                  repository storage tag(s)
+  --repo-storage-upload-chunk-size    repository storage upload chunk size
+  --repo-storage-verify-tls           repository storage TLS verify
+  --repo-target-time                  target time for repository
+  --repo-type                         type of storage used for the repository
+                                      [default=posix]
+
+Use 'pgbackrest help repo-ls [option]' for more information.

@@ -16,6 +16,8 @@ path = "src/main.rs"
 crate-command = { path = "../crate-command" }
 # Internal workspace crate: dispatch the ported verify command (round 50).
 crate-verify = { path = "../crate-verify" }
+# Internal workspace crate: the help command and the version renderer (round 52).
+crate-help = { path = "../crate-help" }
 crate-config = { path = "../crate-config" }
 crate-error = { workspace = true }
 crate-types = { workspace = true }

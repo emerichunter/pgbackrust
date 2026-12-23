@@ -286,6 +286,96 @@ fn expand_default(default: &str) -> Option<String> {
     Some(result)
 }
 
+/// The dependency declaration in force for `opt` under `command`: the command override when it
+/// declares one, else the option-wide declaration. Mirrors the reconcile step in
+/// `build/lib/config/parse.py` (`_option_list`).
+fn effective_depend_spec(opt: ConfigOption, command: ConfigCommand) -> Option<String> {
+    option_def(opt)
+        .and_then(|d| d.command)
+        .and_then(|spec| command_rule(spec, command))
+        .and_then(|rule| command_rule_field(rule, "depend"))
+        .map(str::to_string)
+        .or_else(|| OPTION_META[opt as usize].depend.map(str::to_string))
+}
+
+/// Parse a dependency declaration into `(option, value_list, default)`.
+///
+/// The declaration is the generator's rendering of the YAML mapping, e.g.
+/// `option: repo-type, list: [azure, s3]` or `option: compress-type, list: [bz2, gz], default: 0`.
+fn parse_depend_spec(spec: &str) -> Option<(String, Vec<String>, Option<String>)> {
+    let option = field_after(spec, "option:")?;
+    let value_list = match spec.find("list: [") {
+        Some(start) => {
+            let rest = &spec[start + "list: [".len()..];
+            let end = rest.find(']')?;
+            rest[..end]
+                .split(',')
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let default = field_after(spec, "default:");
+    Some((option, value_list, default))
+}
+
+/// Resolve a per-type default map (`{gz: 6, bz2: 9, ...}`) for the value of the option it maps on.
+fn resolve_map_default(default: &str, key: Option<&str>) -> Option<String> {
+    let inner = default.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let key = key?;
+
+    for pair in inner.split(',') {
+        if let Some((k, v)) = pair.split_once(':') {
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// The scalar following `key` up to the next top-level comma.
+fn field_after(spec: &str, key: &str) -> Option<String> {
+    let start = spec.find(key)? + key.len();
+    let rest = spec[start..].trim_start();
+    let end = rest.find(',').unwrap_or(rest.len());
+    let value = rest[..end]
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '{' | '}'))
+        .trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// A value's display form, matching [`crate::config::cfg_option_idx_display`] without locking the
+/// global config (the parse engine is still building it).
+fn value_display(value: &ConfigOptionValue) -> Option<String> {
+    if let Some(display) = &value.display {
+        return Some(display.clone());
+    }
+    match &value.value {
+        Some(CfgValue::Bool(b)) => Some(if *b { "true" } else { "false" }.to_string()),
+        Some(CfgValue::Int(i)) => Some(i.to_string()),
+        Some(CfgValue::Str(s)) => Some(s.clone()),
+        Some(CfgValue::StringId(id)) => Some(id.to_string()),
+        Some(CfgValue::Raw(s)) => Some(s.clone()),
+        None => None,
+    }
+}
+
+/// Look up a `ConfigOption` by its name.
+fn find_option_by_name(name: &str) -> Option<ConfigOption> {
+    crate::OPTION_BY_IDX
+        .iter()
+        .copied()
+        .find(|opt| cfg_parse_option_name(*opt) == name)
+}
+
 // ──── Value parsers (ports of src/config/common.c) ─────────────────────
 
 /// Port of `cfgParseSize` (`src/config/common.c:58`).
@@ -1099,21 +1189,42 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
             if !cv.set && !pv.negate {
                 // RepoCipherType is intentionally left unset: cmd_info uses its own cipher
                 // fallback, and applying the string-id default would change the rendered cipher.
+                // The default value is still recorded so `help` can show it, which is what
+                // upstream does before cmd_info overrides the value.
                 if opt_id == ConfigOption::RepoCipherType {
+                    cv.default_value = effective_default(opt_id, command).map(str::to_string);
                     data.index.push(cv);
                     continue;
                 }
                 if let Some(default_raw) = effective_default(opt_id, command) {
-                    if let Some(expanded) = expand_default(default_raw) {
+                    if let Some(mut expanded) = expand_default(default_raw) {
+                        // The log-level options spell the first allow-list value `false` in the
+                        // declaration (off), which the help renders as `off`.
+                        if matches!(
+                            opt_id,
+                            ConfigOption::LogLevelFile | ConfigOption::LogLevelStderr
+                        ) && expanded == "false"
+                        {
+                            expanded = "off".to_string();
+                        }
+
                         if option_type == ConfigOptionType::Boolean {
                             cv.set = true;
                             cv.value = Some(CfgValue::Bool(expanded == "true"));
+                            // Upstream stores the raw boolean default as y/n
+                            // (`cfgParseOptionValuePack()`, parse.c:964-970), which is what the
+                            // help and log output render.
+                            cv.default_value =
+                                Some(if expanded == "true" { "y" } else { "n" }.to_string());
                         } else if let Ok(converted) = convert_value(opt_id, command, &expanded) {
                             cv.set = true;
                             cv.value = converted.value;
                             cv.display = converted.display;
                             cv.sequence = converted.sequence;
-                            cv.default_value = Some(default_raw.to_string());
+                            // Store the expanded default, as upstream does: the C compiler has
+                            // already concatenated `CFGOPTDEF_CONFIG_PATH "/" PROJECT_CONFIG_FILE`
+                            // into the real path by the time `defaultRaw` is read (parse.c:1274).
+                            cv.default_value = Some(expanded.clone());
                         }
                     }
                 }
@@ -1123,6 +1234,100 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
         }
 
         options.push(data);
+    }
+
+    // A per-type default (`compress-level: {gz: 6, bz2: 9, ...}`) is stored as a map; resolve it
+    // to the entry for the value of the option it maps on. This needs every option built, so it
+    // runs here rather than in the loop above.
+    for opt_id in 0..CFG_OPTION_TOTAL {
+        let opt = crate::OPTION_BY_IDX[opt_id];
+        let Some(default) = option_def(opt).and_then(|d| d.default) else {
+            continue;
+        };
+        if !default.starts_with('{') {
+            continue;
+        }
+        let Some(spec) = effective_depend_spec(opt, command) else {
+            continue;
+        };
+        let Some((depend_name, _, _)) = parse_depend_spec(&spec) else {
+            continue;
+        };
+        let Some(depend_opt) = find_option_by_name(&depend_name) else {
+            continue;
+        };
+        let key = options[depend_opt as usize]
+            .index
+            .first()
+            .and_then(value_display);
+        let Some(value) = resolve_map_default(default, key.as_deref()) else {
+            continue;
+        };
+        for cv in &mut options[opt_id].index {
+            cv.default_value = Some(value.clone());
+        }
+    }
+
+    // Upstream applies an option's default only when its dependency is resolved
+    // (`cfgParseOptionalFilterDepend()`, parse.c:1326-1393): an option whose dependency is not
+    // resolved is left null, not defaulted, so e.g. `repo-azure-host` has no default while
+    // `repo-type=posix`. The default of an unresolved option is not a default at all, and the
+    // option is not "set", which is what lets a chain (repo-host -> repo-host-type -> repo-host-user)
+    // collapse from the bottom up.
+    //
+    // The effective set flag is tracked separately from the stored value: the help reads
+    // `defaultValue`, and clearing that is what makes an unresolved option render without a
+    // default, while the parsed value stays available to callers that already read it (the same
+    // text the port has always produced for a config-file value). This runs to a fixed point
+    // because unsetting one option can unresolve a later option's dependency.
+    let mut effectively_set: Vec<bool> = options
+        .iter()
+        .map(|opt| opt.index.first().is_some_and(|value| value.set))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+
+        for opt_id in 0..CFG_OPTION_TOTAL {
+            let opt = crate::OPTION_BY_IDX[opt_id];
+            let Some(spec) = effective_depend_spec(opt, command) else {
+                continue;
+            };
+            let Some((depend_name, value_list, depend_default)) = parse_depend_spec(&spec) else {
+                continue;
+            };
+            let Some(depend_opt) = find_option_by_name(&depend_name) else {
+                continue;
+            };
+
+            let resolved = effectively_set[depend_opt as usize]
+                && (value_list.is_empty()
+                    || options[depend_opt as usize]
+                        .index
+                        .first()
+                        .and_then(value_display)
+                        .is_some_and(|display| value_list.iter().any(|v| v == &display)));
+
+            if resolved {
+                continue;
+            }
+
+            // The default is never recorded for an unresolved dependency: upstream reaches the
+            // depend-default branch without calling `cfgParseOptionalRule(Default)`, so
+            // `optionalRules.defaultRaw` is null even when the dependency declares a default
+            // (parse.c:2900-2910). A value given on the command line is an error upstream rather
+            // than a value to silently drop, so it is left alone.
+            for value in &mut options[opt_id].index {
+                if value.source != ConfigSource::Param {
+                    value.default_value = None;
+                }
+            }
+
+            if depend_default.is_none() && effectively_set[opt_id] {
+                effectively_set[opt_id] = false;
+                changed = true;
+            }
+        }
     }
 
     Ok(Config {

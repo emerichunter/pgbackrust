@@ -1,0 +1,28 @@
+pgBackRest 2.61.0dev - General help
+
+Usage:
+    pgbackrest [options] [command]
+
+Commands:
+    annotate        add or modify backup annotation
+    archive-get     get a WAL segment from the archive
+    archive-push    push a WAL segment to the archive
+    backup          back up a database cluster
+    check           check the configuration
+    expire          expire backups that exceed retention
+    help            get help
+    info            retrieve information about backups
+    repo-get        get a file from a repository
+    repo-ls         list files in a repository
+    restore         restore a database cluster
+    server          pgBackRest server
+    server-ping     ping pgBackRest server
+    stanza-create   create the required stanza data
+    stanza-delete   delete a stanza
+    stanza-upgrade  upgrade a stanza
+    start           allow pgBackRest processes to run
+    stop            stop pgBackRest processes from running
+    verify          verify contents of a repository
+    version         get version
+
+Use 'pgbackrest help [command]' for more information.

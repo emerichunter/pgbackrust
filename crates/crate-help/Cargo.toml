@@ -1,0 +1,21 @@
+[package]
+name = "crate-help"
+description = "Rust port of pgBackRest src/command/help — the help command and the text renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The option list, command list, defaults and per-command validity all come from crate-config's
+# generated metadata, so help cannot list an option the rest of the program does not know
+# (AGENTS.md R3). No external dependency is added: the help text itself is generated into
+# `src/data.rs` by `gen/generate_help.py` from the same config declaration.
+crate-config = { path = "../crate-config" }
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+
+[lints]
+workspace = true

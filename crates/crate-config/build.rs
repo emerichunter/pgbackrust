@@ -457,6 +457,102 @@ fn default_val(hash: &Yaml, opt_node: &Yaml, name: &str) -> String {
     }
 }
 
+/// Serialize an option's dependency with `inherit` resolved, e.g. `option: repo-type, list: [azure]`.
+///
+/// The generated `options.rs` table does not resolve `inherit` for `depend`, so an option that
+/// inherits its dependency (e.g. `repo-azure-endpoint` from `repo-azure-account`) would carry
+/// `None` there. This is the same resolution `default_val()` does, and it is what lets the parse
+/// engine decide whether an option's default applies at all (`cfgParseOptionalFilterDepend()`).
+fn depend_val(opt_node: &Yaml, name: &str) -> String {
+    let Some(dep) = depend_node(opt_node, name, 0) else {
+        return "None".into();
+    };
+
+    let text = match dep {
+        Yaml::Str(option) => format!("option: {option}"),
+        Yaml::Map(_) => {
+            let Some(option) = dep.get("option").and_then(Yaml::as_str) else {
+                return "None".into();
+            };
+            let mut parts = vec![format!("option: {option}")];
+            if let Some(list) = dep.get("list").and_then(Yaml::as_list) {
+                let items: Vec<String> = list.iter().filter_map(Yaml::as_str).collect();
+                parts.push(format!("list: [{}]", items.join(", ")));
+            }
+            if let Some(default) = dep.get("default").and_then(Yaml::as_str) {
+                parts.push(format!("default: {default}"));
+            }
+            parts.join(", ")
+        }
+        _ => return "None".into(),
+    };
+
+    format!("Some({text:?})")
+}
+
+/// The dependency declaration of an option, following a scalar declaration to the dependency it
+/// inherits (`_depend()` in `build/lib/config/parse.py`). A scalar `depend: pg-database` means
+/// "take pg-database's dependency", not "depend on pg-database being set".
+fn depend_node<'a>(opt_node: &'a Yaml, name: &str, depth: usize) -> Option<&'a Yaml> {
+    if depth > 16 {
+        return None;
+    }
+
+    match opt_field(opt_node, name, "depend", 0)? {
+        Yaml::Str(parent) => depend_node(opt_node, parent, depth + 1),
+        other => Some(other),
+    }
+}
+
+/// Render a YAML node inline the way the generated `options.rs` does, so the parse engine's
+/// command-list resolver can read it.
+fn yaml_inline(node: &Yaml) -> String {
+    match node {
+        Yaml::Str(s) => s.clone(),
+        Yaml::Null => "~".to_string(),
+        Yaml::List(items) => {
+            let inner: Vec<String> = items.iter().map(yaml_inline).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Yaml::Map(pairs) => {
+            let inner: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", yaml_inline(v)))
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+    }
+}
+
+/// Serialize an option's `command:` declaration with `inherit` resolved, e.g.
+/// `backup: {depend: {option: online, list: [false]}}` or `ref: pg-host-type`.
+///
+/// `options.rs` keeps the declaration exactly as written, so an option that inherits its command
+/// list (e.g. `pg-host-port` from `pg-host-cmd`) has none there and the parse engine would treat
+/// it as valid for every command.
+fn command_val(opt_node: &Yaml, name: &str) -> String {
+    let Some(command) = opt_field(opt_node, name, "command", 0) else {
+        return "None".into();
+    };
+
+    let text = match command {
+        Yaml::Str(parent) => format!("ref: {parent}"),
+        Yaml::Map(pairs) => {
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", yaml_inline(v)))
+                .collect();
+            if parts.is_empty() {
+                return "None".into();
+            }
+            parts.join(", ")
+        }
+        _ => return "None".into(),
+    };
+
+    format!("Some({text:?})")
+}
+
 /// Generate `Some("...")` or `None` for min/max fields.
 fn range_val(hash: &Yaml, opt_node: &Yaml, name: &str) -> (String, String) {
     match opt_field(opt_node, name, "allow-range", 0)
@@ -767,6 +863,18 @@ fn main() {
     writeln!(out, "    pub section: ConfigSection,").unwrap();
     writeln!(out, "    /// Is the option in beta?").unwrap();
     writeln!(out, "    pub beta: bool,").unwrap();
+    writeln!(
+        out,
+        "    /// Dependency declaration with `inherit` resolved, e.g. `option: repo-type, list: [azure]`."
+    )
+    .unwrap();
+    writeln!(out, "    pub depend: Option<&'static str>,").unwrap();
+    writeln!(
+        out,
+        "    /// Command list with inherit resolved, in the options.rs syntax the parse engine reads."
+    )
+    .unwrap();
+    writeln!(out, "    pub command: Option<&'static str>,").unwrap();
     writeln!(out, "}}\n").unwrap();
 
     writeln!(out, "#[allow(missing_docs)]").unwrap();
@@ -814,9 +922,11 @@ fn main() {
             .and_then(Yaml::as_bool)
             .or_else(|| hash_get_bool(opt_yaml, "beta"))
             .unwrap_or(false);
+        let depend_str = depend_val(opt_node, name);
+        let command_str = command_val(opt_node, name);
         writeln!(
             out,
-            "    OptionMeta {{ name: \"{name}\", opt_type: {type_str}, default_value: {default_str}, min: {min_str}, max: {max_str}, negate: {negate}, reset: {reset}, deprecated: false, internal: {internal}, secure: {secure}, group: {group_str}, section: {section_str}, beta: {beta} }},"
+            "    OptionMeta {{ name: \"{name}\", opt_type: {type_str}, default_value: {default_str}, min: {min_str}, max: {max_str}, negate: {negate}, reset: {reset}, deprecated: false, internal: {internal}, secure: {secure}, group: {group_str}, section: {section_str}, beta: {beta}, depend: {depend_str}, command: {command_str} }},"
         )
         .unwrap();
     }

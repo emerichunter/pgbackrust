@@ -20,12 +20,26 @@ fn main() {
 
     // Parse the command line to determine the command. A parse failure predates the dispatcher
     // and keeps its own reporting (upstream runs `logInit()` partway through `cfgLoad()`, so its
-    // pre-log failures are not routed through `exitSafe()` either).
+    // pre-log failures are not routed through `exitSafe()` either). The error is still reported
+    // the way upstream reports it: `ERROR: [<code>]: <message>` for a name that does not resolve
+    // (command or option), and the console form (`P00  ERROR: [<code>]: <message>`) for a value
+    // that does not validate.
     let parse_result = match cfg_parse(None, &args, &CfgParseParam::default()) {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("{error}");
-            process::exit(1);
+            let code = parse_error_code(&error);
+            if parse_error_is_lookup(&error) {
+                let prefix = "ERROR: ";
+                let message = indent_continuation_lines(&error, prefix.len());
+                eprintln!("{prefix}[{code:03}]: {message}");
+            } else {
+                // The console prefix without the code, which is what upstream indents
+                // continuation lines (e.g. the HINT) to (`logPre()`/`logWriteIndent()`).
+                let prefix = "P00  ERROR: ";
+                let message = indent_continuation_lines(&error, prefix.len());
+                println!("{prefix}[{code:03}]: {message}");
+            }
+            process::exit(code);
         }
     };
 
@@ -46,35 +60,23 @@ fn main() {
 /// its failure reaches the shared error formatter. A command with no handler yet produces the
 /// upstream error for an unsupported command (`invalid command '<name>'`, code 48).
 fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
-    // Help and version do not touch configuration or the log (`help` is not ported this round).
-    match command {
-        ConfigCommand::Version => {
-            println!("pgBackRust {}", env!("CARGO_PKG_VERSION"));
-            return Ok(0);
-        }
-        ConfigCommand::Help => {
-            println!(
-                "pgBackRust {} - pgBackRest compatibility layer",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!("Usage: pgbackrust [options] command [command-options]");
-            println!();
-            println!("Commands:");
-            println!("  info     Display backup information");
-            println!("  help     Display help");
-            println!("  version  Display version");
-            return Ok(0);
-        }
-        _ => {}
-    }
-
     // Loading the configuration initializes logging and opens the command's log file
     // (`cfgLoad()` in load.c). Then the begin row is emitted, and on every exit path the end row
-    // follows (`cmdBegin()`/`cmdEnd()`).
+    // follows (`cmdBegin()`/`cmdEnd()`). `help` and `version` load the configuration too: the
+    // `version` command renders through the help renderer and reads `--output`.
     crate_config::load::cfg_load(args);
     crate_command::command::cmd_begin_try()?;
 
-    match dispatch_command(command) {
+    // A command parsed after `help` (e.g. `help backup`) sets the help flag; the command that runs
+    // is then `help`, not the parsed command (`main.c:105`: `cfgCommandHelp() ? cfgCmdHelp :
+    // cfgCommand()`).
+    let effective = if crate_config::config::cfg_command_help() {
+        ConfigCommand::Help
+    } else {
+        command
+    };
+
+    match dispatch_command(effective) {
         Ok(code) => {
             crate_command::command::cmd_end_try(None)?;
             Ok(code)
@@ -151,6 +153,11 @@ fn dispatch_command(command: ConfigCommand) -> Result<i32> {
             crate_verify::cmd_verify()?;
             Ok(0)
         }
+        // `help` and `version` are both rendered by `cmdHelp()` (`main.c:266-270`).
+        ConfigCommand::Help | ConfigCommand::Version => {
+            crate_help::cmd_help()?;
+            Ok(0)
+        }
         // A command this binary does not implement is reported exactly as upstream reports a
         // command it does not recognize (`cfgParseCmd()`, `src/config/parse.c:428`).
         _ => Err(Error::throw(
@@ -161,4 +168,36 @@ fn dispatch_command(command: ConfigCommand) -> Result<i32> {
             ),
         )),
     }
+}
+
+/// The upstream error code for a command-line parse failure.
+///
+/// `cfgParse()` throws typed errors, but the parse engine surfaces them as text (the type is
+/// carried for the command layer, not for this pre-log path). The code is what the exit status
+/// uses, so it is recovered from the message the way the error type would name it.
+fn parse_error_code(message: &str) -> i32 {
+    if message.starts_with("invalid command") {
+        48 // CommandInvalidError
+    } else if message.starts_with("invalid option") {
+        31 // OptionInvalidError
+    } else if message.contains("is not allowed for") || message.starts_with("boolean option") {
+        32 // OptionInvalidValueError
+    } else if message.starts_with("option '") {
+        31 // OptionInvalidError (must begin with --, set multiple times, ...)
+    } else {
+        1
+    }
+}
+
+/// Whether a parse failure is a name that did not resolve (reported on stderr) rather than a
+/// value that did not validate (reported on the console).
+fn parse_error_is_lookup(message: &str) -> bool {
+    message.starts_with("invalid command") || message.starts_with("invalid option")
+}
+
+/// Indent every line after the first to the width of the log prefix, the way
+/// `logWriteIndent()` (`src/common/log.c:294-329`) does.
+fn indent_continuation_lines(message: &str, indent: usize) -> String {
+    let padding = " ".repeat(indent);
+    message.replace('\n', &format!("\n{padding}"))
 }
