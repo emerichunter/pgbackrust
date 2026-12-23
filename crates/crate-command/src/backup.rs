@@ -36,10 +36,13 @@ use crate_info::info_backup::{
 };
 use crate_info::info_pg::pg_version_to_str;
 use crate_info::manifest::{
-    BackupType, Manifest, manifest_build_complete, manifest_build_incr, manifest_build_validate,
-    manifest_load_file_cipher, manifest_new_build, manifest_path_pg, manifest_validate,
+    BackupType, Manifest, ManifestBlockIncrAgeMap, ManifestBlockIncrChecksumSizeMap,
+    ManifestBlockIncrMap, ManifestBlockIncrSizeMap, manifest_build_complete, manifest_build_incr,
+    manifest_build_validate, manifest_load_file_cipher, manifest_new_build, manifest_path_pg,
+    manifest_validate,
 };
 use crate_io::compress::CompressType;
+use crate_pack::{PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
@@ -53,9 +56,11 @@ use crate_types::variant::{var_bool, var_uint_force};
 use crate_crypto::cipher_block::{CipherBlock, CipherBlockHeader, CipherMode, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1, hash_one};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
+use crate_crypto::{CIPHER_MODE_ENCRYPT, decrypt_one_shot_raw};
 use crate_format::format::REPOSITORY_FORMAT_6;
 use crate_system::time::epoch_to_parts;
 
+use crate::block_incr::{BlockIncrNew, block_incr_new};
 use crate::stanza::{cipher_spec_gen, pg_control_from_path};
 
 const BACKUP_MANIFEST: &str = "backup.manifest";
@@ -63,6 +68,10 @@ const BACKUP_MANIFEST_EXT: &str = "manifest";
 const INFO_BACKUP: &str = "backup.info";
 const INFO_ARCHIVE: &str = "archive.info";
 const COMPRESS_EXT_GZ: &str = ".gz";
+
+/// `BACKUP_BLOCK_INCR_EXT` — the repository extension of a block-incremental file
+/// (`command/backup/common.h`).
+const BACKUP_BLOCK_INCR_EXT: &str = ".pgbi";
 
 const BACKUP_TYPE_FULL: u32 = 0;
 const BACKUP_TYPE_DIFF: u32 = 1;
@@ -97,6 +106,16 @@ pub fn cmd_backup() -> Result<()> {
     };
     validate_compress_level(compress, compress_level)?;
     let archive_timeout = cfg_option_uint64(ConfigOption::ArchiveTimeout);
+
+    // Block incremental (`--repo-block`). The size map is built from the internal
+    // `repo-block-size-map` options when set, otherwise the upstream defaults; the port has the
+    // defaults only because the hash options are not wired into the config layer yet.
+    let block_incr = cfg_option_bool(ConfigOption::RepoBlock);
+    let block_incr_map = if block_incr {
+        Some(default_block_incr_map())
+    } else {
+        None
+    };
 
     // Repository cipher, `cfgCipherSpecMainIdx()`. Its digest is unset because the format of the
     // file it opens decides the digest; the info files it encrypts supply their own. An unset
@@ -270,8 +289,8 @@ HINT: this may be a symptom of repository corruption!",
         online,
         checksum_page,
         false,
-        false,
-        None,
+        block_incr,
+        block_incr_map.as_ref(),
         if exclude.is_empty() {
             None
         } else {
@@ -323,6 +342,17 @@ HINT: this may be a symptom of repository corruption!",
     // Create every path in the manifest, as an unbundled full backup does upstream.
     create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
 
+    // Super block size: the full-backup default is 1MiB, other backups use 256KiB. The generated
+    // option metadata for `repo-block-size-super-full` (which `inherit`s its type) carries no type,
+    // so the config layer keeps it as a string; parse it here.
+    let block_incr_size_super = if !block_incr {
+        0
+    } else if backup_type == BackupType::Full {
+        parse_size_option(&cfg_option_str(ConfigOption::RepoBlockSizeSuperFull))?
+    } else {
+        cfg_option_uint64(ConfigOption::RepoBlockSizeSuper)
+    };
+
     // Copy the tree through the compression filter, recording the raw and repo checksums.
     copy_manifest_files(
         &mut manifest,
@@ -330,10 +360,13 @@ HINT: this may be a symptom of repository corruption!",
             storage: &storage,
             pg_storage: &pg_storage,
             backup_path: &format!("{backup_dir}/{label}"),
+            backup_dir: &backup_dir,
             compress,
             compress_level,
             buffer_size: cfg_option_uint64(ConfigOption::BufferSize) as usize,
             cipher: &file_cipher,
+            block_incr,
+            block_incr_size_super,
         },
     )?;
 
@@ -531,6 +564,64 @@ fn backup_type_suffix(backup_type: BackupType) -> char {
         BackupType::Diff => 'D',
         BackupType::Incr => 'I',
     }
+}
+
+/// Parse a size option value the way `cfgParseSize()` does (`config/common.c:58`).
+///
+/// The generated option metadata for `repo-block-size-super-full` carries no type because the
+/// option `inherit`s it, so the config layer stores the value as a string; this parses it. The
+/// units and multipliers are upstream's: `b`, `k`/`ki`/`kib`, `m`/`mi`/`mib`, `g`, `t`, `p`.
+///
+/// # Errors
+/// `option-invalid-value` when the value is not a number followed by a valid unit.
+fn parse_size_option(value: &str) -> Result<u64> {
+    let lower = value.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let size = bytes.len();
+
+    let invalid = || {
+        Error::throw(
+            error_type("option-invalid-value"),
+            format!("'{value}' is not valid for 'repo-block-size-super-full' option"),
+        )
+    };
+
+    // Locate the qualifier letter (`cfgParseSize`).
+    let chr_pos = if size >= 2 && bytes[size - 1] == b'b' {
+        if bytes[size - 2].is_ascii_digit() {
+            size - 1
+        } else if bytes[size - 2] == b'i' {
+            size.saturating_sub(3)
+        } else {
+            size - 2
+        }
+    } else if size >= 1 && !bytes[size - 1].is_ascii_digit() {
+        size - 1
+    } else {
+        usize::MAX
+    };
+
+    let (multiplier, truncate_at): (u64, usize) = if chr_pos == usize::MAX {
+        (1, size)
+    } else {
+        let multiplier = match bytes[chr_pos] {
+            b'b' => 1,
+            b'k' => 1024,
+            b'm' => 1024 * 1024,
+            b'g' => 1024 * 1024 * 1024,
+            b't' => 1024u64 * 1024 * 1024 * 1024,
+            b'p' => 1024u64 * 1024 * 1024 * 1024 * 1024,
+            _ => return Err(invalid()),
+        };
+        (multiplier, chr_pos)
+    };
+
+    let number = lower
+        .get(..truncate_at)
+        .and_then(|prefix| prefix.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+
+    Ok(number * multiplier)
 }
 
 /// Find the compatible prior backup and load its manifest.
@@ -1071,10 +1162,13 @@ struct CopyManifestFiles<'a> {
     storage: &'a PosixStorage,
     pg_storage: &'a PosixStorage,
     backup_path: &'a str,
+    backup_dir: &'a str,
     compress: CompressType,
     compress_level: i32,
     buffer_size: usize,
     cipher: &'a CipherSpec,
+    block_incr: bool,
+    block_incr_size_super: u64,
 }
 
 fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) -> Result<()> {
@@ -1082,15 +1176,22 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         storage,
         pg_storage,
         backup_path,
+        backup_dir,
         compress,
         compress_level,
         buffer_size,
         cipher,
+        block_incr,
+        block_incr_size_super,
     } = context;
     let mut missing: Vec<String> = Vec::new();
 
+    // The current backup's index in the reference list. Every block a block-incremental file
+    // stores fresh in this backup is tagged with it.
+    let reference = manifest.reference_list.size().saturating_sub(1);
+
     for idx in 0..manifest.file_total() {
-        let file = manifest.file(idx as u32);
+        let file = manifest.file(idx as u32).clone();
         if !file.copy {
             continue;
         }
@@ -1118,6 +1219,63 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             }
         }
 
+        // A block-incremental file is copied through the block-incremental filter into a `.pgbi`
+        // file: the super block list followed by the block map. The map of the prior backup, when
+        // the file has one, is read from the prior backup's `.pgbi` file so unchanged blocks can
+        // be stored as references instead of being copied again.
+        if block_incr && file.block_incr_size > 0 {
+            let prior_map = match file.reference.as_ref() {
+                Some(prior_label) if file.block_incr_map_size > 0 => {
+                    let prior_relative = format!(
+                        "{backup_dir}/{}/{}{}",
+                        prior_label.log_text(),
+                        file.name.log_text(),
+                        BACKUP_BLOCK_INCR_EXT
+                    );
+                    let offset = file.size_repo - file.block_incr_map_size;
+                    Some(read_repo_range(
+                        storage,
+                        &prior_relative,
+                        offset,
+                        file.block_incr_map_size,
+                        cipher,
+                    )?)
+                }
+                _ => None,
+            };
+
+            let repo_relative = format!(
+                "{backup_path}/{}{}",
+                file.name.log_text(),
+                BACKUP_BLOCK_INCR_EXT
+            );
+            let copied = copy_file_block_incr(BlockIncrCopy {
+                storage,
+                source: &source,
+                repo_relative: &repo_relative,
+                compress,
+                compress_level,
+                cipher,
+                block_size: file.block_incr_size as usize,
+                checksum_size: file.block_incr_checksum_size as usize,
+                super_size: block_incr_size_super,
+                reference,
+                prior_map,
+                buffer_size,
+            })?;
+
+            let mut updated = file.clone();
+            updated.size = copied.raw_size;
+            updated.size_original = copied.raw_size;
+            updated.size_repo = copied.repo_size;
+            updated.checksum_sha1 = Some(copied.raw_checksum);
+            updated.checksum_repo_sha1 = Some(copied.repo_checksum);
+            updated.reference = None;
+            updated.block_incr_map_size = copied.map_size;
+            manifest.file_update(&updated);
+            continue;
+        }
+
         let repo_relative = format!(
             "{backup_path}/{}{}",
             file.name.log_text(),
@@ -1133,8 +1291,7 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             cipher,
         )?;
 
-        let updated = manifest.file(idx as u32);
-        let mut updated = updated.clone();
+        let mut updated = file.clone();
         updated.size = copied.raw_size;
         updated.size_original = copied.raw_size;
         updated.size_repo = copied.repo_size;
@@ -1149,6 +1306,329 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
     }
 
     Ok(())
+}
+
+/// The upstream default block incremental size map (`backup/option.c.inc`), used when the internal
+/// `repo-block-size-map`, `repo-block-age-map` and `repo-block-checksum-size-map` options are not
+/// set. Entries are ordered largest first, the order `manifestBuildBlockIncrSize()` expects.
+fn default_block_incr_map() -> ManifestBlockIncrMap {
+    const KIB: u32 = 1024;
+    const MIB: u32 = 1024 * 1024;
+    const SEC_PER_DAY: u32 = 86_400;
+
+    ManifestBlockIncrMap {
+        size_map: vec![
+            ManifestBlockIncrSizeMap {
+                file_size: 914 * MIB,
+                block_size: 88 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 740 * MIB,
+                block_size: 80 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 585 * MIB,
+                block_size: 72 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 448 * MIB,
+                block_size: 64 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 329 * MIB,
+                block_size: 56 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 228 * MIB,
+                block_size: 48 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 146 * MIB,
+                block_size: 40 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 96 * MIB,
+                block_size: 32 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 43 * MIB,
+                block_size: 24 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 11 * MIB,
+                block_size: 16 * KIB,
+            },
+            ManifestBlockIncrSizeMap {
+                file_size: 16 * KIB,
+                block_size: 8 * KIB,
+            },
+        ],
+        age_map: vec![
+            ManifestBlockIncrAgeMap {
+                file_age: 4 * 7 * SEC_PER_DAY,
+                block_multiplier: 0,
+            },
+            ManifestBlockIncrAgeMap {
+                file_age: 2 * 7 * SEC_PER_DAY,
+                block_multiplier: 4,
+            },
+            ManifestBlockIncrAgeMap {
+                file_age: 7 * SEC_PER_DAY,
+                block_multiplier: 2,
+            },
+        ],
+        checksum_size_map: vec![
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: 4 * MIB,
+                checksum_size: 12,
+            },
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: 2 * MIB,
+                checksum_size: 11,
+            },
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: MIB,
+                checksum_size: 10,
+            },
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: 512 * KIB,
+                checksum_size: 9,
+            },
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: 128 * KIB,
+                checksum_size: 8,
+            },
+            ManifestBlockIncrChecksumSizeMap {
+                block_size: 32 * KIB,
+                checksum_size: 7,
+            },
+        ],
+    }
+}
+
+/// Build a `cipherBlockNewP()` parameter pack: `u64 mode`, the inline cipher spec, `u32 header`.
+///
+/// The block-incremental filter stores the encrypt filter's parameters and rebuilds the cipher for
+/// every super block.
+///
+/// # Errors
+/// Any pack write error.
+fn cipher_block_param_list(cipher: &CipherSpec, header: CipherBlockHeader) -> Result<Vec<u8>> {
+    let mut writer = PackWrite::new(0);
+    writer.write_u64(CIPHER_MODE_ENCRYPT, WriteParam::Default)?;
+    cipher.pack(&mut writer)?;
+    writer.write_u32(
+        match header {
+            CipherBlockHeader::None => 1,
+            CipherBlockHeader::Magic => 0,
+        },
+        WriteParam::Default,
+    )?;
+    writer.write_end()?;
+
+    Ok(writer.result().to_vec())
+}
+
+/// Read `size` bytes at `offset` from a repository file and decrypt them with `cipher`.
+///
+/// This is the prior block map of a referenced file. Upstream reads it through a multi-read and
+/// decrypts with the backup set's cipher (the whole set shares one key).
+///
+/// # Errors
+/// `file-read` when the file cannot be opened or is shorter than expected, and any crypto error.
+fn read_repo_range(
+    storage: &PosixStorage,
+    path: &str,
+    offset: u64,
+    size: u64,
+    cipher: &CipherSpec,
+) -> Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let abs = storage_abs(storage, path);
+    let mut file = std::fs::File::open(&abs).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{path}' for read"),
+        )
+    })?;
+    file.seek(SeekFrom::Start(offset)).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-read"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to seek file '{path}'"),
+        )
+    })?;
+
+    let mut buffer = vec![0u8; size as usize];
+    file.read_exact(&mut buffer).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-read"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to read file '{path}'"),
+        )
+    })?;
+
+    if cipher.cipher_type() == CIPHER_TYPE_NONE {
+        Ok(buffer)
+    } else {
+        decrypt_one_shot_raw(cipher.pass(), cipher.digest(), &buffer)
+    }
+}
+
+/// Inputs for [`copy_file_block_incr`].
+struct BlockIncrCopy<'a> {
+    storage: &'a PosixStorage,
+    source: &'a str,
+    repo_relative: &'a str,
+    compress: CompressType,
+    compress_level: i32,
+    cipher: &'a CipherSpec,
+    block_size: usize,
+    checksum_size: usize,
+    super_size: u64,
+    reference: u32,
+    prior_map: Option<Vec<u8>>,
+    buffer_size: usize,
+}
+
+/// The product of a block-incremental copy.
+struct BlockIncrCopied {
+    /// SHA-1 over the raw source bytes.
+    raw_checksum: Vec<u8>,
+    /// Raw source size.
+    raw_size: u64,
+    /// Size of the stored bytes (super block list plus map).
+    repo_size: u64,
+    /// SHA-1 over the stored bytes.
+    repo_checksum: Vec<u8>,
+    /// Size of the stored block map.
+    map_size: u64,
+}
+
+/// Copy one source file into the repository through the block-incremental filter.
+///
+/// The super blocks are compressed and encrypted by the filter; the map is encrypted but never
+/// compressed. The stored bytes are hashed for `repo-checksum`, the raw bytes for `checksum`.
+fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
+    use std::io::Read as _;
+
+    let BlockIncrCopy {
+        storage,
+        source,
+        repo_relative,
+        compress,
+        compress_level,
+        cipher,
+        block_size,
+        checksum_size,
+        super_size,
+        reference,
+        prior_map,
+        buffer_size,
+    } = context;
+
+    let mut input = std::fs::File::open(source).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{source}' for read"),
+        )
+    })?;
+
+    let opts = write_options_default();
+    let mut write = storage.new_write(repo_relative, &opts);
+    write.set_compression(None);
+    write.open()?;
+
+    // Block incremental compresses each super block with the raw codec (no wrapper) and encrypts
+    // with no header, so the super block is a bare stream inside the `.pgbi` file.
+    let compress_filter = if compress == CompressType::None {
+        None
+    } else {
+        Some(compress.compress_filter(compress_level, true)?)
+    };
+    let encrypt_param = if cipher.cipher_type() == CIPHER_TYPE_NONE {
+        None
+    } else {
+        Some(cipher_block_param_list(cipher, CipherBlockHeader::None)?)
+    };
+
+    let prior_buffer = prior_map.as_deref().map(Buffer::from_bytes);
+
+    let mut filter = block_incr_new(BlockIncrNew {
+        super_block_size: super_size,
+        block_size,
+        checksum_size,
+        reference,
+        bundle_id: 0,
+        bundle_offset: 0,
+        block_map_prior: prior_buffer.as_ref(),
+        compress: compress_filter.as_deref(),
+        encrypt_param: encrypt_param.as_deref(),
+    });
+
+    let mut raw_hash = CryptoHash::new(HASH_TYPE_SHA1)?;
+    let mut repo_hash = CryptoHash::new(HASH_TYPE_SHA1)?;
+    let mut raw_size = 0u64;
+    let mut repo_size = 0u64;
+
+    // Write whatever the filter has emitted so far.
+    let mut emit =
+        |output: &Buffer, repo_hash: &mut CryptoHash, repo_size: &mut u64| -> Result<()> {
+            if output.used() > 0 {
+                repo_hash.update(output.bytes());
+                *repo_size += output.used() as u64;
+                write.write(output.bytes())?;
+            }
+            Ok(())
+        };
+
+    let mut chunk = vec![0u8; buffer_size.max(1)];
+    loop {
+        let read = input.read(&mut chunk).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-read"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to read file '{source}'"),
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+
+        raw_size += read as u64;
+        raw_hash.update(&chunk[..read]);
+
+        let mut output = Buffer::new(64 * 1024);
+        filter.process_in_out(Some(&Buffer::from_bytes(&chunk[..read])), &mut output);
+        emit(&output, &mut repo_hash, &mut repo_size)?;
+    }
+
+    // Flush: the partial block, the open super block and the block map.
+    loop {
+        let mut output = Buffer::new(64 * 1024);
+        filter.process_in_out(None, &mut output);
+        emit(&output, &mut repo_hash, &mut repo_size)?;
+        if filter.done() {
+            break;
+        }
+    }
+
+    write.close()?;
+
+    let result = filter.result().expect("block incremental result");
+    let mut reader = PackRead::new(&result);
+    let map_size = reader.read_u64(ReadParam::Default)?;
+
+    Ok(BlockIncrCopied {
+        raw_checksum: raw_hash.final_hash(),
+        raw_size,
+        repo_size,
+        repo_checksum: repo_hash.final_hash(),
+        map_size,
+    })
 }
 
 /// Inputs for [`backup_file_put`] beyond the manifest and the content name.

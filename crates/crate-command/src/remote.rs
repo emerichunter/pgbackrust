@@ -40,7 +40,9 @@ use crate_types::variant::{
 
 use crate::archive::lock_stop_test;
 use crate::block_checksum::{BLOCK_CHECKSUM_FILTER_TYPE, block_checksum_new_pack};
+use crate::block_incr::{BLOCK_INCR_FILTER_TYPE, block_incr_new_pack};
 use crate::lock::cmd_lock_acquire_p;
+use crate::page_checksum::{PAGE_CHECKSUM_FILTER_TYPE, page_checksum_new_pack};
 use crate_format::cipher_block_format::{
     CIPHER_BLOCK_FORMAT_FILTER_TYPE, CIPHER_BLOCK_FORMAT_HEADER_FILTER_TYPE,
     cipher_block_format_header_new_pack, cipher_block_format_new_pack,
@@ -164,14 +166,24 @@ fn command_remote_handler_list() -> Vec<ProtocolServerHandler> {
 
 /// The remote filter handler list (`storageRemoteFilterHandler`, `remote.c:40-51`).
 ///
-/// These are the filter handlers this port has: block-checksum, the cipher-block-format pair (both
-/// live in `crate-format`), and the sink/size filters. The crypto-hash, page-checksum and
-/// block-increment filters arrive with the filters themselves.
+/// These are the filter handlers this port has: block-checksum, block-increment, page-checksum,
+/// the cipher-block-format pair (both live in `crate-format`), and the sink/size filters. The
+/// crypto-hash filter arrives with its `Filter` implementation.
 fn storage_remote_filter_handler() -> Vec<StorageRemoteFilterHandler> {
     vec![
         StorageRemoteFilterHandler {
             filter_type: BLOCK_CHECKSUM_FILTER_TYPE,
             handler_param: Some(Box::new(block_checksum_new_pack)),
+            handler_no_param: None,
+        },
+        StorageRemoteFilterHandler {
+            filter_type: BLOCK_INCR_FILTER_TYPE,
+            handler_param: Some(Box::new(block_incr_new_pack)),
+            handler_no_param: None,
+        },
+        StorageRemoteFilterHandler {
+            filter_type: PAGE_CHECKSUM_FILTER_TYPE,
+            handler_param: Some(Box::new(page_checksum_new_pack)),
             handler_no_param: None,
         },
         StorageRemoteFilterHandler {

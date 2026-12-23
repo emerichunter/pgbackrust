@@ -93,6 +93,13 @@ impl BlockMap {
         &self.items[idx]
     }
 
+    /// Get a mutable item by index. The block-incremental writer fills in each item's stored size
+    /// and super block size once the super block it belongs to is closed.
+    #[must_use]
+    pub fn get_mut(&mut self, idx: usize) -> &mut BlockMapItem {
+        &mut self.items[idx]
+    }
+
     /// Number of items, `blockMapSize()`.
     #[must_use]
     pub fn size(&self) -> usize {
