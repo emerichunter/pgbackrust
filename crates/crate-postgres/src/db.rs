@@ -20,6 +20,7 @@ use crate::client::PgClient;
 use crate::control::PgControl;
 use crate::lsn::Lsn;
 use crate::version::{PG_VERSION_14, PG_VERSION_15, pg_version_from_server_num};
+use crate_error::{Error, Result, error_type};
 
 /// Result of starting an online backup.
 #[derive(Debug, Clone)]
@@ -77,7 +78,7 @@ impl Db {
     /// Sets `search_path` and `client_encoding` as upstream `dbOpen()` does, then reads
     /// `server_version_num`, `pg_is_in_recovery()`, and `pg_control` to determine the
     /// cluster state.
-    pub fn open(pgdata: &Path, database: &str, user: &str) -> Result<Self, String> {
+    pub fn open(pgdata: &Path, database: &str, user: &str) -> Result<Self> {
         let mut client = PgClient::connect(pgdata, database, user)?;
 
         client.simple_query("set search_path = 'pg_catalog'")?;
@@ -91,9 +92,19 @@ impl Db {
             .rows
             .first()
             .and_then(|row| row.first())
-            .ok_or_else(|| "server_version_num query returned no rows".to_string())?
+            .ok_or_else(|| {
+                Error::throw(
+                    error_type("db-query"),
+                    "server_version_num query returned no rows",
+                )
+            })?
             .parse()
-            .map_err(|error| format!("unable to parse server_version_num: {error}"))?;
+            .map_err(|error| {
+                Error::throw(
+                    error_type("db-query"),
+                    format!("unable to parse server_version_num: {error}"),
+                )
+            })?;
 
         let pg_version = pg_version_from_server_num(server_version_num);
 
@@ -170,11 +181,7 @@ impl Db {
     ///
     /// Parity: `dbBackupStart()` — issues `pg_backup_start(label, start_fast)` on
     /// PostgreSQL 15+, else `pg_start_backup(label, start_fast, false)`.
-    pub fn backup_start(
-        &mut self,
-        label: &str,
-        start_fast: bool,
-    ) -> Result<BackupStartResult, String> {
+    pub fn backup_start(&mut self, label: &str, start_fast: bool) -> Result<BackupStartResult> {
         let query = backup_start_query(self.pg_version, label, start_fast);
         let result = self.client.simple_query(&query)?;
 
@@ -185,10 +192,15 @@ impl Db {
         let row = result
             .rows
             .first()
-            .ok_or_else(|| "backup start returned no rows".to_string())?;
+            .ok_or_else(|| Error::throw(error_type("db-query"), "backup start returned no rows"))?;
         let lsn = row
             .first()
-            .ok_or_else(|| "backup start returned no LSN column".to_string())?
+            .ok_or_else(|| {
+                Error::throw(
+                    error_type("db-query"),
+                    "backup start returned no LSN column",
+                )
+            })?
             .parse::<Lsn>()?;
         let wal_segment_name = row.get(1).cloned().unwrap_or_default();
 
@@ -202,7 +214,7 @@ impl Db {
     /// contents the backup command writes to the repository.
     ///
     /// Parity: `dbBackupStop()` — issues `pg_backup_stop(false)` on PostgreSQL 15+.
-    pub fn backup_stop(&mut self) -> Result<BackupStopResult, String> {
+    pub fn backup_stop(&mut self) -> Result<BackupStopResult> {
         let query = backup_stop_query(self.pg_version);
         let result = self.client.simple_query(&query)?;
 
@@ -211,10 +223,12 @@ impl Db {
         let row = result
             .rows
             .first()
-            .ok_or_else(|| "backup stop returned no rows".to_string())?;
+            .ok_or_else(|| Error::throw(error_type("db-query"), "backup stop returned no rows"))?;
         let lsn = row
             .first()
-            .ok_or_else(|| "backup stop returned no LSN column".to_string())?
+            .ok_or_else(|| {
+                Error::throw(error_type("db-query"), "backup stop returned no LSN column")
+            })?
             .parse::<Lsn>()?;
         let wal_segment_name = row.get(1).cloned().unwrap_or_default();
         let backup_label = row.get(2).cloned().unwrap_or_default();
@@ -238,7 +252,7 @@ impl Db {
     /// Parity: the `oid` and `datname` columns upstream `dbList()` selects; the
     /// `datlastsysoid` column is a manifest concern (system-database distinction) and is
     /// deferred to the backup-command work.
-    pub fn databases(&mut self) -> Result<Vec<(u32, String)>, String> {
+    pub fn databases(&mut self) -> Result<Vec<(u32, String)>> {
         let result = self
             .client
             .simple_query("select oid, datname from pg_database order by oid")?;
@@ -249,13 +263,17 @@ impl Db {
             .map(|row| {
                 let oid: u32 = row
                     .first()
-                    .ok_or_else(|| "database row has no oid".to_string())?
+                    .ok_or_else(|| Error::throw(error_type("db-query"), "database row has no oid"))?
                     .parse()
-                    .map_err(|error| format!("unable to parse database oid: {error}"))?;
-                let name = row
-                    .get(1)
-                    .cloned()
-                    .ok_or_else(|| "database row has no name".to_string())?;
+                    .map_err(|error| {
+                        Error::throw(
+                            error_type("db-query"),
+                            format!("unable to parse database oid: {error}"),
+                        )
+                    })?;
+                let name = row.get(1).cloned().ok_or_else(|| {
+                    Error::throw(error_type("db-query"), "database row has no name")
+                })?;
                 Ok((oid, name))
             })
             .collect()
@@ -264,7 +282,7 @@ impl Db {
     /// List cluster tablespaces as `(oid, name)` pairs.
     ///
     /// Parity: `dbTablespaceList()` — `select oid::oid, spcname::text from pg_catalog.pg_tablespace`.
-    pub fn tablespaces(&mut self) -> Result<Vec<(u32, String)>, String> {
+    pub fn tablespaces(&mut self) -> Result<Vec<(u32, String)>> {
         let result = self
             .client
             .simple_query("select oid::oid, spcname::text from pg_catalog.pg_tablespace")?;
@@ -275,13 +293,19 @@ impl Db {
             .map(|row| {
                 let oid: u32 = row
                     .first()
-                    .ok_or_else(|| "tablespace row has no oid".to_string())?
+                    .ok_or_else(|| {
+                        Error::throw(error_type("db-query"), "tablespace row has no oid")
+                    })?
                     .parse()
-                    .map_err(|error| format!("unable to parse tablespace oid: {error}"))?;
-                let name = row
-                    .get(1)
-                    .cloned()
-                    .ok_or_else(|| "tablespace row has no name".to_string())?;
+                    .map_err(|error| {
+                        Error::throw(
+                            error_type("db-query"),
+                            format!("unable to parse tablespace oid: {error}"),
+                        )
+                    })?;
+                let name = row.get(1).cloned().ok_or_else(|| {
+                    Error::throw(error_type("db-query"), "tablespace row has no name")
+                })?;
                 Ok((oid, name))
             })
             .collect()
@@ -291,7 +315,7 @@ impl Db {
     ///
     /// This is the small surface the backup command needs for `archive_mode` and
     /// `archive_command`; it is not a general settings API.
-    pub fn setting(&mut self, name: &str) -> Result<Option<String>, String> {
+    pub fn setting(&mut self, name: &str) -> Result<Option<String>> {
         let query = format!(
             "select setting from pg_catalog.pg_settings where name = '{}'",
             escape_sql_literal(name)
@@ -303,7 +327,7 @@ impl Db {
     /// Name of the WAL segment PostgreSQL is currently inserting into.
     ///
     /// Parity: the `pg_walfile_name(pg_current_wal_insert_lsn())` query in `dbBackupStart()`.
-    pub fn current_wal_segment(&mut self) -> Result<String, String> {
+    pub fn current_wal_segment(&mut self) -> Result<String> {
         let result = self.client.simple_query(
             "select pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_insert_lsn())::text",
         )?;
@@ -311,7 +335,12 @@ impl Db {
             .rows
             .first()
             .and_then(|row| row.first().cloned())
-            .ok_or_else(|| "current WAL segment query returned no rows".to_string())
+            .ok_or_else(|| {
+                Error::throw(
+                    error_type("db-query"),
+                    "current WAL segment query returned no rows",
+                )
+            })
     }
 
     /// Force a WAL segment switch and return the segment that should have been archived.
@@ -323,7 +352,7 @@ impl Db {
     /// the segment and `pg_switch_wal` returns the start-of-current-segment boundary.
     ///
     /// Parity: `dbWalSwitch()`.
-    pub fn wal_switch(&mut self) -> Result<String, String> {
+    pub fn wal_switch(&mut self) -> Result<String> {
         // Create a restore point to ensure current WAL will be archived
         self.client.simple_query(
             "select pg_catalog.pg_create_restore_point('pgBackRest Archive Check')::text",
@@ -336,24 +365,29 @@ impl Db {
               from pg_catalog.pg_switch_wal() as lsn",
         )?;
 
-        let row = result
-            .rows
-            .first()
-            .ok_or_else(|| "wal switch query returned no rows".to_string())?;
+        let row = result.rows.first().ok_or_else(|| {
+            Error::throw(error_type("db-query"), "wal switch query returned no rows")
+        })?;
 
-        let lsn_text = row
-            .first()
-            .ok_or_else(|| "wal switch query returned no lsn column".to_string())?;
+        let lsn_text = row.first().ok_or_else(|| {
+            Error::throw(
+                error_type("db-query"),
+                "wal switch query returned no lsn column",
+            )
+        })?;
 
-        let wal_segment_name = row
-            .get(1)
-            .ok_or_else(|| "wal switch query returned no wal_segment_name column".to_string())?;
+        let wal_segment_name = row.get(1).ok_or_else(|| {
+            Error::throw(
+                error_type("db-query"),
+                "wal switch query returned no wal_segment_name column",
+            )
+        })?;
 
         wal_switch_segment(lsn_text, wal_segment_name, self.pg_control.wal_segment_size)
     }
 
     /// List databases as `(oid, name, template0_oid)` triples, matching `dbList()`.
-    pub fn databases_with_last_system_id(&mut self) -> Result<Vec<(u32, String, u32)>, String> {
+    pub fn databases_with_last_system_id(&mut self) -> Result<Vec<(u32, String, u32)>> {
         let result = self.client.simple_query(
             "select oid::oid, datname::text, \
              (select oid::oid from pg_catalog.pg_database where datname = 'template0') \
@@ -366,18 +400,29 @@ impl Db {
             .map(|row| {
                 let oid: u32 = row
                     .first()
-                    .ok_or_else(|| "database row has no oid".to_string())?
+                    .ok_or_else(|| Error::throw(error_type("db-query"), "database row has no oid"))?
                     .parse()
-                    .map_err(|error| format!("unable to parse database oid: {error}"))?;
-                let name = row
-                    .get(1)
-                    .cloned()
-                    .ok_or_else(|| "database row has no name".to_string())?;
+                    .map_err(|error| {
+                        Error::throw(
+                            error_type("db-query"),
+                            format!("unable to parse database oid: {error}"),
+                        )
+                    })?;
+                let name = row.get(1).cloned().ok_or_else(|| {
+                    Error::throw(error_type("db-query"), "database row has no name")
+                })?;
                 let last_system_id: u32 = row
                     .get(2)
-                    .ok_or_else(|| "database row has no template0 oid".to_string())?
+                    .ok_or_else(|| {
+                        Error::throw(error_type("db-query"), "database row has no template0 oid")
+                    })?
                     .parse()
-                    .map_err(|error| format!("unable to parse template0 oid: {error}"))?;
+                    .map_err(|error| {
+                        Error::throw(
+                            error_type("db-query"),
+                            format!("unable to parse template0 oid: {error}"),
+                        )
+                    })?;
                 Ok((oid, name, last_system_id))
             })
             .collect()
@@ -393,7 +438,7 @@ impl Db {
     /// - `DbMismatchError` if the cluster's recovery state has changed (standby promoted
     ///   or primary entered recovery).
     /// - `AssertError` if a primary has switched to recovery.
-    pub fn ping(&mut self, force: bool) -> Result<(), String> {
+    pub fn ping(&mut self, force: bool) -> Result<()> {
         let time_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -412,8 +457,8 @@ impl Db {
                 .unwrap_or(false);
 
             // Make sure recovery state has not changed
-            if let Some(msg) = ping_error_message(in_recovery, self.standby) {
-                return Err(msg.to_string());
+            if let Some(error) = ping_error(in_recovery, self.standby) {
+                return Err(error);
             }
 
             self.ping_time_last = time_now;
@@ -438,11 +483,11 @@ impl Db {
         target_lsn: &str,
         target_timeline: u32,
         timeout_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         // Standby checkpoint before the backup started must be <= the target LSN.
         if self.pg_control.checkpoint > parse_lsn(target_lsn)? {
             let cp_lsn = format_lsn(self.pg_control.checkpoint);
-            return Err(checkpoint_ahead_message(&cp_lsn, target_lsn));
+            return Err(checkpoint_ahead_error(&cp_lsn, target_lsn));
         }
 
         // Loop until lsn has been reached or timeout
@@ -456,16 +501,15 @@ impl Db {
 
             // Execute the query
             let result = self.client.simple_query(&query)?;
-            let row = result
-                .rows
-                .first()
-                .ok_or_else(|| "replay wait query returned no rows".to_string())?;
+            let row = result.rows.first().ok_or_else(|| {
+                Error::throw(error_type("db-query"), "replay wait query returned no rows")
+            })?;
 
             let current_replay_lsn = row.first().cloned().unwrap_or_default();
 
             // Error when replayLsn is null which indicates that this is not a standby
             if current_replay_lsn.is_empty() || current_replay_lsn == "null" {
-                return Err(not_a_standby_error().to_string());
+                return Err(not_a_standby_error());
             }
 
             let target_reached = row.get(1).map(|v| v == "t" || v == "true").unwrap_or(false);
@@ -480,10 +524,9 @@ impl Db {
             // Check timeout
             let elapsed = std::time::Instant::now().duration_since(start);
             if elapsed.as_millis() as u64 >= timeout_ms {
-                return Err(format!(
-                    "{}\n{}",
-                    replay_timeout_message(target_lsn, replay_lsn.as_deref().unwrap_or("unknown")),
-                    REPLAY_TIMEOUT_HINTS,
+                return Err(replay_timeout_error(
+                    target_lsn,
+                    replay_lsn.as_deref().unwrap_or("unknown"),
                 ));
             }
 
@@ -506,10 +549,12 @@ impl Db {
             );
 
             let result = self.client.simple_query(&query)?;
-            let row = result
-                .rows
-                .first()
-                .ok_or_else(|| "checkpoint target query returned no rows".to_string())?;
+            let row = result.rows.first().ok_or_else(|| {
+                Error::throw(
+                    error_type("db-query"),
+                    "checkpoint target query returned no rows",
+                )
+            })?;
 
             let checkpoint_target_reached = row
                 .first()
@@ -523,7 +568,7 @@ impl Db {
 
             let elapsed = std::time::Instant::now().duration_since(start);
             if elapsed.as_millis() as u64 >= timeout_ms {
-                return Err(checkpoint_timeout_message(target_lsn, &checkpoint_lsn));
+                return Err(checkpoint_timeout_error(target_lsn, &checkpoint_lsn));
             }
 
             crate_system::time::sleep_m_sec(100);
@@ -541,7 +586,7 @@ impl Db {
 
         // Check that the timeline matches the primary
         if self.pg_control.timeline != target_timeline {
-            return Err(timeline_mismatch_message(
+            return Err(timeline_mismatch_error(
                 self.pg_control.timeline,
                 target_timeline,
             ));
@@ -615,15 +660,15 @@ fn escape_sql_literal(value: &str) -> String {
 }
 
 /// Parse an LSN from its `X/Y` text form, returning the raw u64 value.
-fn parse_lsn(lsn: &str) -> Result<u64, String> {
+fn parse_lsn(lsn: &str) -> Result<u64> {
     let parts: Vec<&str> = lsn.split('/').collect();
     if parts.len() != 2 {
-        return Err("lsn requires two parts".to_string());
+        return Err(Error::throw(error_type("format"), "lsn requires two parts"));
     }
-    let major =
-        u32::from_str_radix(parts[0].trim(), 16).map_err(|_| format!("invalid lsn '{lsn}'"))?;
-    let minor =
-        u32::from_str_radix(parts[1].trim(), 16).map_err(|_| format!("invalid lsn '{lsn}'"))?;
+    let major = u32::from_str_radix(parts[0].trim(), 16)
+        .map_err(|_| Error::throw(error_type("format"), format!("invalid lsn '{lsn}'")))?;
+    let minor = u32::from_str_radix(parts[1].trim(), 16)
+        .map_err(|_| Error::throw(error_type("format"), format!("invalid lsn '{lsn}'")))?;
     Ok((u64::from(major) << 32) | u64::from(minor))
 }
 
@@ -636,24 +681,31 @@ fn format_lsn(lsn: u64) -> String {
 // Pure helpers used by ping() / replay_wait()
 // ---------------------------------------------------------------------------
 
-/// Return the error message for a recovery-state mismatch detected by `ping()`,
-/// or `None` when the state has not changed.
+/// Return the error for a recovery-state mismatch detected by `ping()`, or `None` when the
+/// state has not changed.
+///
+/// The class matches upstream: a standby that is no longer in recovery is a `DbMismatchError`,
+/// while a primary that has switched to recovery is an `AssertError`.
 ///
 /// Parity: the two error paths in `dbPing()` (db.c).
 #[must_use]
-pub fn ping_error_message(in_recovery: bool, standby: bool) -> Option<&'static str> {
+pub fn ping_error(in_recovery: bool, standby: bool) -> Option<Error> {
     if in_recovery == standby {
         return None;
     }
     if standby {
         // Was a standby, now not in recovery → promoted
-        Some(
+        Some(Error::throw(
+            error_type("db-mismatch"),
             "standby is no longer in recovery\n\
             HINT: was the standby promoted during the backup?",
-        )
+        ))
     } else {
         // Was a primary, now in recovery → switched
-        Some("primary has switched to recovery")
+        Some(Error::throw(
+            error_type("assert"),
+            "primary has switched to recovery",
+        ))
     }
 }
 
@@ -679,60 +731,77 @@ pub fn replay_wait_query(target_lsn: &str, previous_lsn: Option<String>) -> Stri
     query
 }
 
-/// Error message when the standby checkpoint is ahead of the target LSN.
+/// `DbMismatchError` when the standby checkpoint is ahead of the target LSN.
 ///
 /// Parity: the `DbMismatchError` in `dbReplayWait()` (db.c).
 #[must_use]
-pub fn checkpoint_ahead_message(cp_lsn: &str, target_lsn: &str) -> String {
-    format!("standby checkpoint '{cp_lsn}' is ahead of target '{target_lsn}'")
+pub fn checkpoint_ahead_error(cp_lsn: &str, target_lsn: &str) -> Error {
+    Error::throw(
+        error_type("db-mismatch"),
+        format!("standby checkpoint '{cp_lsn}' is ahead of target '{target_lsn}'"),
+    )
 }
 
-/// Error message when replay LSN returns null (not a standby).
+/// `ArchiveTimeoutError` when replay LSN returns null (not a standby).
 ///
 /// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) when
 /// `replayLsn == NULL`.
 #[must_use]
-pub fn not_a_standby_error() -> &'static str {
-    "unable to query replay lsn on the standby using \
-     'pg_catalog.pg_last_wal_replay_lsn()'\n\
-     HINT: Is this a standby?"
+pub fn not_a_standby_error() -> Error {
+    Error::throw(
+        error_type("archive-timeout"),
+        "unable to query replay lsn on the standby using \
+         'pg_catalog.pg_last_wal_replay_lsn()'\n\
+         HINT: Is this a standby?",
+    )
 }
 
-/// First line of the timeout-before-replay error message.
-///
-/// The caller appends [`REPLAY_TIMEOUT_HINTS`] with a `\n` separator.
+/// `ArchiveTimeoutError` when the target LSN is not reached before the replay timeout,
+/// including the [`REPLAY_TIMEOUT_HINTS`] lines.
 ///
 /// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) when the
 /// target LSN is not reached before the timeout.
 #[must_use]
-pub fn replay_timeout_message(target_lsn: &str, reached_lsn: &str) -> String {
-    format!("timeout before standby replayed to {target_lsn} - only reached {reached_lsn}")
+pub fn replay_timeout_error(target_lsn: &str, reached_lsn: &str) -> Error {
+    Error::throw(
+        error_type("archive-timeout"),
+        format!(
+            "timeout before standby replayed to {target_lsn} - only reached {reached_lsn}\n{}",
+            REPLAY_TIMEOUT_HINTS
+        ),
+    )
 }
 
-/// HINT lines appended to the [`replay_timeout_message`].
+/// HINT lines appended to the replay-timeout error.
 ///
 /// Parity: the trailing hints in the same `ArchiveTimeoutError`.
 pub const REPLAY_TIMEOUT_HINTS: &str = "HINT: is replication running and current on the standby?\n\
      HINT: disable the 'backup-standby' option to backup directly from the primary.";
 
-/// Error message when the checkpoint LSN does not reach the target within the timeout.
+/// `ArchiveTimeoutError` when the checkpoint LSN does not reach the target within the timeout.
 ///
 /// Parity: the `ArchiveTimeoutError` in `dbReplayWait()` (db.c) for the
 /// checkpoint target timeout.
 #[must_use]
-pub fn checkpoint_timeout_message(target_lsn: &str, reached_lsn: &str) -> String {
-    format!(
-        "timeout before standby checkpoint lsn reached {target_lsn} - only reached {reached_lsn}"
+pub fn checkpoint_timeout_error(target_lsn: &str, reached_lsn: &str) -> Error {
+    Error::throw(
+        error_type("archive-timeout"),
+        format!(
+            "timeout before standby checkpoint lsn reached {target_lsn} - only reached {reached_lsn}"
+        ),
     )
 }
 
-/// Error message when the standby timeline does not match the expected value.
+/// `DbMismatchError` when the standby timeline does not match the expected value.
 ///
 /// Parity: the `DbMismatchError` in `dbReplayWait()` (db.c) for the
 /// timeline check after the checkpoint.
 #[must_use]
-pub fn timeline_mismatch_message(timeline: u32, expected: u32) -> String {
-    format!("standby is on timeline {timeline} but expected {expected}")
+pub fn timeline_mismatch_error(timeline: u32, expected: u32) -> Error {
+    Error::throw(
+        error_type("db-mismatch"),
+        format!("standby is on timeline {timeline} but expected {expected}"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -774,7 +843,7 @@ fn wal_switch_segment(
     lsn_text: &str,
     wal_segment_name: &str,
     wal_segment_size: u32,
-) -> Result<String, String> {
+) -> Result<String> {
     let lsn: Lsn = lsn_text.parse()?;
     let timeline = crate::lsn::pg_timeline_from_wal_segment(wal_segment_name);
     Ok(crate::lsn::pg_lsn_to_wal_segment(
@@ -841,8 +910,13 @@ mod tests {
 
     #[test]
     fn test_parse_lsn_invalid() {
-        assert!(parse_lsn("0/zzz").is_err());
-        assert!(parse_lsn("0/16B3A60/3").is_err());
+        let err = parse_lsn("0/zzz").unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(err.message(), "invalid lsn '0/zzz'");
+
+        let err = parse_lsn("0/16B3A60/3").unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(err.message(), "lsn requires two parts");
     }
 
     #[test]
@@ -853,35 +927,35 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // ping_error_message
+    // ping_error
     // ---------------------------------------------------------------------------
 
     #[test]
     fn test_ping_error_message_no_change_standby() {
-        assert_eq!(ping_error_message(true, true), None);
+        assert!(ping_error(true, true).is_none());
     }
 
     #[test]
     fn test_ping_error_message_no_change_primary() {
-        assert_eq!(ping_error_message(false, false), None);
+        assert!(ping_error(false, false).is_none());
     }
 
     #[test]
     fn test_ping_error_message_standby_promoted() {
-        let msg = ping_error_message(false, true);
+        let err = ping_error(false, true).expect("standby promoted is an error");
+        assert_eq!(err.error_type(), error_type("db-mismatch"));
         assert_eq!(
-            msg,
-            Some(
-                "standby is no longer in recovery\n\
+            err.message(),
+            "standby is no longer in recovery\n\
                 HINT: was the standby promoted during the backup?",
-            ),
         );
     }
 
     #[test]
     fn test_ping_error_message_primary_switched() {
-        let msg = ping_error_message(true, false);
-        assert_eq!(msg, Some("primary has switched to recovery"));
+        let err = ping_error(true, false).expect("primary switched is an error");
+        assert_eq!(err.error_type(), error_type("assert"));
+        assert_eq!(err.message(), "primary has switched to recovery");
     }
 
     // ---------------------------------------------------------------------------
@@ -905,20 +979,27 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // checkpoint_ahead_message
+    // checkpoint_ahead_error
     // ---------------------------------------------------------------------------
 
     #[test]
     fn test_checkpoint_ahead_message_standby_ahead() {
         // Upstream vector: dbTest.c line 415
-        let msg = checkpoint_ahead_message("5/5", "4/4");
-        assert_eq!(msg, "standby checkpoint '5/5' is ahead of target '4/4'");
+        let err = checkpoint_ahead_error("5/5", "4/4");
+        assert_eq!(err.error_type(), error_type("db-mismatch"));
+        assert_eq!(
+            err.message(),
+            "standby checkpoint '5/5' is ahead of target '4/4'"
+        );
     }
 
     #[test]
     fn test_checkpoint_ahead_message_other_args() {
-        let msg = checkpoint_ahead_message("7/1", "6/FFF");
-        assert_eq!(msg, "standby checkpoint '7/1' is ahead of target '6/FFF'");
+        let err = checkpoint_ahead_error("7/1", "6/FFF");
+        assert_eq!(
+            err.message(),
+            "standby checkpoint '7/1' is ahead of target '6/FFF'"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -928,9 +1009,10 @@ mod tests {
     #[test]
     fn test_not_a_standby_error_exact_string() {
         // Upstream vector: dbTest.c line 441-442
-        let msg = not_a_standby_error();
+        let err = not_a_standby_error();
+        assert_eq!(err.error_type(), error_type("archive-timeout"));
         assert_eq!(
-            msg,
+            err.message(),
             "unable to query replay lsn on the standby using \
              'pg_catalog.pg_last_wal_replay_lsn()'\n\
              HINT: Is this a standby?"
@@ -938,25 +1020,26 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // replay_timeout_message  (main line only; HINT lines tested separately)
+    // replay_timeout_error  (main line only; HINT lines tested separately)
     // ---------------------------------------------------------------------------
 
     #[test]
     fn test_replay_timeout_message_exact_vector() {
         // Upstream vector: dbTest.c line 452 (main line before the HINTs)
-        let msg = replay_timeout_message("5/5", "5/3");
-        assert_eq!(
-            msg,
-            "timeout before standby replayed to 5/5 - only reached 5/3"
+        let err = replay_timeout_error("5/5", "5/3");
+        assert_eq!(err.error_type(), error_type("archive-timeout"));
+        assert!(
+            err.message()
+                .starts_with("timeout before standby replayed to 5/5 - only reached 5/3\n")
         );
     }
 
     #[test]
     fn test_replay_timeout_message_other_args() {
-        let msg = replay_timeout_message("1/2", "1/1");
-        assert_eq!(
-            msg,
-            "timeout before standby replayed to 1/2 - only reached 1/1"
+        let err = replay_timeout_error("1/2", "1/1");
+        assert!(
+            err.message()
+                .starts_with("timeout before standby replayed to 1/2 - only reached 1/1\n")
         );
     }
 
@@ -978,13 +1061,9 @@ mod tests {
     #[test]
     fn test_replay_timeout_full_message_matches_upstream() {
         // Upstream vector: dbTest.c lines 452-454 (the complete error string)
-        let full = format!(
-            "{}\n{}",
-            replay_timeout_message("5/5", "5/3"),
-            REPLAY_TIMEOUT_HINTS
-        );
+        let err = replay_timeout_error("5/5", "5/3");
         assert_eq!(
-            full,
+            err.message(),
             "timeout before standby replayed to 5/5 - only reached 5/3\n\
              HINT: is replication running and current on the standby?\n\
              HINT: disable the 'backup-standby' option to backup directly from the primary."
@@ -992,43 +1071,45 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // checkpoint_timeout_message
+    // checkpoint_timeout_error
     // ---------------------------------------------------------------------------
 
     #[test]
     fn test_checkpoint_timeout_message_exact_vector() {
         // Upstream vector: dbTest.c line 466
-        let msg = checkpoint_timeout_message("5/5", "5/4");
+        let err = checkpoint_timeout_error("5/5", "5/4");
+        assert_eq!(err.error_type(), error_type("archive-timeout"));
         assert_eq!(
-            msg,
+            err.message(),
             "timeout before standby checkpoint lsn reached 5/5 - only reached 5/4"
         );
     }
 
     #[test]
     fn test_checkpoint_timeout_message_other_args() {
-        let msg = checkpoint_timeout_message("X/1", "X/0");
+        let err = checkpoint_timeout_error("X/1", "X/0");
         assert_eq!(
-            msg,
+            err.message(),
             "timeout before standby checkpoint lsn reached X/1 - only reached X/0"
         );
     }
 
     // ---------------------------------------------------------------------------
-    // timeline_mismatch_message
+    // timeline_mismatch_error
     // ---------------------------------------------------------------------------
 
     #[test]
     fn test_timeline_mismatch_message_exact_vector() {
         // Upstream vector: dbTest.c line 492
-        let msg = timeline_mismatch_message(6, 77);
-        assert_eq!(msg, "standby is on timeline 6 but expected 77");
+        let err = timeline_mismatch_error(6, 77);
+        assert_eq!(err.error_type(), error_type("db-mismatch"));
+        assert_eq!(err.message(), "standby is on timeline 6 but expected 77");
     }
 
     #[test]
     fn test_timeline_mismatch_message_other_args() {
-        let msg = timeline_mismatch_message(42, 7);
-        assert_eq!(msg, "standby is on timeline 42 but expected 7");
+        let err = timeline_mismatch_error(42, 7);
+        assert_eq!(err.message(), "standby is on timeline 42 but expected 7");
     }
 
     // ---------------------------------------------------------------------------
@@ -1079,8 +1160,9 @@ mod tests {
     /// A malformed LSN column is an error, not a silent zero segment.
     #[test]
     fn test_wal_switch_composition_rejects_bad_lsn() {
-        assert!(
-            wal_switch_segment("not-an-lsn", "000000010000000000000001", 16 * 1024 * 1024).is_err()
-        );
+        let err =
+            wal_switch_segment("zz/zz", "000000010000000000000001", 16 * 1024 * 1024).unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(err.message(), "invalid lsn 'zz/zz'");
     }
 }

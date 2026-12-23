@@ -187,8 +187,7 @@ HINT: is this the correct stanza?",
         timestamp_start,
     )?;
 
-    let mut db = Db::open(Path::new(&pg_path), "postgres", &os_user())
-        .map_err(|message| Error::throw(error_type("db-connect"), message))?;
+    let mut db = Db::open(Path::new(&pg_path), "postgres", &os_user())?;
 
     if archive_check {
         check_archive_config(&mut db)?;
@@ -211,24 +210,18 @@ HINT: this may be a symptom of repository corruption!",
     };
 
     let wal_segment_check = if archive_check {
-        Some(
-            db.current_wal_segment()
-                .map_err(|message| Error::throw(error_type("db-query"), message))?,
-        )
+        Some(db.current_wal_segment()?)
     } else {
         None
     };
 
-    let start = db
-        .backup_start(&label, start_fast)
-        .map_err(|message| Error::throw(error_type("db-query"), message))?;
+    let start = db.backup_start(&label, start_fast)?;
 
     // If the checkpoint did not switch WAL, force a switch so the segment can prove that
     // archiving is working before the backup proceeds.
     if let Some(check) = wal_segment_check.as_ref() {
         if *check == start.wal_segment_name {
-            db.wal_switch()
-                .map_err(|message| Error::throw(error_type("db-query"), message))?;
+            db.wal_switch()?;
         }
     }
 
@@ -238,14 +231,12 @@ HINT: this may be a symptom of repository corruption!",
     }
 
     let tablespace_list: Vec<(u32, PgString)> = db
-        .tablespaces()
-        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .tablespaces()?
         .into_iter()
         .map(|(id, name)| (id, PgString::from_bytes(name.as_bytes())))
         .collect();
     let db_list: Vec<(u32, PgString, u32)> = db
-        .databases_with_last_system_id()
-        .map_err(|message| Error::throw(error_type("db-query"), message))?
+        .databases_with_last_system_id()?
         .into_iter()
         .map(|(id, name, last_system_id)| {
             (id, PgString::from_bytes(name.as_bytes()), last_system_id)
@@ -346,9 +337,7 @@ HINT: this may be a symptom of repository corruption!",
         },
     )?;
 
-    let stop = db
-        .backup_stop()
-        .map_err(|message| Error::throw(error_type("db-query"), message))?;
+    let stop = db.backup_stop()?;
 
     backup_file_put(
         &mut manifest,
@@ -774,10 +763,7 @@ fn next_backup_label(
 }
 
 fn check_archive_config(db: &mut Db) -> Result<()> {
-    let archive_mode = db
-        .setting("archive_mode")
-        .map_err(|message| Error::throw(error_type("db-query"), message))?
-        .unwrap_or_default();
+    let archive_mode = db.setting("archive_mode")?.unwrap_or_default();
     if archive_mode == "off" {
         return Err(Error::throw(
             error_type("archive-disabled"),
@@ -785,10 +771,7 @@ fn check_archive_config(db: &mut Db) -> Result<()> {
         ));
     }
 
-    let archive_command = db
-        .setting("archive_command")
-        .map_err(|message| Error::throw(error_type("db-query"), message))?
-        .unwrap_or_default();
+    let archive_command = db.setting("archive_command")?.unwrap_or_default();
     if archive_command.is_empty() {
         return Err(Error::throw(
             error_type("archive-disabled"),

@@ -92,20 +92,18 @@ fn replay_wait_on_primary_errors_not_a_standby() {
 
     // replay_wait on a primary: either the checkpoint-ahead check fires first
     // (because checkpoint > target) or the null-lsn check fires.  Both are
-    // valid failure modes — we just verify an error with a non-empty message.
-    let result = db.replay_wait("0/0", 1, 1000);
-    assert!(
-        result.is_err(),
-        "replay_wait on a primary must error: {result:?}",
-    );
+    // valid failure modes — we just verify a typed error with a non-empty message.
+    let err = db
+        .replay_wait("0/0", 1, 1000)
+        .expect_err("replay_wait on a primary must error");
 
-    // Get the error string via pattern matching
-    let msg: String = match result {
-        Err(e) => e,
-        _ => panic!("expected error but got Ok: {result:?}"),
-    };
-
+    let msg = err.message();
     assert!(!msg.is_empty(), "error message must not be empty");
+    assert!(
+        matches!(err.name(), "db-mismatch" | "archive-timeout"),
+        "replay_wait error must carry its upstream class, got: {}",
+        err.name()
+    );
 
     // The error should mention either the null-lsn query or a checkpoint ahead
     let mentions_replay_query = msg.contains("unable to query replay lsn on the standby");

@@ -2476,8 +2476,7 @@ fn restore_file(
         // buffered. Every other file streams.
         let mut data = read_plain(&repo_file, compress, cipher, file.size)?;
         verify_checksum(file, &data, &destination)?;
-        pg_control_checkpoint_invalidate(&mut data)
-            .map_err(|message| Error::throw(error_type("format"), message))?;
+        pg_control_checkpoint_invalidate(&mut data)?;
         write_file(&destination, &data, file, overwrite)?;
         return Ok(RestoreFileOutcome::default());
     }
@@ -2657,8 +2656,7 @@ fn restore_file_block_incr(
                 format!("unable to open file '{destination}' for read"),
             )
         })?;
-        pg_control_checkpoint_invalidate(&mut data)
-            .map_err(|message| Error::throw(error_type("format"), message))?;
+        pg_control_checkpoint_invalidate(&mut data)?;
         overwrite_file(destination, &data)?;
     }
 
@@ -2729,8 +2727,7 @@ fn restore_file_bundled(
     verify_checksum(file, &plain, destination)?;
 
     if invalidate_pg_control {
-        pg_control_checkpoint_invalidate(&mut plain)
-            .map_err(|message| Error::throw(error_type("format"), message))?;
+        pg_control_checkpoint_invalidate(&mut plain)?;
     }
 
     write_file(destination, &plain, file, overwrite)

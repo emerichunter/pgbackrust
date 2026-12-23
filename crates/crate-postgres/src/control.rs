@@ -15,6 +15,7 @@ use crate::version::{
     PG_VERSION_13, PG_VERSION_14, PG_VERSION_15, PG_VERSION_16, PG_VERSION_17, PG_VERSION_18,
     PG_VERSION_19, pg_version_to_str,
 };
+use crate_error::{Error, Result, error_type};
 
 /// Extracted pg_control information (matching `PgControl` in `interface.h:97-110`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,12 +161,18 @@ impl PgControl {
     ///
     /// # Errors
     ///
-    /// Returns an error string if the version is not recognized, the CRC is invalid,
-    /// the WAL segment size is out of range, the page size is invalid, or the checksum
-    /// version exceeds what we support.
-    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+    /// - `VersionNotSupportedError` when the control/catalog version pair has no layout.
+    /// - `ChecksumError` when the CRC does not match.
+    /// - `FormatError` when the buffer is too short, the WAL segment size is out of range,
+    ///   the page size is invalid, or the checksum version exceeds what we support.
+    ///
+    /// Parity: `pgControlFromBuffer()` in `interface.c:281-338`.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
         if data.len() < 16 {
-            return Err("pg_control file too short (need at least 16 bytes)".to_string());
+            return Err(Error::throw(
+                error_type("format"),
+                "pg_control file too short (need at least 16 bytes)",
+            ));
         }
 
         let control_version = u32::from_le_bytes(data[8..12].try_into().unwrap());
@@ -175,18 +182,24 @@ impl PgControl {
             .iter()
             .find(|l| l.expected_control_version == control_version && l.expected_catalog_version == catalog_version)
             .ok_or_else(|| {
-                format!(
-                    "unexpected control version = {control_version} and catalog version = {catalog_version}\n\
-                     HINT: is this version of PostgreSQL supported?\n\
-                     HINT: is pgBackRest up to date on all hosts?"
+                Error::throw(
+                    error_type("version-not-supported"),
+                    format!(
+                        "unexpected control version = {control_version} and catalog version = {catalog_version}\n\
+                         HINT: is this version of PostgreSQL supported?\n\
+                         HINT: is pgBackRest up to date on all hosts?"
+                    ),
                 )
             })?;
 
         if data.len() < layout.crc_offset + 4 {
-            return Err(format!(
-                "pg_control file too short for version {} layout (need {} bytes)",
-                pg_version_to_str(layout.pg_version),
-                layout.crc_offset + 4
+            return Err(Error::throw(
+                error_type("format"),
+                format!(
+                    "pg_control file too short for version {} layout (need {} bytes)",
+                    pg_version_to_str(layout.pg_version),
+                    layout.crc_offset + 4
+                ),
             ));
         }
 
@@ -198,11 +211,14 @@ impl PgControl {
         );
 
         if crc_calculated != crc_expected {
-            return Err(format!(
-                "calculated pg_control checksum does not match expected value\n\
-                 HINT: calculated 0x{crc_calculated:x} but expected value is 0x{crc_expected:x}\n\
-                 HINT: is pg_control corrupt?\n\
-                 HINT: does pg_control have a different layout than expected?"
+            return Err(Error::throw(
+                error_type("checksum"),
+                format!(
+                    "calculated pg_control checksum does not match expected value\n\
+                     HINT: calculated 0x{crc_calculated:x} but expected value is 0x{crc_expected:x}\n\
+                     HINT: is pg_control corrupt?\n\
+                     HINT: does pg_control have a different layout than expected?"
+                ),
             ));
         }
 
@@ -234,20 +250,27 @@ impl PgControl {
         );
 
         if !is_valid_wal_seg_size(wal_segment_size) {
-            return Err(format!(
-                "wal segment size is {wal_segment_size} but must be a power of two between 1048576 and 1073741824 inclusive"
+            return Err(Error::throw(
+                error_type("format"),
+                format!(
+                    "wal segment size is {wal_segment_size} but must be a power of two between 1048576 and 1073741824 inclusive"
+                ),
             ));
         }
 
         if !is_valid_page_size(block_size) {
-            return Err(format!(
-                "page size is {block_size} but only 1024, 2048, 4096, 8192, 16384, and 32768 are supported"
+            return Err(Error::throw(
+                error_type("format"),
+                format!(
+                    "page size is {block_size} but only 1024, 2048, 4096, 8192, 16384, and 32768 are supported"
+                ),
             ));
         }
 
         if data_checksum_version > 1 {
-            return Err(format!(
-                "page checksum version is {data_checksum_version} but must be <= 1"
+            return Err(Error::throw(
+                error_type("format"),
+                format!("page checksum version is {data_checksum_version} but must be <= 1"),
             ));
         }
 
@@ -275,9 +298,9 @@ impl PgControl {
 /// the 4-byte state and its 4-byte alignment padding, and the 8-byte pg_time_t).
 ///
 /// # Errors
-/// Returns the same parse errors as [`PgControl::from_bytes`], or a length error when the buffer
-/// cannot contain the CRC.
-pub fn pg_control_checkpoint_invalidate(data: &mut [u8]) -> Result<(), String> {
+/// Returns the same typed parse errors as [`PgControl::from_bytes`], or a `FormatError` when the
+/// buffer cannot contain the CRC.
+pub fn pg_control_checkpoint_invalidate(data: &mut [u8]) -> Result<()> {
     const CHECKPOINT_OFFSET: usize = 32;
     const PG_CONTROL_CHECKPOINT_INVALID: u64 = 0xDEAD;
 
@@ -288,10 +311,13 @@ pub fn pg_control_checkpoint_invalidate(data: &mut [u8]) -> Result<(), String> {
         .expect("parsed control version must have a layout");
 
     if data.len() < layout.crc_offset + 4 {
-        return Err(format!(
-            "pg_control file too short for version {} layout (need {} bytes)",
-            pg_version_to_str(layout.pg_version),
-            layout.crc_offset + 4
+        return Err(Error::throw(
+            error_type("format"),
+            format!(
+                "pg_control file too short for version {} layout (need {} bytes)",
+                pg_version_to_str(layout.pg_version),
+                layout.crc_offset + 4
+            ),
         ));
     }
 
@@ -408,9 +434,9 @@ pub fn pg_control_buffer_from_file(
                 // If we get the same bad data twice in a row, error
                 if let Some(ref last) = control_file_last {
                     if last == &control_file {
-                        let error_type = crate_error::error_type_by_name("format")
-                            .expect("format error type is registered");
-                        return Err(crate_error::Error::throw(error_type, err));
+                        // Rethrow the same typed error, preserving its class and message
+                        // (`RETHROW()` in `pgControlBufferFromFile()`).
+                        return Err(err);
                     }
                 }
 
@@ -434,9 +460,8 @@ pub fn pg_control_buffer_from_file(
 pub fn pg_control_from_file(
     storage: &dyn crate_storage::storage::Storage,
     pg_version_force: Option<&str>,
-) -> std::result::Result<PgControl, String> {
-    let buffer =
-        pg_control_buffer_from_file(storage, pg_version_force).map_err(|e| e.to_string())?;
+) -> Result<PgControl> {
+    let buffer = pg_control_buffer_from_file(storage, pg_version_force)?;
     // Parse from the first 512 bytes of the buffer
     PgControl::from_bytes(&buffer[..512])
 }
@@ -476,6 +501,21 @@ pub fn pg_wal_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a PostgreSQL 16 `pg_control` image with the given WAL-segment size, page size and
+    /// checksum version, and a valid CRC over the standard layout.
+    fn pg16_control(wal_seg: u32, page_size: u32, checksum_version: u32) -> [u8; 512] {
+        let mut data = [0u8; 512];
+        data[..8].copy_from_slice(&1u64.to_le_bytes());
+        data[8..12].copy_from_slice(&1300u32.to_le_bytes());
+        data[12..16].copy_from_slice(&202307071u32.to_le_bytes());
+        data[216..220].copy_from_slice(&page_size.to_le_bytes());
+        data[228..232].copy_from_slice(&wal_seg.to_le_bytes());
+        data[252..256].copy_from_slice(&checksum_version.to_le_bytes());
+        let crc = crc32c_one(&data[..288]);
+        data[288..292].copy_from_slice(&crc.to_le_bytes());
+        data
+    }
 
     #[test]
     fn test_crc32c_one() {
@@ -532,7 +572,77 @@ mod tests {
         data[8..12].copy_from_slice(&9999u32.to_le_bytes());
         data[12..16].copy_from_slice(&999999999u32.to_le_bytes());
         let err = PgControl::from_bytes(&data).unwrap_err();
-        assert!(err.contains("unexpected control version"));
+        assert_eq!(err.name(), "version-not-supported");
+        assert!(err.message().contains("unexpected control version"));
+    }
+
+    #[test]
+    fn test_unknown_version_full_message() {
+        // Upstream vector: interfaceTest.c lines 87-91
+        let mut data = [0u8; 512];
+        data[8..12].copy_from_slice(&1501u32.to_le_bytes());
+        data[12..16].copy_from_slice(&202211111u32.to_le_bytes());
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("version-not-supported"));
+        assert_eq!(
+            err.message(),
+            "unexpected control version = 1501 and catalog version = 202211111\n\
+             HINT: is this version of PostgreSQL supported?\n\
+             HINT: is pgBackRest up to date on all hosts?"
+        );
+    }
+
+    #[test]
+    fn test_checksum_error_full_message() {
+        // Upstream vector: interfaceTest.c lines 98-104 (invalid CRC)
+        let mut data = pg16_control(16 * 1024 * 1024, 8192, 0);
+        let computed = crc32c_one(&data[..288]);
+        let wrong = computed ^ 0xFFFF_FFFF;
+        data[288..292].copy_from_slice(&wrong.to_le_bytes());
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("checksum"));
+        assert_eq!(
+            err.message(),
+            format!(
+                "calculated pg_control checksum does not match expected value\n\
+                 HINT: calculated 0x{computed:x} but expected value is 0x{wrong:x}\n\
+                 HINT: is pg_control corrupt?\n\
+                 HINT: does pg_control have a different layout than expected?"
+            )
+        );
+    }
+
+    #[test]
+    fn test_wal_segment_size_format_error() {
+        // Upstream vector: interfaceTest.c lines 137-139
+        let data = pg16_control(47, 8192, 0);
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(
+            err.message(),
+            "wal segment size is 47 but must be a power of two between 1048576 and 1073741824 inclusive"
+        );
+    }
+
+    #[test]
+    fn test_page_size_format_error() {
+        // Upstream vector: interfaceTest.c lines 162-164
+        let data = pg16_control(16 * 1024 * 1024, 64 * 1024, 0);
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(
+            err.message(),
+            "page size is 65536 but only 1024, 2048, 4096, 8192, 16384, and 32768 are supported"
+        );
+    }
+
+    #[test]
+    fn test_page_checksum_version_format_error() {
+        // Upstream vector: interfaceTest.c lines 182-183
+        let data = pg16_control(16 * 1024 * 1024, 8192, 2);
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(err.message(), "page checksum version is 2 but must be <= 1");
     }
 
     #[test]

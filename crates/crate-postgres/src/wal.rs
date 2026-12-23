@@ -257,13 +257,20 @@ mod tests {
 
     #[test]
     fn test_pg_wal_from_buffer_unknown_magic() {
-        // A buffer with valid long header flag but unknown magic
+        // A buffer with a valid long header flag but an unknown magic (upstream vector: 777).
         let mut buf = vec![0u8; 512];
+        buf[0..2].copy_from_slice(&777u16.to_le_bytes());
         buf[2..4].copy_from_slice(&PG_WAL_LONG_HEADER.to_le_bytes());
 
         let err = pg_wal_from_buffer(&buf, None).unwrap_err();
         assert_eq!(err.name(), "version-not-supported");
-        assert!(err.message().contains("unexpected WAL magic"));
+        // Upstream vector: interfaceTest.c lines 471-475
+        assert_eq!(
+            err.message(),
+            "unexpected WAL magic 777\n\
+             HINT: is this version of PostgreSQL supported?\n\
+             HINT: is pgBackRest up to date on all hosts?"
+        );
     }
 
     #[test]

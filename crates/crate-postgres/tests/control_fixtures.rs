@@ -96,8 +96,14 @@ fn corrupt_control_file_is_rejected() {
 
     let err =
         PgControl::from_bytes(&data[..512]).expect_err("a corrupted control file must not parse");
+    assert_eq!(
+        err.name(),
+        "checksum",
+        "corrupt pg_control is ChecksumError"
+    );
     assert!(
-        err.contains("checksum") || err.contains("corrupt"),
-        "expected a checksum failure, got: {err}"
+        err.message().contains("checksum") || err.message().contains("corrupt"),
+        "expected a checksum failure, got: {}",
+        err.message()
     );
 }

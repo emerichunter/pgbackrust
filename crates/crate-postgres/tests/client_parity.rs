@@ -120,7 +120,9 @@ fn test_failed_query_returns_error() {
 
     let result = client.simple_query("SELECT * FROM does_not_exist");
     match result {
-        Err(msg) => {
+        Err(err) => {
+            let msg = err.message();
+            assert_eq!(err.name(), "db-query", "server error is DbQueryError");
             assert!(
                 msg.to_lowercase().contains("exist") || msg.to_lowercase().contains("relation"),
                 "error message should mention the relation does not exist, got: {msg}"

@@ -7,6 +7,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate_error::{Error, error_type};
+
 /// A PostgreSQL log sequence number, stored as its 64-bit integer form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Lsn(u64);
@@ -32,22 +34,27 @@ impl Lsn {
 }
 
 impl FromStr for Lsn {
-    type Err = String;
+    type Err = Error;
 
     /// Parse an LSN from its `X/Y` hex text form.
+    ///
+    /// # Errors
+    ///
+    /// `FormatError` when the value does not have exactly two `/`-separated parts or a part is
+    /// not hexadecimal, matching `pgLsnFromStr()`.
     ///
     /// Parity: `pgLsnFromStr()` — requires exactly two `/`-separated hex parts.
     fn from_str(lsn: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = lsn.split('/').collect();
 
         if parts.len() != 2 {
-            return Err("lsn requires two parts".to_string());
+            return Err(Error::throw(error_type("format"), "lsn requires two parts"));
         }
 
-        let major =
-            u32::from_str_radix(parts[0].trim(), 16).map_err(|_| format!("invalid lsn '{lsn}'"))?;
-        let minor =
-            u32::from_str_radix(parts[1].trim(), 16).map_err(|_| format!("invalid lsn '{lsn}'"))?;
+        let major = u32::from_str_radix(parts[0].trim(), 16)
+            .map_err(|_| Error::throw(error_type("format"), format!("invalid lsn '{lsn}'")))?;
+        let minor = u32::from_str_radix(parts[1].trim(), 16)
+            .map_err(|_| Error::throw(error_type("format"), format!("invalid lsn '{lsn}'")))?;
 
         Ok(Self((u64::from(major) << 32) | u64::from(minor)))
     }
@@ -166,16 +173,20 @@ mod tests {
 
     #[test]
     fn test_requires_two_parts() {
-        assert_eq!(
-            "0/16B3A60/2".parse::<Lsn>().unwrap_err(),
-            "lsn requires two parts"
-        );
-        assert_eq!("0".parse::<Lsn>().unwrap_err(), "lsn requires two parts");
+        let err = "0/16B3A60/2".parse::<Lsn>().unwrap_err();
+        assert_eq!(err.name(), "format");
+        assert_eq!(err.message(), "lsn requires two parts");
+
+        let err = "0".parse::<Lsn>().unwrap_err();
+        assert_eq!(err.name(), "format");
+        assert_eq!(err.message(), "lsn requires two parts");
     }
 
     #[test]
     fn test_invalid_hex() {
-        assert!("0/zzz".parse::<Lsn>().is_err());
+        let err = "0/zzz".parse::<Lsn>().unwrap_err();
+        assert_eq!(err.name(), "format");
+        assert_eq!(err.message(), "invalid lsn '0/zzz'");
     }
 
     // -----------------------------------------------------------------------

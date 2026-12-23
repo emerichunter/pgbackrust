@@ -100,10 +100,14 @@ fn backup_start_then_stop_round_trip() {
 
     // Server-verified: a second stop in the same session errors because the backup is gone.
     match db.backup_stop() {
-        Err(msg) => assert!(
-            msg.contains("not in progress"),
-            "expected a 'backup is not in progress' error, got: {msg}"
-        ),
+        Err(err) => {
+            assert_eq!(err.name(), "db-query", "server error is DbQueryError");
+            assert!(
+                err.message().contains("not in progress"),
+                "expected a 'backup is not in progress' error, got: {}",
+                err.message()
+            );
+        }
         Ok(_) => panic!("a second backup_stop must fail: the backup was already stopped"),
     }
 }
@@ -156,9 +160,11 @@ fn second_backup_on_same_session_errors() {
         .backup_start("pgbackrust-c2-double-2", false)
         .expect_err("a second backup start on the same session must fail");
 
+    assert_eq!(err.name(), "db-query", "server error is DbQueryError");
     assert!(
-        err.contains("already in progress"),
-        "expected a 'backup is already in progress' error, got: {err}"
+        err.message().contains("already in progress"),
+        "expected a 'backup is already in progress' error, got: {}",
+        err.message()
     );
 
     db.backup_stop()

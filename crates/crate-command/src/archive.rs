@@ -1434,8 +1434,7 @@ fn archive_push_check(pg_path_set: bool) -> Result<ArchivePushCheckResult> {
         let pg_path = cfg_option_str(ConfigOption::PgPath);
         let storage = PosixStorage::new(&pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
         let version_force = cfg_option_str_null(ConfigOption::PgVersionForce);
-        let control = pg_control_from_file(&storage, version_force.as_deref())
-            .map_err(|m| Error::throw(error_type("format"), m))?;
+        let control = pg_control_from_file(&storage, version_force.as_deref())?;
         result.pg_version = control.version;
         result.pg_system_id = control.system_id;
     }
@@ -2759,22 +2758,15 @@ fn compress_type_from_name(name: &str) -> CompressType {
     }
 }
 
-/// Read `pg_control` from a PostgreSQL data directory, mapping the parse error to upstream's type.
+/// Read `pg_control` from a PostgreSQL data directory. The parse error already carries upstream's
+/// class (`VersionNotSupportedError`, `ChecksumError`, or `FormatError`), so it propagates as-is.
 fn pg_control_from_pg_path(pg_path: &str) -> Result<PgControl> {
     let storage = PosixStorage::new(pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
     let version_force = cfg_option_str_null(ConfigOption::PgVersionForce);
 
     let buffer = pg_control_buffer_from_file(&storage, version_force.as_deref())?;
 
-    PgControl::from_bytes(&buffer[..512]).map_err(|message| {
-        if message.starts_with("unexpected control version") {
-            Error::throw(error_type("version-not-supported"), message)
-        } else if message.contains("checksum") {
-            Error::throw(error_type("checksum"), message)
-        } else {
-            Error::throw(error_type("format"), message)
-        }
-    })
+    PgControl::from_bytes(&buffer[..512])
 }
 
 /// List a directory that must exist (`storageListP()` with `errorOnMissing = true`).

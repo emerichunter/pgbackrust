@@ -482,15 +482,7 @@ pub fn pg_control_from_path(pg_path: &str) -> Result<PgControl> {
     })?;
 
     let control_len = data.len().min(512);
-    PgControl::from_bytes(&data[..control_len]).map_err(|message| {
-        if message.starts_with("unexpected control version") {
-            Error::throw(error_type("version-not-supported"), message)
-        } else if message.contains("checksum") {
-            Error::throw(error_type("checksum"), message)
-        } else {
-            Error::throw(error_type("format"), message)
-        }
-    })
+    PgControl::from_bytes(&data[..control_len])
 }
 
 /// Create or validate one repository's stanza.

@@ -57,10 +57,14 @@ pub const PG_VERSIONS_NEWEST_FIRST: &[u32] = &[
 ///
 /// # Errors
 ///
-/// Returns an error if the string does not match `^[0-9]+\.?[0-9]+$`.
-pub fn pg_version_from_str(version: &str) -> Result<u32, String> {
+/// `AssertError` when the string is empty or does not match `^[0-9]+[.]*[0-9]+$`, matching the
+/// upstream `THROW_FMT(AssertError, "version %s format is invalid", ...)`.
+pub fn pg_version_from_str(version: &str) -> crate_error::Result<u32> {
+    let format_error =
+        |message: String| crate_error::Error::throw(crate_error::error_type("assert"), message);
+
     if version.is_empty() {
-        return Err("version string is empty".to_string());
+        return Err(format_error("version string is empty".to_string()));
     }
 
     if version.len()
@@ -69,7 +73,7 @@ pub fn pg_version_from_str(version: &str) -> Result<u32, String> {
             .filter(|b| b.is_ascii_digit() || *b == b'.')
             .count()
     {
-        return Err(format!("version {version} format is invalid"));
+        return Err(format_error(format!("version {version} format is invalid")));
     }
 
     let parts: Vec<&str> = version.split('.').collect();
@@ -78,19 +82,19 @@ pub fn pg_version_from_str(version: &str) -> Result<u32, String> {
         1 => {
             let major: u32 = parts[0]
                 .parse()
-                .map_err(|_| format!("version {version} format is invalid"))?;
+                .map_err(|_| format_error(format!("version {version} format is invalid")))?;
             Ok(major * 10000)
         }
         2 => {
             let major: u32 = parts[0]
                 .parse()
-                .map_err(|_| format!("version {version} format is invalid"))?;
+                .map_err(|_| format_error(format!("version {version} format is invalid")))?;
             let minor: u32 = parts[1]
                 .parse()
-                .map_err(|_| format!("version {version} format is invalid"))?;
+                .map_err(|_| format_error(format!("version {version} format is invalid")))?;
             Ok(major * 10000 + minor * 100)
         }
-        _ => Err(format!("version {version} format is invalid")),
+        _ => Err(format_error(format!("version {version} format is invalid"))),
     }
 }
 
@@ -177,6 +181,18 @@ mod tests {
     }
 
     #[test]
+    fn test_pg_version_from_str_assert_class_and_message() {
+        // Upstream vectors: interfaceTest.c lines 27-28
+        let err = pg_version_from_str("9.6.4").unwrap_err();
+        assert_eq!(err.error_type(), crate_error::error_type("assert"));
+        assert_eq!(err.message(), "version 9.6.4 format is invalid");
+
+        let err = pg_version_from_str("abc").unwrap_err();
+        assert_eq!(err.error_type(), crate_error::error_type("assert"));
+        assert_eq!(err.message(), "version abc format is invalid");
+    }
+
+    #[test]
     fn test_pg_version_to_str() {
         assert_eq!(pg_version_to_str(PG_VERSION_11), "11");
         assert_eq!(pg_version_to_str(PG_VERSION_16), "16");
@@ -198,11 +214,14 @@ mod tests {
 
     #[test]
     fn test_pg_version_check_too_old() {
+        // Upstream vector: interfaceTest.c lines 67-71
         let err = pg_version_check(90600).unwrap_err();
         assert_eq!(err.name(), "version-not-supported");
-        assert!(
-            err.message()
-                .contains("is this version of PostgreSQL supported?")
+        assert_eq!(
+            err.message(),
+            "invalid PostgreSQL version 9.6\n\
+             HINT: is this version of PostgreSQL supported?\n\
+             HINT: is pgBackRest up to date on all hosts?"
         );
     }
 

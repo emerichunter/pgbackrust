@@ -16,6 +16,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use crate_error::{Error, Result, error_type};
+
 /// Result of a simple query: column names and rows of text values.
 #[derive(Debug, Clone)]
 pub struct QueryResult {
@@ -54,16 +56,19 @@ impl PgClient {
     ///
     /// # Errors
     ///
-    /// Returns an error string if the socket cannot be opened, the startup
-    /// packet is rejected, or the server sends an ErrorResponse.
-    pub fn connect(pgdata: &Path, database: &str, user: &str) -> Result<Self, String> {
+    /// `DbConnectError` if the socket cannot be opened or the startup packet is rejected, and
+    /// `DbQueryError` if the server sends an ErrorResponse.
+    pub fn connect(pgdata: &Path, database: &str, user: &str) -> Result<Self> {
         let sock_dir = find_socket_dir(pgdata);
         let sock_path = sock_dir.join(".s.PGSQL.5432");
 
         let stream = UnixStream::connect(&sock_path).map_err(|e| {
-            format!(
-                "unable to connect to PostgreSQL socket {}: {e}",
-                sock_path.display()
+            Error::throw(
+                error_type("db-connect"),
+                format!(
+                    "unable to connect to PostgreSQL socket {}: {e}",
+                    sock_path.display()
+                ),
             )
         })?;
 
@@ -80,7 +85,10 @@ impl PgClient {
             match msg.tag {
                 b'Z' => break,
                 b'E' => {
-                    return Err(parse_error_response(&msg.payload));
+                    return Err(Error::throw(
+                        error_type("db-query"),
+                        parse_error_response(&msg.payload),
+                    ));
                 }
                 b'S' | b'K' | b'R' => {}
                 _ => {}
@@ -94,8 +102,8 @@ impl PgClient {
     ///
     /// # Errors
     ///
-    /// Returns the server's `ErrorResponse` text on query failure.
-    pub fn simple_query(&mut self, query: &str) -> Result<QueryResult, String> {
+    /// `DbQueryError` with the server's `ErrorResponse` text on query failure.
+    pub fn simple_query(&mut self, query: &str) -> Result<QueryResult> {
         self.send_query(query)?;
 
         let mut columns = Vec::new();
@@ -113,10 +121,13 @@ impl PgClient {
                     let row = parse_data_row(&msg.payload);
                     // Sanity: row length should match column count
                     if !columns.is_empty() && row.len() != columns.len() {
-                        return Err(format!(
-                            "DataRow column count {} does not match RowDescription count {}",
-                            row.len(),
-                            columns.len()
+                        return Err(Error::throw(
+                            error_type("db-query"),
+                            format!(
+                                "DataRow column count {} does not match RowDescription count {}",
+                                row.len(),
+                                columns.len()
+                            ),
                         ));
                     }
                     rows.push(row);
@@ -143,13 +154,13 @@ impl PgClient {
         }
 
         if let Some(err) = error {
-            return Err(err);
+            return Err(Error::throw(error_type("db-query"), err));
         }
 
         Ok(QueryResult { columns, rows, tag })
     }
 
-    fn send_startup(&mut self, user: &str, database: &str) -> Result<(), String> {
+    fn send_startup(&mut self, user: &str, database: &str) -> Result<()> {
         let mut buf = Vec::new();
 
         // Protocol version 3.0 = 196608
@@ -177,14 +188,17 @@ impl PgClient {
         packet.extend_from_slice(&len_bytes);
         packet.extend_from_slice(&buf);
 
-        self.stream
-            .write_all(&packet)
-            .map_err(|e| format!("failed to send startup packet: {e}"))?;
+        self.stream.write_all(&packet).map_err(|e| {
+            Error::throw(
+                error_type("db-query"),
+                format!("failed to send startup packet: {e}"),
+            )
+        })?;
 
         Ok(())
     }
 
-    fn send_query(&mut self, query: &str) -> Result<(), String> {
+    fn send_query(&mut self, query: &str) -> Result<()> {
         let mut buf = Vec::new();
         buf.push(b'Q');
         // Length includes self (4 bytes) + query + null terminator
@@ -193,15 +207,15 @@ impl PgClient {
         buf.extend_from_slice(query.as_bytes());
         buf.push(0);
 
-        self.stream
-            .write_all(&buf)
-            .map_err(|e| format!("failed to send query: {e}"))?;
+        self.stream.write_all(&buf).map_err(|e| {
+            Error::throw(error_type("db-query"), format!("failed to send query: {e}"))
+        })?;
 
         Ok(())
     }
 
     /// Read one protocol message, handling splits across reads.
-    fn read_message(&mut self) -> Result<Message, String> {
+    fn read_message(&mut self) -> Result<Message> {
         // We need at least 5 bytes: 1 tag + 4 length
         while self.read_buf.len() < 5 {
             self.fill_buffer()?;
@@ -209,10 +223,18 @@ impl PgClient {
 
         let tag = self.read_buf[0];
         let len = i32::from_be_bytes(self.read_buf[1..5].try_into().unwrap());
-        let len = usize::try_from(len).map_err(|_| format!("invalid message length {len}"))?;
+        let len = usize::try_from(len).map_err(|_| {
+            Error::throw(
+                error_type("db-query"),
+                format!("invalid message length {len}"),
+            )
+        })?;
 
         if len < 4 {
-            return Err(format!("invalid message length {len} (minimum 4)"));
+            return Err(Error::throw(
+                error_type("db-query"),
+                format!("invalid message length {len} (minimum 4)"),
+            ));
         }
 
         let total_needed = 1 + len;
@@ -227,15 +249,20 @@ impl PgClient {
         Ok(Message { tag, payload })
     }
 
-    fn fill_buffer(&mut self) -> Result<(), String> {
+    fn fill_buffer(&mut self) -> Result<()> {
         let mut chunk = [0u8; 4096];
-        let n = self
-            .stream
-            .read(&mut chunk)
-            .map_err(|e| format!("read from server failed: {e}"))?;
+        let n = self.stream.read(&mut chunk).map_err(|e| {
+            Error::throw(
+                error_type("db-query"),
+                format!("read from server failed: {e}"),
+            )
+        })?;
 
         if n == 0 {
-            return Err("connection closed by server".to_string());
+            return Err(Error::throw(
+                error_type("db-query"),
+                "connection closed by server",
+            ));
         }
 
         self.read_buf.extend_from_slice(&chunk[..n]);
@@ -382,7 +409,7 @@ fn find_socket_dir(pgdata: &Path) -> PathBuf {
     let conf_path = pgdata.join("postgresql.conf");
     if let Ok(file) = std::fs::File::open(&conf_path) {
         let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
+        for line in reader.lines().map_while(std::result::Result::ok) {
             let trimmed = line.trim();
             if trimmed.starts_with("unix_socket_directories") {
                 if let Some(val) = trimmed
@@ -412,6 +439,31 @@ mod tests {
             parse_error_response(payload),
             "unable to execute query: test error message"
         );
+    }
+
+    #[test]
+    fn test_connect_missing_socket_is_db_connect() {
+        // A conf that points the socket at a directory that does not exist forces the
+        // connection attempt to fail before any protocol exchange.
+        let dir = std::env::temp_dir().join(format!("pgbr-client-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("postgresql.conf"),
+            "unix_socket_directories = '/nonexistent-pgbr-socket-dir-xyz'\n",
+        )
+        .expect("write conf");
+
+        let err = PgClient::connect(&dir, "postgres", "postgres")
+            .expect_err("connect to a missing socket must fail");
+        assert_eq!(err.error_type(), error_type("db-connect"));
+        assert!(
+            err.message()
+                .contains("unable to connect to PostgreSQL socket"),
+            "unexpected message: {}",
+            err.message()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
