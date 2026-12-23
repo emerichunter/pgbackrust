@@ -14,15 +14,23 @@
 //! so only the blocks that differ are fetched and rewritten. `--delta-force` skips the checksum
 //! and matches on size and modification time instead.
 //!
-//! Still out of scope: `--data-only`, `--link-all`/`--link-map`, removing files that are not in
-//! the manifest (`clean.c.inc`), and tablespace remapping (`remap.c.inc`).
+//! Tablespaces and links are remapped from `--tablespace-map`/`--tablespace-map-all` and
+//! `--link-map`/`--link-all` before anything is written: a `pg_tblspc/<oid>` target gets its
+//! destination and its `pg_data/pg_tblspc/<oid>` symlink rewritten together, an unmapped
+//! tablespace is an error naming the key, and a mapped link is created as a symlink rather than a
+//! directory. `--no-link-all` removes every non-tablespace link that was not remapped, restoring
+//! its contents in place (`remap.c.inc`).
+//!
+//! Out of scope: PostgreSQL has no `--data-only` restore option in this checkout, so no such
+//! switch is honoured; removing files that are not in the manifest (`clean.c.inc`) and the
+//! parallel restore protocol (`protocol.c`) remain for later slices.
 //!
 //! # Parity
 //! - `cmdRestore` — select a backup set, load and validate the manifest, build paths/links,
 //!   materialise files, write recovery settings (`src/command/restore/restore.c`).
 //! - `restoreBackupSet` — `select.c.inc`.
 //! - `restorePathValidate` / `restoreManifestValidate` — `validate.c.inc`.
-//! - `restoreManifestMap` (base path only) — `remap.c.inc`.
+//! - `restoreManifestMap` — `remap.c.inc`: data directory, tablespace and link remapping.
 //! - `restoreFile` — `file.c.inc`: the delta decision (preserve/truncate/copy), decompress,
 //!   decrypt, verify SHA-1, restore mode/time.
 //! - `blockChecksumNew` / `blockChecksumNewPack` — `blockChecksum.c` (via `block_checksum`).
@@ -46,9 +54,9 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate_config::config::{
-    ConfigSource, cfg_option_bool, cfg_option_group_idx_default, cfg_option_group_idx_total,
-    cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null, cfg_option_idx_test,
-    cfg_option_source, cfg_option_str, cfg_option_test,
+    ConfigSource, cfg_option_bool, cfg_option_display, cfg_option_group_idx_default,
+    cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null,
+    cfg_option_idx_test, cfg_option_source, cfg_option_str, cfg_option_str_null, cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
@@ -58,7 +66,8 @@ use crate_error::{Error, Result, error_instance_of, error_type};
 use crate_info::info::info_cipher_spec_from_map;
 use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_cipher_spec_from_sections};
 use crate_info::manifest::{
-    Manifest, ManifestFile, ManifestLink, manifest_load, manifest_path_pg, manifest_validate,
+    Manifest, ManifestFile, ManifestLink, ManifestTarget, ManifestTargetType, manifest_load,
+    manifest_path_pg, manifest_target_path, manifest_validate,
 };
 use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
@@ -75,6 +84,7 @@ use crate::block_map::block_map_new_read;
 const INFO_BACKUP: &str = "backup.info";
 const BACKUP_MANIFEST: &str = "backup.manifest";
 const PG_DATA: &[u8] = b"pg_data";
+const PG_TBLSPC: &[u8] = b"pg_tblspc";
 const PG_CONTROL: &str = "pg_data/global/pg_control";
 const TABLESPACE_MAP: &str = "pg_data/tablespace_map";
 const BACKUP_MANIFEST_FILE: &str = "backup.manifest";
@@ -116,6 +126,383 @@ impl RestoreDelta {
             delta_force: delta && cfg_option_bool(ConfigOption::Force),
         }
     }
+}
+
+/// The tablespace and link remapping inputs from `remap.c.inc`.
+///
+/// The two maps are ordered lists of `key=value` pairs exactly as the command line supplies them
+/// (`--tablespace-map=<name-or-oid>=<path>`, `--link-map=<link>=<path>`); the order is significant
+/// only for which invalid tablespace key is reported first. A later pair with the same key
+/// overrides an earlier one, matching `kvPut()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestMap {
+    /// `--tablespace-map`: a tablespace name or OID string to its new directory.
+    pub tablespace_map: Vec<(String, String)>,
+    /// `--tablespace-map-all`: parent directory for every tablespace.
+    pub tablespace_map_all: Option<String>,
+    /// `--link-map`: a link name relative to `pg_data` to its new destination.
+    pub link_map: Vec<(String, String)>,
+    /// `--link-all`: keep every link instead of removing the unmapped ones.
+    pub link_all: bool,
+}
+
+impl ManifestMap {
+    /// No remapping and `--no-link-all`, the defaults of a plain restore.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Read the four options from the loaded configuration (`cfgOptTablespaceMap`,
+    /// `cfgOptTablespaceMapAll`, `cfgOptLinkMap`, `cfgOptLinkAll`).
+    #[must_use]
+    pub fn from_config() -> Self {
+        Self {
+            tablespace_map: hash_option(ConfigOption::TablespaceMap),
+            tablespace_map_all: if cfg_option_test(ConfigOption::TablespaceMapAll) {
+                cfg_option_str_null(ConfigOption::TablespaceMapAll)
+            } else {
+                None
+            },
+            link_map: hash_option(ConfigOption::LinkMap),
+            link_all: cfg_option_bool(ConfigOption::LinkAll),
+        }
+    }
+}
+
+/// Look up a `key=value` pair, last occurrence winning (`kvPut()` semantics).
+fn kv_lookup(map: &[(String, String)], key: &str) -> Option<String> {
+    map.iter()
+        .rev()
+        .find(|(map_key, _)| map_key == key)
+        .map(|(_, value)| value.clone())
+}
+
+/// Parse a hash option's raw display string into ordered key/value pairs.
+///
+/// A hash option is stored as its raw `key=value` string by the config parser; the first `=` splits
+/// the pair so a value may itself contain `=`.
+fn hash_option(opt: ConfigOption) -> Vec<(String, String)> {
+    if !cfg_option_test(opt) {
+        return Vec::new();
+    }
+    let raw = cfg_option_display(opt);
+    if raw.is_empty() || raw == "null" {
+        return Vec::new();
+    }
+    raw.split_once('=')
+        .map(|(key, value)| vec![(key.to_string(), value.to_string())])
+        .unwrap_or_default()
+}
+
+/// Remap the manifest before a restore, `restoreManifestMap()` (`remap.c.inc`).
+///
+/// The data directory target is pointed at `pg_path`; every tablespace is remapped by
+/// `--tablespace-map` (by name and by OID, erroring if the two disagree) or by
+/// `--tablespace-map-all`, and its `pg_data/pg_tblspc/<oid>` link follows it. Every link is then
+/// remapped by `--link-map`; a link whose target is not in the backup errors, and unless
+/// `--link-all` is set the non-tablespace links that were not remapped are removed so their
+/// contents are restored in place.
+///
+/// # Errors
+/// `tablespace-map` for an invalid tablespace, conflicting name/OID paths or a tablespace remapped
+/// through `--link-map`; `link-map` for a link that is neither a backup path nor file, a file link
+/// destination without a path component, or a link renamed to a tablespace.
+pub fn restore_manifest_map(
+    manifest: &mut Manifest,
+    pg_path: &PgString,
+    map: &ManifestMap,
+) -> Result<()> {
+    // Remap the data directory
+    if let Some(base) = manifest.target_base() {
+        let base_name = base.name.dup();
+        if !base.path.bytes().eq(pg_path.bytes()) {
+            let _ = log_info(
+                "command/restore",
+                "restoreManifestMap",
+                &format!("remap data directory to '{}'", pg_path.log_text()),
+            );
+            manifest.target_update(&base_name, pg_path, None);
+        }
+    }
+
+    // Remap tablespaces
+    if !map.tablespace_map.is_empty() || map.tablespace_map_all.is_some() {
+        let mut tablespace_remapped: Vec<String> = Vec::new();
+
+        let targets: Vec<(PgString, u32, Option<PgString>)> = (0..manifest.target_total())
+            .map(|idx| {
+                let target = manifest.target(idx as u32);
+                (
+                    target.name.dup(),
+                    target.tablespace_id,
+                    target.tablespace_name.clone(),
+                )
+            })
+            .collect();
+
+        for (name, tablespace_id, tablespace_name) in targets {
+            if tablespace_id == 0 {
+                continue;
+            }
+
+            let mut tablespace_path: Option<String> = None;
+            let tablespace_name_text = tablespace_name
+                .as_ref()
+                .map(PgString::log_text)
+                .unwrap_or_default();
+
+            if !map.tablespace_map.is_empty() {
+                // Attempt to get the tablespace by name
+                let path_by_name = tablespace_name.as_ref().and_then(|tablespace_name| {
+                    kv_lookup(&map.tablespace_map, &tablespace_name.log_text())
+                });
+                if path_by_name.is_some() {
+                    tablespace_remapped.push(tablespace_name_text.clone());
+                }
+
+                // Attempt to get the tablespace by id
+                let id_key = tablespace_id.to_string();
+                let path_by_id = kv_lookup(&map.tablespace_map, &id_key);
+                if path_by_id.is_some() {
+                    tablespace_remapped.push(id_key);
+                }
+
+                // Error when both are set but the paths are different
+                match (&path_by_name, &path_by_id) {
+                    (Some(path_by_name), Some(path_by_id)) if path_by_name != path_by_id => {
+                        return Err(Error::throw(
+                            error_type("tablespace-map"),
+                            format!(
+                                "tablespace remapped by name '{tablespace_name_text}' and id {tablespace_id} with different paths"
+                            ),
+                        ));
+                    }
+                    // Else set the path by name
+                    (Some(path_by_name), _) => tablespace_path = Some(path_by_name.clone()),
+                    // Else set the path by id
+                    (None, Some(path_by_id)) => tablespace_path = Some(path_by_id.clone()),
+                    (None, None) => {}
+                }
+            }
+
+            // If not individual mapping check if all tablespaces are being remapped
+            if tablespace_path.is_none()
+                && let Some(map_all) = &map.tablespace_map_all
+            {
+                tablespace_path = Some(format!("{map_all}/{tablespace_name_text}"));
+            }
+
+            // Remap tablespace if a mapping was found
+            if let Some(tablespace_path) = tablespace_path {
+                let _ = log_info(
+                    "command/restore",
+                    "restoreManifestMap",
+                    &format!(
+                        "map tablespace '{}' to '{tablespace_path}'",
+                        name.log_text()
+                    ),
+                );
+
+                let tablespace_path = PgString::from_bytes(tablespace_path.as_bytes());
+                manifest.target_update(&name, &tablespace_path, None);
+                let link_name =
+                    PgString::from_bytes(format!("pg_data/{}", name.log_text()).as_bytes());
+                manifest.link_update(&link_name, &tablespace_path);
+            }
+        }
+
+        // Error on invalid tablespaces
+        if !map.tablespace_map.is_empty() {
+            for (tablespace, _) in &map.tablespace_map {
+                if !tablespace_remapped
+                    .iter()
+                    .any(|remapped| remapped == tablespace)
+                {
+                    return Err(Error::throw(
+                        error_type("tablespace-map"),
+                        format!("unable to remap invalid tablespace '{tablespace}'"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Remap links
+    if !map.link_map.is_empty() {
+        let mut link_map_list: Vec<String> =
+            map.link_map.iter().map(|(link, _)| link.clone()).collect();
+        link_map_list.sort();
+
+        for link in link_map_list {
+            let link_path = kv_lookup(&map.link_map, &link).expect("link map key is present");
+            let manifest_name = PgString::from_bytes(format!("pg_data/{link}").as_bytes());
+
+            // Attempt to find the link target
+            let mut create = false;
+            let mut target = if let Some(target) = manifest.target_find(&manifest_name) {
+                let mut target = target.clone();
+                target.path = PgString::from_bytes(link_path.as_bytes());
+                target
+            } else {
+                // Is the specified link a file or a path? Error if they both match.
+                let path_exists = manifest.path_find(&manifest_name).is_some();
+                let file_exists = manifest.file_exists(&manifest_name);
+
+                if path_exists && file_exists {
+                    return Err(Error::throw(
+                        error_type("format"),
+                        "link may not be both file and path",
+                    ));
+                }
+
+                let mut target = ManifestTarget {
+                    name: manifest_name.dup(),
+                    type_: ManifestTargetType::Link,
+                    path: PgString::from_bytes(link_path.as_bytes()),
+                    file: None,
+                    tablespace_id: 0,
+                    tablespace_name: None,
+                };
+
+                // If a file
+                if file_exists {
+                    // File needs to be set so the file/path is updated later but set to something
+                    // invalid just in case it does not get updated due to a regression.
+                    target.file = Some(PgString::from_bytes(b"."));
+                }
+                // Else error if not a path
+                else if !path_exists {
+                    return Err(Error::throw(
+                        error_type("link-map"),
+                        format!(
+                            "unable to map link '{link}'\n\
+HINT: Does the link reference a valid backup path or file?"
+                        ),
+                    ));
+                }
+
+                // Add the link. Copy user/group from the base data directory.
+                let base_name = PgString::from_bytes(b"pg_data");
+                let (user, group) = manifest
+                    .path_find(&base_name)
+                    .map(|path| (path.user.clone(), path.group.clone()))
+                    .unwrap_or((None, None));
+                manifest.link_add(&ManifestLink {
+                    name: manifest_name.dup(),
+                    destination: PgString::from_bytes(link_path.as_bytes()),
+                    user,
+                    group,
+                });
+
+                create = true;
+                target
+            };
+
+            // The target must be a link since pg_data/ was prepended and pgdata is the only
+            // allowed path
+            if target.type_ != ManifestTargetType::Link {
+                return Err(Error::throw(error_type("format"), "target must be a link"));
+            }
+
+            // Error if the target is a tablespace
+            if target.tablespace_id != 0 {
+                return Err(Error::throw(
+                    error_type("link-map"),
+                    format!(
+                        "unable to remap tablespace '{link}'\n\
+HINT: use 'tablespace-map' option to remap tablespaces."
+                    ),
+                ));
+            }
+
+            let _ = log_info(
+                "command/restore",
+                "restoreManifestMap",
+                &format!(
+                    "{}link '{link}' to '{}'",
+                    if create { "" } else { "map " },
+                    target.path.log_text()
+                ),
+            );
+
+            // If the link was not created update to the new destination
+            if !create {
+                manifest.link_update(&target.name, &target.path);
+            }
+
+            // If the link is a file separate the file name from the path
+            if target.file.is_some() {
+                // The link destination must have at least one path component in addition to the
+                // file part. So '..' would not be a valid destination but '../file' or '/file' is.
+                let path = target.path.path();
+                if path.size() == 0 {
+                    return Err(Error::throw(
+                        error_type("link-map"),
+                        format!(
+                            "'{}' is not long enough to be the destination for file link '{link}'",
+                            target.path.log_text()
+                        ),
+                    ));
+                }
+
+                target.file = Some(target.path.base());
+                target.path = path;
+            }
+
+            // Create a new target or update the existing target file/path
+            if create {
+                manifest.target_add(&target);
+            } else {
+                manifest.target_update(&target.name, &target.path, target.file.as_ref());
+            }
+        }
+    }
+
+    // If all links are not being restored then check for links that were not remapped and remove them
+    if !map.link_all {
+        let mut target_idx = 0usize;
+
+        while target_idx < manifest.target_total() {
+            let target = manifest.target(target_idx as u32);
+            let is_link = target.type_ == ManifestTargetType::Link && target.tablespace_id == 0;
+
+            if is_link {
+                let target_name = target.name.dup();
+                let name = target_name.log_text();
+                let link = name.strip_prefix("pg_data/").unwrap_or(&name).to_string();
+
+                // If the link was not remapped then remove it
+                if kv_lookup(&map.link_map, &link).is_none() {
+                    if target.file.is_some() {
+                        let _ = log_warn(
+                            "command/restore",
+                            "restoreManifestMap",
+                            &format!(
+                                "file link '{link}' will be restored as a file at the same location"
+                            ),
+                        );
+                    } else {
+                        let _ = log_warn(
+                            "command/restore",
+                            "restoreManifestMap",
+                            &format!(
+                                "contents of directory link '{link}' will be restored in a directory at the same location"
+                            ),
+                        );
+                    }
+
+                    manifest.link_remove(&target_name);
+                    manifest.target_remove(&target_name);
+                    continue;
+                }
+            }
+
+            target_idx += 1;
+        }
+    }
+
+    Ok(())
 }
 
 /// Restore the selected backup using the loaded configuration.
@@ -234,13 +621,14 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
         &format!("{repo_name}: restore backup set {label}"),
     );
 
-    restore_from_repo_with_delta(
+    restore_from_repo_with_delta_and_map(
         &repo_path,
         &stanza,
         &label,
         &pg_path,
         &cipher,
         RestoreDelta::from_config(),
+        &ManifestMap::from_config(),
     )?;
 
     // Write recovery configuration (postgresql.auto.conf / recovery.signal / standby.signal)
@@ -299,7 +687,8 @@ pub fn restore_from_repo(
 ///
 /// This is [`restore_from_repo`] with the `--delta`/`--delta --force` switches passed in rather
 /// than read from the process configuration, so the delta decision can be exercised without a
-/// global config. `cmd_restore` reads the switches with [`RestoreDelta::from_config`].
+/// global config. The tablespace and link mappings default to none (`ManifestMap::none()`), which
+/// is the pre-existing behaviour; `cmd_restore` reads both from the configuration.
 ///
 /// # Errors
 /// Path validation, manifest load/validation, repository reads, decompression/decryption and
@@ -312,11 +701,40 @@ pub fn restore_from_repo_with_delta(
     cipher: &CipherSpec,
     delta: RestoreDelta,
 ) -> Result<()> {
+    restore_from_repo_with_delta_and_map(
+        repo_path,
+        stanza,
+        backup_label,
+        pg_path,
+        cipher,
+        delta,
+        &ManifestMap::none(),
+    )
+}
+
+/// Restore one explicit backup set with explicit delta and tablespace/link mappings.
+///
+/// The manifest is remapped with [`restore_manifest_map`] before any path is created, so a
+/// tablespace file lands under its mapped directory and a mapped link is created as a link. The
+/// delta decision then runs on the remapped destination.
+///
+/// # Errors
+/// Path validation, manifest load/validation/remapping, repository reads,
+/// decompression/decryption and checksum verification failures.
+pub fn restore_from_repo_with_delta_and_map(
+    repo_path: &str,
+    stanza: &str,
+    backup_label: &str,
+    pg_path: &str,
+    cipher: &CipherSpec,
+    delta: RestoreDelta,
+    map: &ManifestMap,
+) -> Result<()> {
     // Path validation can disable delta/force when `pg_path` does not look like a data directory.
     let delta = validate_restore_path(pg_path, delta)?;
-
-    let (manifest, manifest_cipher) = load_manifest(repo_path, stanza, backup_label, cipher)?;
-    let data_cipher = manifest_cipher.unwrap_or_else(|| cipher.clone());
+    let mut manifest = load_manifest(repo_path, stanza, backup_label, cipher)?;
+    let data_cipher = manifest.1.unwrap_or_else(|| cipher.clone());
+    let manifest = &mut manifest.0;
 
     if manifest.file_total() == 0 {
         return Err(Error::throw(error_type("format"), "manifest missing files"));
@@ -343,11 +761,14 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
         ));
     }
 
-    manifest_validate(&manifest, false)?;
+    manifest_validate(manifest, false)?;
+
+    // Map the manifest before anything is created on disk, `restoreManifestMap()`.
+    restore_manifest_map(manifest, &PgString::from_bytes(pg_path.as_bytes()), map)?;
 
     let compress = compress_type(manifest.data.backup_option_compress_type);
 
-    create_manifest_paths(&manifest, pg_path)?;
+    create_manifest_paths(manifest, pg_path)?;
 
     let size_total: u64 = (0..manifest.file_total())
         .map(|idx| manifest.file(idx as u32).size)
@@ -377,7 +798,7 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             file,
             compress,
             &data_cipher,
-            &manifest,
+            manifest,
             false,
             delta,
         )?;
@@ -396,7 +817,7 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             file,
             compress,
             &data_cipher,
-            &manifest,
+            manifest,
             invalidate,
             delta,
         )?;
@@ -625,75 +1046,96 @@ fn create_manifest_paths(manifest: &Manifest, pg_path: &str) -> Result<()> {
         }
     }
 
-    // Paths are sorted in the manifest, so parents are created before children. Tablespace path
-    // entries are relative to pg_data and traverse the link created for their target.
+    // Create missing target paths (`clean.c.inc` step 2). A tablespace target's path is the
+    // directory its `pg_data/pg_tblspc/<oid>` link will point at, and a file link's path is the
+    // directory its destination file lives in, so both must exist before the link is created.
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.name.bytes().eq(PG_DATA) {
+            continue;
+        }
+
+        let target_path = manifest_target_path(manifest, target).log_text();
+        if link_or_path_exists(&target_path) {
+            continue;
+        }
+
+        // There is no path information for a file link so use the data directory mode.
+        let mode = if target.file.is_some() {
+            base_mode
+        } else {
+            manifest
+                .path_find(&target.name)
+                .map_or(base_mode, |path| path.mode)
+        };
+        create_dir_all(&target_path, mode)?;
+    }
+
+    // Create missing paths and path links (`clean.c.inc` step 3). Paths are sorted in the manifest,
+    // so parents are created before children. A tablespace path traverses the link created for its
+    // target.
     for idx in 0..manifest.path_total() {
         let path = manifest.path(idx as u32);
+
+        // The pg_tblspc path only maps to the manifest.
+        if path.name.bytes().eq(PG_TBLSPC) {
+            continue;
+        }
+
         let relative = manifest_path_pg(&path.name).log_text();
         if relative.is_empty() {
             continue;
         }
-
         let absolute = format!("{pg_path}/{relative}");
-        let link = path_link(manifest, &path.name);
 
-        if let Some(link) = link {
-            if !Path::new(&absolute).exists() {
-                create_tablespace_link(&absolute, link)?;
+        if let Some(link) = path_link(manifest, &path.name) {
+            if !link_or_path_exists(&absolute) {
+                create_link(&absolute, &link.destination.log_text())?;
             }
-        } else if !Path::new(&absolute).exists() {
+        } else if !link_or_path_exists(&absolute) {
             create_dir(&absolute, path.mode)?;
         }
     }
 
-    // File links do not always have a matching path entry (for example a linked configuration
-    // file). Only tablespace links survive the default `--no-link-all`; generic links are restored
-    // as ordinary files/paths, matching remap.c.inc.
+    // Create file links (`clean.c.inc` step 4). These do not have a matching path entry.
     for idx in 0..manifest.link_total() {
         let link = manifest.link(idx as u32);
-        if !is_tablespace_link(manifest, &link.name) {
-            continue;
-        }
         let relative = manifest_path_pg(&link.name).log_text();
         if relative.is_empty() {
             continue;
         }
         let absolute = format!("{pg_path}/{relative}");
-        if !Path::new(&absolute).exists() {
-            create_tablespace_link(&absolute, link)?;
+        if !link_or_path_exists(&absolute) {
+            create_link(&absolute, &link.destination.log_text())?;
         }
     }
 
     Ok(())
 }
 
-/// The link that belongs to a path entry, if it is a tablespace link.
+/// Does a path exist without following a final symlink? Mirrors `storageInfoP(..., .ignoreMissing)`
+/// with `followLink` unset, used by `clean.c.inc` so a broken link is not recreated.
+fn link_or_path_exists(path: &str) -> bool {
+    Path::new(path).symlink_metadata().is_ok()
+}
+
+/// The link that belongs to a path entry, if any. A `pg_tblspc/...` path belongs to the
+/// `pg_data/pg_tblspc/...` link (`clean.c.inc:577-581`).
 fn path_link<'a>(manifest: &'a Manifest, path_name: &PgString) -> Option<&'a ManifestLink> {
     let name = path_name.log_text();
-    let link_name = if name.starts_with("pg_tblspc/") {
+    let link_name = if name.starts_with("pg_tblspc") {
         format!("pg_data/{name}")
     } else {
         name
     };
     let link_name = PgString::from_bytes(link_name.as_bytes());
-    let link = manifest.link_find(&link_name)?;
-    if is_tablespace_link(manifest, &link.name) {
-        Some(link)
-    } else {
-        None
-    }
+    manifest.link_find(&link_name)
 }
 
-fn is_tablespace_link(manifest: &Manifest, link_name: &PgString) -> bool {
-    let target_name = manifest_path_pg(link_name);
-    manifest
-        .target_find(&target_name)
-        .is_some_and(|target| target.tablespace_id != 0)
-}
-
-fn create_tablespace_link(absolute: &str, link: &ManifestLink) -> Result<()> {
-    let destination = link.destination.log_text();
-    std::os::unix::fs::symlink(&destination, absolute).map_err(|error| {
+/// Create a symlink with the destination exactly as the manifest records it, matching
+/// `storageLinkCreateP` (`FileOpenError` on failure).
+fn create_link(absolute: &str, destination: &str) -> Result<()> {
+    std::os::unix::fs::symlink(destination, absolute).map_err(|error| {
         Error::throw_sys(
             error_type("link-create"),
             error.raw_os_error().unwrap_or(0),
@@ -704,6 +1146,19 @@ fn create_tablespace_link(absolute: &str, link: &ManifestLink) -> Result<()> {
 
 fn create_dir(path: &str, mode: u32) -> Result<()> {
     std::fs::create_dir(path).map_err(|error| {
+        Error::throw_sys(
+            error_type("path-create"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to create path '{path}'"),
+        )
+    })?;
+    set_mode(path, mode)
+}
+
+/// Create a directory and any missing parents, then set the leaf mode (`storagePathCreateP` with
+/// the default `noParentCreate`).
+fn create_dir_all(path: &str, mode: u32) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|error| {
         Error::throw_sys(
             error_type("path-create"),
             error.raw_os_error().unwrap_or(0),
@@ -1041,10 +1496,20 @@ fn log_restore_file(
 }
 
 /// Open a destination for writing, either fresh or overwriting an existing delta destination.
+///
+/// A restored file link is a symlink created by [`create_manifest_paths`]; the file is written
+/// through it, so an existing symlink is opened with `O_TRUNC` rather than `O_EXCL`. Upstream's
+/// `storageNewWriteP` never sets `O_EXCL`, so this matches it; the non-symlink, non-delta case
+/// keeps the exclusive create that rejects an unexpected destination file.
 fn open_output(destination: &str, mode: u32, overwrite: bool) -> Result<std::fs::File> {
+    let is_link = Path::new(destination)
+        .symlink_metadata()
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+
     let mut options = std::fs::OpenOptions::new();
     options.write(true).mode(mode);
-    if overwrite {
+    if overwrite || is_link {
         options.create(true).truncate(true);
     } else {
         options.create_new(true);
