@@ -14,6 +14,7 @@
 //! | [`helper`] | `src/storage/helper.c` |
 //! | [`posix`] | `src/storage/posix/storage.c`, `posix/read.c`, `posix/write.c` |
 //! | [`remote`] | `src/storage/remote/storage.c`, `remote/protocol.c`, `remote/read.c`, `readMulti.c`, `write.c` |
+//! | [`sftp`] | `src/storage/sftp/storage.c`, `read.c`, `write.c`, `helper.c` |
 //!
 //! # Dependencies
 //!
@@ -24,6 +25,8 @@
 //! The [`Storage`] trait defines the interface every storage driver must implement.
 //! The [`PosixStorage`] struct in [`posix`] is the local-filesystem backend over `std::fs`.
 //! Helpers in [`helper`] provide convenience constructors matching `helper.c`.
+//! The [`sftp`] driver speaks the SFTP v3 protocol over the system `ssh` subprocess (libssh2 is a
+//! C library and is not a dependency); see [`sftp`] for the transport design and deviations.
 //!
 //! # Known gaps vs upstream
 //!
@@ -43,5 +46,6 @@
 pub mod helper;
 pub mod posix;
 pub mod remote;
+pub mod sftp;
 pub mod storage;
 pub mod write;

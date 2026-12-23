@@ -61,7 +61,7 @@ Upstream reference: /root/pgbackrest.
 | s3 | src/storage/s3 | crate-storage-s3 | not-started |
 | gcs | src/storage/gcs | crate-storage-gcs | not-started |
 | azure | src/storage/azure | crate-storage-azure | not-started |
-| sftp | src/storage/sftp | crate-storage-sftp | not-started |
+| sftp | src/storage/sftp | crate-storage (sftp module) | partial (round 44: `storageSftpNew`, `storageReadSftpNew`, `storageWriteSftpNew`, `storageSftpHelper` — `src/storage/sftp/storage.h` 1/1, `read.h` 1/1, `write.h` 1/1, `helper.h` 1/1). The driver implements the `Storage` trait. Transport deviation: upstream links libssh2 (a C library, not an approved dependency), so this port drives the system `ssh` client as a subprocess and owns the SFTP v3 protocol itself (`sftp/protocol.rs`, `sftp/session.rs`); `ssh` performs the SSH handshake and host-key policy. Error text keeps the `sftp error [N] <text>` segment and omits the `libssh2 error [N]` segment. Not yet absorbed: the connection-generation retry model (upstream `82c0182fb56f`, `cf3b424a40db`, `a74da1d6b35a`) and the `io-timeout` keepalive accounting (`c9e228293967`); `repo-sftp-known-host` list values await crate-config list support. Tests: `crate-storage/src/sftp/mod.rs` (scripted in-process SFTP server, exact init/open/read/close bytes, version < 3 / missing file / refused close errors, child-reaped-on-failed-handshake). |
 | cifs | src/storage/cifs | crate-storage-cifs | not-started |
 
 ## Core subsystems
