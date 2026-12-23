@@ -4,6 +4,7 @@
 //! - [`command`] — command lifecycle (`cmdInit`, `cmdBegin`, `cmdOption`, `cmdEnd`)
 //! - [`async_exec`] — async process execution (`cmdAsyncExec`)
 //! - [`info`] — info command rendering (`cmdInfo`)
+//! - [`check`] — repository checks (`cmdCheck`, info-file checks, `check --report`)
 //! - [`stanza`] — stanza lifecycle commands (`cmdStanzaCreate`)
 //! - [`restore`] — backup restore (`cmdRestore`), file materialisation, recovery configuration
 //! - [`restore_timeline`] — timeline verification for restore
@@ -17,6 +18,7 @@ pub mod backup;
 pub mod block_checksum;
 pub mod block_delta;
 pub mod block_map;
+pub mod check;
 pub mod command;
 pub mod info;
 pub mod restore;
