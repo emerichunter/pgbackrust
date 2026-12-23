@@ -8,14 +8,178 @@
 //!
 //! ## Scope
 //!
-//! Today the module exposes the readiness wait the protocol parallel executor needs
-//! ([`select_read`], the `select(2)`/`poll(2)` surface of `protocolParallelProcess`). The file
-//! layer (`flock`, `utimensat`, `fchmod`, `fchown`, xattr, `fadvise`, `O_DIRECT`, `statx`) is the
-//! storage round that D1 was written for and lands with it.
+//! The module exposes the readiness wait the protocol parallel executor needs ([`select_read`],
+//! the `select(2)`/`poll(2)` surface of `protocolParallelProcess`) and the process/signal
+//! primitives the server command needs ([`fork`], [`kill`], [`signal_set_handler`],
+//! [`wait_nohang`], the `fork(2)`/`kill(2)`/`signal(2)`/`waitpid(2)` surface of `cmdServer`).
+//! The file layer (`flock`, `utimensat`, `fchmod`, `fchown`, xattr, `fadvise`, `O_DIRECT`,
+//! `statx`) is the storage round that D1 was written for and lands with it.
 
 use std::os::fd::{BorrowedFd, RawFd};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+// ---------------------------------------------------------------------------
+// Process and signal syscalls (`cmdServer`, `src/command/server/server.c`)
+// ---------------------------------------------------------------------------
+//
+// `std` has no `fork(2)`, `kill(2)`, `signal(2)` or `waitpid(2)`, and the workspace forbids
+// `unsafe` outside this module. The functions below declare the libc symbols directly rather than
+// pulling in the `libc` crate: the C runtime is linked into every Rust binary, so the extern block
+// adds no dependency and the argument types are simple integers. Every call is wrapped in a safe
+// function, so callers never see `unsafe`.
+
+unsafe extern "C" {
+    /// `fork(2)` — returns 0 in the child, the child pid in the parent, -1 on error.
+    #[link_name = "fork"]
+    fn c_fork() -> i32;
+    /// `kill(2)` — send `sig` to `pid`.
+    #[link_name = "kill"]
+    fn c_kill(pid: i32, sig: i32) -> i32;
+    /// `waitpid(2)` — wait for a child. `options` carries `WNOHANG`.
+    #[link_name = "waitpid"]
+    fn c_waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    /// `signal(2)` — install a handler (`void (*)(int)`, passed as a plain pointer).
+    #[link_name = "signal"]
+    fn c_signal(signum: i32, handler: usize) -> usize;
+}
+
+/// `SIGHUP` (`signal.h`).
+pub const SIGHUP: i32 = 1;
+/// `SIGINT` (`signal.h`).
+pub const SIGINT: i32 = 2;
+/// `SIGPIPE` (`signal.h`).
+pub const SIGPIPE: i32 = 13;
+/// `SIGTERM` (`signal.h`).
+pub const SIGTERM: i32 = 15;
+/// `SIGCHLD` (`signal.h`).
+pub const SIGCHLD: i32 = 17;
+
+/// `SIG_DFL` — restore the default disposition.
+pub const SIG_DFL: usize = 0;
+/// `SIG_IGN` — ignore the signal.
+pub const SIG_IGN: usize = 1;
+
+/// `WNOHANG` — return immediately when no child has exited.
+const WNOHANG: i32 = 1;
+
+/// The result of [`fork`], mirroring the C convention (`pid == 0` is the child).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkResult {
+    /// Running in the child process.
+    Child,
+    /// Running in the parent process, which owns the child's pid.
+    Parent(i32),
+}
+
+/// Fork the process (`fork(2)`).
+///
+/// Returns [`ForkResult::Child`] in the new process and [`ForkResult::Parent`] with the child pid
+/// in the caller.
+///
+/// # Errors
+/// The raw `fork(2)` error (`EAGAIN`, `ENOMEM`).
+pub fn fork() -> Result<ForkResult, std::io::Error> {
+    // SAFETY: `fork(2)` has no arguments or memory preconditions. The child inherits the memory
+    // image of the caller; the caller (the accept loop) handles the two return paths explicitly.
+    let pid = unsafe { c_fork() };
+
+    if pid < 0 {
+        Err(std::io::Error::last_os_error())
+    } else if pid == 0 {
+        Ok(ForkResult::Child)
+    } else {
+        Ok(ForkResult::Parent(pid))
+    }
+}
+
+/// Send a signal to a process (`kill(2)`).
+///
+/// # Errors
+/// The raw `kill(2)` error (`ESRCH`, `EPERM`).
+pub fn kill(pid: i32, sig: i32) -> Result<(), std::io::Error> {
+    // SAFETY: `kill(2)` takes plain integers and has no memory preconditions.
+    let result = unsafe { c_kill(pid, sig) };
+
+    if result != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Install a signal handler (`signal(2)`).
+///
+/// The handler must be async-signal-safe: it runs in the signal context and may interrupt any
+/// thread, so it should only set an atomic flag.
+///
+/// # Errors
+/// The raw `signal(2)` error (`EINVAL`).
+pub fn signal_set_handler(signal: i32, handler: extern "C" fn(i32)) -> Result<(), std::io::Error> {
+    // SAFETY: `signal(2)` stores the function pointer as the disposition. `handler` is a Rust
+    // `extern "C"` function, which is ABI-compatible with the C `void (*)(int)` the kernel
+    // expects.
+    let previous = unsafe { c_signal(signal, handler as usize) };
+
+    if previous == usize::MAX {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Ignore a signal (`signal(sig, SIG_IGN)`).
+///
+/// # Errors
+/// The raw `signal(2)` error (`EINVAL`).
+pub fn signal_set_ignore(signal: i32) -> Result<(), std::io::Error> {
+    // SAFETY: installing `SIG_IGN` is a plain store of a constant disposition.
+    let previous = unsafe { c_signal(signal, SIG_IGN) };
+
+    if previous == usize::MAX {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Restore a signal's default disposition (`signal(sig, SIG_DFL)`).
+///
+/// # Errors
+/// The raw `signal(2)` error (`EINVAL`).
+pub fn signal_set_default(signal: i32) -> Result<(), std::io::Error> {
+    // SAFETY: installing `SIG_DFL` is a plain store of a constant disposition.
+    let previous = unsafe { c_signal(signal, SIG_DFL) };
+
+    if previous == usize::MAX {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Reap one exited child without blocking (`waitpid(-1, WNOHANG)`).
+///
+/// Returns `Ok(Some(pid))` for a reaped child, `Ok(None)` when no child has exited, and an error
+/// for anything else.
+///
+/// # Errors
+/// The raw `waitpid(2)` error (`ECHILD` when there are no children left).
+pub fn wait_nohang() -> Result<Option<i32>, std::io::Error> {
+    let mut status: i32 = 0;
+
+    // SAFETY: `waitpid(2)` writes the exit status into `status`, which is a live local for the
+    // duration of the call, and takes `-1` (any child) plus `WNOHANG`.
+    let pid = unsafe { c_waitpid(-1, &mut status, WNOHANG) };
+
+    if pid < 0 {
+        Err(std::io::Error::last_os_error())
+    } else if pid == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(pid))
+    }
+}
 
 /// Milliseconds in one second, for the `timeval`/`timespec` split.
 const MSEC_PER_SEC: u64 = 1000;
@@ -130,5 +294,38 @@ mod tests {
     #[test]
     fn select_read_empty_is_immediate() {
         assert!(select_read(&[], 100_000).expect("empty").is_empty());
+    }
+
+    /// The signal disposition helpers round-trip through the kernel: a signal can be ignored and
+    /// then restored to its default without error.
+    #[test]
+    fn signal_disposition_round_trips() {
+        use super::{SIGCHLD, signal_set_default, signal_set_ignore};
+
+        signal_set_ignore(SIGCHLD).expect("ignore SIGCHLD");
+        signal_set_default(SIGCHLD).expect("default SIGCHLD");
+    }
+
+    /// `kill(2)` reports the kernel error for a process that does not exist, rather than silently
+    /// succeeding.
+    #[test]
+    fn kill_unknown_process_errors() {
+        use super::kill;
+
+        let error = kill(i32::MAX, 0).expect_err("a nonexistent pid must error");
+        assert_eq!(error.raw_os_error(), Some(3), "ESRCH");
+    }
+
+    /// `wait_nohang()` reports having no children (`ECHILD`) or no exited child (`None`); it must
+    /// never block or panic.
+    #[test]
+    fn wait_nohang_does_not_block() {
+        use super::wait_nohang;
+
+        match wait_nohang() {
+            Ok(None) => {}
+            Ok(Some(pid)) => panic!("reaped unexpected child {pid}"),
+            Err(error) => assert_eq!(error.raw_os_error(), Some(10), "ECHILD"),
+        }
     }
 }

@@ -9,6 +9,7 @@
 //! is not observable through the API and is recorded here rather than worked around.
 
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 
 use crate::socket::address::{Address, addr_info_new, addr_info_to_name};
 use crate::socket::common::{Wait, sck_init};
@@ -82,6 +83,18 @@ impl SocketServer {
                     "unable to get local address",
                 )
             })
+    }
+
+    /// The listening socket's file descriptor.
+    ///
+    /// Upstream's `SocketServer` keeps a raw descriptor and `sckServerAccept()` returns `NULL`
+    /// when `accept(2)` is interrupted (`errno == EINTR`), which is how `cmdServer` notices a
+    /// signal while blocked in accept. `std::net::TcpListener::accept` restarts on `EINTR`, so the
+    /// server command polls this descriptor through `crate_system::os::select_read` instead. The
+    /// accessor mirrors `IoSession::fd()`: it exposes the descriptor for readiness polling only.
+    #[must_use]
+    pub fn fd(&self) -> i32 {
+        self.listener.as_raw_fd()
     }
 
     /// Accept a connection, upstream `sckServerAccept()`.

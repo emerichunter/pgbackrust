@@ -1,0 +1,36 @@
+[package]
+name = "crate-server"
+description = "Rust port of pgBackRest src/command/server — the server accept loop and the ping client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pgbackrust-server"
+path = "src/bin/pgbackrust_server.rs"
+
+[dependencies]
+crate-config = { path = "../crate-config" }
+crate-command = { path = "../crate-command" }
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-log = { workspace = true }
+crate-io = { workspace = true }
+crate-protocol = { path = "../crate-protocol" }
+# The process/signal syscalls (`fork`, `kill`, `signal`, `waitpid`) and the readiness wait the
+# accept loop polls (`select_read`) live in the one designated `unsafe` module
+# (AGENTS.md section 3, docs/DECISION_LEDGER.md D1).
+crate-system = { workspace = true }
+
+[dev-dependencies]
+# Test-only: the ping test stands up a TLS server and hand-frames the greeting and noop response, so
+# it needs the format strings the client checks and the pack writer for the response bytes. Both are
+# internal path/workspace crates, not new external dependencies.
+crate-format = { path = "../crate-format" }
+crate-pack = { workspace = true }
+
+[lints]
+workspace = true

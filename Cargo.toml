@@ -21,6 +21,7 @@ members = [
     "crates/crate-command",
     "crates/crate-postgres",
     "crates/crate-protocol",
+    "crates/crate-server",
     "crates/pgbackrust",
 ]
 
