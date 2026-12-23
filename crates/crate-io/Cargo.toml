@@ -16,6 +16,10 @@ flate2 = { workspace = true }
 lzzzz = { workspace = true }
 zstd = { workspace = true }
 crate-types = { workspace = true }
+# TLS transport (approved dependency exception, AGENTS.md section 3): upstream drives OpenSSL
+# directly (SSL_CTX_*/SSL_*/X509_*), and the openssl crate is the same stack, so the cipher and
+# minimum-version selection and the certificate handling stay byte-compatible. Confined to
+# src/tls/; the self-check still denies unsafe at the crate level.
 openssl = "0.10"
 # No external crates (AGENTS.md R8): std-only port. O_DIRECT is expressed as a documented
 # OpenFlags variant and rejected with an explicit error because std::fs cannot set it
