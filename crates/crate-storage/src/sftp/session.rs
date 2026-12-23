@@ -327,12 +327,6 @@ pub fn is_sftp_code(err: &ssh2::Error, code: i32) -> bool {
     matches!(err.code(), ErrorCode::SFTP(fx) if fx == code)
 }
 
-/// Is `err` a libssh2 session error with code `code`?
-#[must_use]
-pub fn is_session_code(err: &ssh2::Error, code: i32) -> bool {
-    matches!(err.code(), ErrorCode::Session(rc) if rc == code)
-}
-
 /// Open the socket and run the libssh2 handshake (`storage.c:1290-1322`).
 fn open_session(param: &SftpParam) -> Result<Session, Error> {
     let timeout = Duration::from_millis(param.timeout_ms.max(1));
