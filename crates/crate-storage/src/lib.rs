@@ -13,6 +13,7 @@
 //! | [`write`] | `src/storage/write.c`, `src/storage/posix/write.c` |
 //! | [`helper`] | `src/storage/helper.c` |
 //! | [`posix`] | `src/storage/posix/storage.c`, `posix/read.c`, `posix/write.c` |
+//! | [`remote`] | `src/storage/remote/storage.c`, `remote/protocol.c`, `remote/read.c`, `readMulti.c`, `write.c` |
 //!
 //! # Dependencies
 //!
@@ -41,5 +42,6 @@
 
 pub mod helper;
 pub mod posix;
+pub mod remote;
 pub mod storage;
 pub mod write;

@@ -12,10 +12,22 @@ publish.workspace = true
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-io = { workspace = true }
+# The remote storage driver (`src/storage/remote/storage.c`) is a protocol client: it speaks the
+# storage request commands over the protocol layer, so it needs the client and the pack codec.
+# The protocol handlers (`src/storage/remote/protocol.c`) are protocol server handlers.
+crate-protocol = { path = "../crate-protocol" }
+crate-pack = { workspace = true }
+# `storageRemoteFeatureProtocol` resolves the remote storage from the `remote-type`/`repo-path`/
+# `pg-path` options, exactly as `src/storage/helper.c` does; `helper.c` is part of this crate.
+crate-config = { path = "../crate-config" }
 
 [dev-dependencies]
 crate-io = { workspace = true }
 crate-types = { workspace = true }
+crate-protocol = { path = "../crate-protocol" }
+crate-pack = { workspace = true }
+crate-error = { workspace = true }
+crate-config = { path = "../crate-config" }
 
 [lints]
 workspace = true

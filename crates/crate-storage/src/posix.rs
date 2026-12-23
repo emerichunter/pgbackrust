@@ -156,6 +156,14 @@ impl Storage for PosixStorage {
         Ok(())
     }
 
+    /// Write `content` to a file, creating parent paths and publishing atomically per `opts`.
+    fn write_file(&self, path: &str, content: &[u8], opts: &WriteOptions) -> Result<(), Error> {
+        let mut writer = self.new_write(path, opts);
+        writer.open()?;
+        writer.write(content)?;
+        writer.close()
+    }
+
     /// Remove (unlink) a file.
     fn remove_file(&self, path: &str, error_on_missing: bool) -> Result<(), Error> {
         let ap = self.abs(path);

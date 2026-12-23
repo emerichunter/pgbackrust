@@ -146,6 +146,9 @@ pub trait Storage {
     fn open_write(&self, path: &str, opts: &WriteOptions) -> Result<(), Error>;
     /// Open a file for appending.
     fn open_append(&self, path: &str, opts: &WriteOptions) -> Result<(), Error>;
+    /// Write `content` to a file (`storagePut`), creating the parent path when `opts.create_path`
+    /// is set. This is the content side of the write path that [`Storage::open_write`] opens.
+    fn write_file(&self, path: &str, content: &[u8], opts: &WriteOptions) -> Result<(), Error>;
     /// Remove (unlink) a file.
     fn remove_file(&self, path: &str, error_on_missing: bool) -> Result<(), Error>;
     /// Check whether a regular file exists.

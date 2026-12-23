@@ -39,7 +39,18 @@ use crate_types::variant::{
 };
 
 use crate::archive::lock_stop_test;
+use crate::block_checksum::{BLOCK_CHECKSUM_FILTER_TYPE, block_checksum_new_pack};
 use crate::lock::cmd_lock_acquire_p;
+use crate_format::cipher_block_format::{
+    CIPHER_BLOCK_FORMAT_FILTER_TYPE, CIPHER_BLOCK_FORMAT_HEADER_FILTER_TYPE,
+    cipher_block_format_header_new_pack, cipher_block_format_new_pack,
+};
+use crate_io::filter::{Filter, SINK_FILTER_TYPE, SIZE_FILTER_TYPE};
+use crate_io::filter_sink::SinkFilter;
+use crate_io::filter_size::SizeFilter;
+use crate_storage::remote::{
+    StorageRemoteFilterHandler, storage_remote_filter_handler_set, storage_remote_handler_list,
+};
 
 /// `PROTOCOL_COMMAND_CONFIG_OPTION` = `STRID5("opt-g", 0x7dd20f0)` (`config/protocol.h:24`).
 const PROTOCOL_COMMAND_CONFIG_OPTION: u64 = 0x7dd20f0;
@@ -136,13 +147,58 @@ fn config_option_protocol(param: Option<PackRead<'_>>) -> Result<Option<Protocol
 
 /// The remote command handler list (`commandRemoteHandlerList`, `remote.c:31-35`).
 fn command_remote_handler_list() -> Vec<ProtocolServerHandler> {
-    vec![ProtocolServerHandler {
+    let mut handlers = vec![ProtocolServerHandler {
         command: PROTOCOL_COMMAND_CONFIG_OPTION,
         open: None,
         process: Some(Box::new(config_option_protocol)),
         process_session: None,
         close: None,
-    }]
+    }];
+
+    // `PROTOCOL_SERVER_HANDLER_STORAGE_REMOTE_LIST`: the storage requests a remote repository
+    // serves, so a repository behind the remote role works for the ported commands.
+    handlers.extend(storage_remote_handler_list());
+
+    handlers
+}
+
+/// The remote filter handler list (`storageRemoteFilterHandler`, `remote.c:40-51`).
+///
+/// These are the filter handlers this port has: block-checksum, the cipher-block-format pair (both
+/// live in `crate-format`), and the sink/size filters. The crypto-hash, page-checksum and
+/// block-increment filters arrive with the filters themselves.
+fn storage_remote_filter_handler() -> Vec<StorageRemoteFilterHandler> {
+    vec![
+        StorageRemoteFilterHandler {
+            filter_type: BLOCK_CHECKSUM_FILTER_TYPE,
+            handler_param: Some(Box::new(block_checksum_new_pack)),
+            handler_no_param: None,
+        },
+        StorageRemoteFilterHandler {
+            filter_type: CIPHER_BLOCK_FORMAT_FILTER_TYPE,
+            handler_param: Some(Box::new(cipher_block_format_new_pack)),
+            handler_no_param: None,
+        },
+        StorageRemoteFilterHandler {
+            filter_type: CIPHER_BLOCK_FORMAT_HEADER_FILTER_TYPE,
+            handler_param: Some(Box::new(cipher_block_format_header_new_pack)),
+            handler_no_param: None,
+        },
+        StorageRemoteFilterHandler {
+            filter_type: SINK_FILTER_TYPE,
+            handler_param: None,
+            handler_no_param: Some(Box::new(|| -> Box<dyn Filter> {
+                Box::new(SinkFilter::new())
+            })),
+        },
+        StorageRemoteFilterHandler {
+            filter_type: SIZE_FILTER_TYPE,
+            handler_param: None,
+            handler_no_param: Some(Box::new(|| -> Box<dyn Filter> {
+                Box::new(SizeFilter::new())
+            })),
+        },
+    ]
 }
 
 /// The handshake half of `cmdRemote()`: read the first request, take the lock when required, and
@@ -178,6 +234,10 @@ fn remote_handshake(server: &mut ProtocolServer) -> Result<()> {
 /// # Errors
 /// Any IO error writing the handshake error, and any non-fatal error from the request loop.
 pub fn cmd_remote(server: &mut ProtocolServer) -> Result<()> {
+    // Set filter handlers (`storageRemoteFilterHandlerSet`), exactly as upstream does before it
+    // serves the first request.
+    storage_remote_filter_handler_set(storage_remote_filter_handler());
+
     // Acquire a lock if this command needs one. The noop that is always sent from the client right
     // after the handshake is used to return an error. The lock cannot be taken earlier because the
     // error must go back through the protocol layer.
