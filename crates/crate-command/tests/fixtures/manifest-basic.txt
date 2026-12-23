@@ -1,0 +1,11 @@
+label: 20240101-000000F
+reference: 20240101-000000F
+type: full
+time: start: 2024-01-01 00:00:00, stop: 2024-01-01 01:00:00, duration: 1:00:00
+bundle: false
+block: false
+
+file list:
+  - pg_data/base/1/2
+      size: 64KB, repo 64KB
+      checksum: 1adc95bebe9eea8c112d40cd04ab7a8d75c4f961

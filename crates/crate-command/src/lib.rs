@@ -10,9 +10,12 @@
 //! - [`restore_timeline`] — timeline verification for restore
 //! - [`restore_recovery`] — recovery file generation (`postgresql.auto.conf` / `recovery.conf`)
 //! - [`expire`] — backup expiration (`cmdExpire`): retention, adhoc/oldest expiration
+//! - [`annotate`] — backup annotation (`cmdAnnotate`)
+//! - [`manifest`] — manifest rendering (`cmdManifest`)
 
 #![allow(missing_docs, missing_debug_implementations)]
 
+pub mod annotate;
 pub mod archive;
 pub mod async_exec;
 pub mod backup;
@@ -26,6 +29,7 @@ pub mod expire;
 pub mod info;
 pub mod local;
 pub mod lock;
+pub mod manifest;
 pub mod page_checksum;
 pub mod remote;
 pub mod restore;

@@ -1,0 +1,15 @@
+label: 20240101-010000F
+reference: 20240101-010000F
+type: full
+time: start: 2024-01-01 01:00:00, stop: 2024-01-01 03:00:00, duration: 2:00:00
+bundle: false
+block: true
+
+file list:
+  - pg_data/base/1/2
+      size: 64KB, repo 57B
+      checksum: 1adc95bebe9eea8c112d40cd04ab7a8d75c4f961
+      block: size 8KB, map size 57B, checksum size 6B
+      block delta:
+        reference: 20240101-010000F/pg_data/base/1/2.pgbi, read: 1/64KB, superBlock: 2/64KB, block: 8/64KB
+        total read: 1/64KB, superBlock: 2/64KB, block: 8/64KB

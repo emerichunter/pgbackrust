@@ -180,7 +180,7 @@ impl RenderedBackup {
 ///  -  < 1 MB: "X.XKB" with trailing zeros stripped
 ///  -  < 1 GB: "X.XMB" with trailing zeros stripped
 ///  - >= 1 GB: "X.XGB" with trailing zeros stripped
-fn str_size_format(size: u64) -> String {
+pub(crate) fn str_size_format(size: u64) -> String {
     if size < 1024 {
         return format!("{}B", size);
     }
@@ -278,7 +278,7 @@ fn format_text_backup_datetime(epoch: i64) -> String {
 }
 
 /// Break a Unix epoch into calendar fields in UTC.
-fn epoch_to_calendar(epoch: u64) -> (i32, u32, u32, u32, u32, u32) {
+pub(crate) fn epoch_to_calendar(epoch: u64) -> (i32, u32, u32, u32, u32, u32) {
     let mut remaining = epoch;
 
     let sec = remaining % 60;
