@@ -85,6 +85,37 @@ fn run_bin(bin: &str, args: &[String], repo: &Path, log: &Path, lock: &Path) -> 
     }
 }
 
+/// Run a binary and capture its output and log directory without resetting any directory.
+///
+/// Used by the stop/start sequence case, where the second invocation must see the state the first
+/// one left behind (the created stop file).
+fn run_bin_raw(bin: &str, args: &[String], log: &Path) -> Run {
+    let output: Output = Command::new(bin)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run {bin} {args:?}: {error}"));
+
+    let mut log_files = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(log) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                log_files.insert(
+                    entry.file_name().to_string_lossy().to_string(),
+                    std::fs::read_to_string(&path).unwrap_or_default(),
+                );
+            }
+        }
+    }
+
+    Run {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        log_files,
+    }
+}
+
 /// One case: name, arguments, the three log levels, the pg path and a one-time setup hook.
 struct Case<'a> {
     name: &'a str,
@@ -346,6 +377,10 @@ fn console_stream_matches_oracle_across_commands() {
         ("verify", vec!["verify"], "info", "info", "off"),
         // expire: warning + multi-line info load error + command error, console + log file
         ("expire", vec!["expire"], "info", "info", "error"),
+        // start with no stop file: a WARN naming the stanza, console + log file
+        ("start", vec!["start"], "info", "info", "off"),
+        // stop with no stop file: creates it, console + log file (no command-specific output)
+        ("stop", vec!["stop"], "info", "info", "off"),
     ];
 
     let pg = pgdata();
@@ -579,5 +614,100 @@ fn error_codes_survive_formatter_for_three_classes() {
         "038 missing: {:?}",
         ours.stdout
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The `start`/`stop` stop-file lifecycle, compared step by step against the oracle.
+///
+/// `stop` creates `<stanza>.stop`; a second `stop` warns that it already exists; `start` removes
+/// it; a second `start` warns that it does not exist. Each binary runs the whole sequence in its
+/// own root and every step's console and log file are compared normalized, so the stop-file name
+/// and every message must match.
+#[test]
+fn start_stop_sequence_matches_oracle() {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+
+    let run_sequence = |bin: &str, root: &Path| -> Vec<Run> {
+        let repo = root.join("repo");
+        let log = root.join("log");
+        let lock = root.join("lock");
+        let conf = root.join("pgbackrest.conf");
+
+        reset_dir(&repo);
+        reset_dir(&log);
+        reset_dir(&lock);
+        std::fs::write(
+            &conf,
+            format!(
+                "[global]\nrepo1-path={}\nlog-path={}\nlock-path={}\n\
+                 log-level-console=info\nlog-level-file=info\nlog-level-stderr=off\n\n\
+                 [{STANZA}]\npg1-path=/nonexistent\n",
+                repo.display(),
+                log.display(),
+                lock.display(),
+            ),
+        )
+        .expect("write config");
+
+        let stop_args = vec![
+            format!("--config={}", conf.display()),
+            format!("--stanza={STANZA}"),
+            "--allow-root".to_string(),
+            "stop".to_string(),
+        ];
+        let start_args = vec![
+            format!("--config={}", conf.display()),
+            format!("--stanza={STANZA}"),
+            "--allow-root".to_string(),
+            "start".to_string(),
+        ];
+
+        let mut runs = Vec::new();
+
+        // stop: create, then already-exists.
+        runs.push(run_bin_raw(bin, &stop_args, &log));
+        reset_dir(&log);
+        runs.push(run_bin_raw(bin, &stop_args, &log));
+
+        // start: remove, then no-stop-file.
+        reset_dir(&log);
+        runs.push(run_bin_raw(bin, &start_args, &log));
+        reset_dir(&log);
+        runs.push(run_bin_raw(bin, &start_args, &log));
+
+        runs
+    };
+
+    // Both binaries run in the same root so every path in the console output is identical; the
+    // root is wiped between them so the sequence starts clean.
+    let root = temp_root("start-stop-seq");
+    let theirs = run_sequence(oracle().expect("oracle"), &root);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("recreate root");
+    let ours = run_sequence(pgbackrust(), &root);
+
+    for (idx, (theirs, ours)) in theirs.iter().zip(ours.iter()).enumerate() {
+        assert_same(&format!("start/stop sequence step {idx}"), theirs, ours);
+    }
+
+    // The second stop warns, the second start warns; guard the exact text independently.
+    assert!(
+        ours[1]
+            .stdout
+            .contains("WARN: stop file already exists for stanza test"),
+        "second stop warns: {:?}",
+        ours[1].stdout
+    );
+    assert!(
+        ours[3]
+            .stdout
+            .contains("WARN: stop file does not exist for stanza test"),
+        "second start warns: {:?}",
+        ours[3].stdout
+    );
+
     let _ = std::fs::remove_dir_all(root);
 }

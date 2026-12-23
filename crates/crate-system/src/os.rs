@@ -42,6 +42,9 @@ unsafe extern "C" {
     /// `signal(2)` — install a handler (`void (*)(int)`, passed as a plain pointer).
     #[link_name = "signal"]
     fn c_signal(signum: i32, handler: usize) -> usize;
+    /// `flock(2)` — apply or remove an advisory lock on an open descriptor.
+    #[link_name = "flock"]
+    fn c_flock(fd: i32, operation: i32) -> i32;
 }
 
 /// `SIGHUP` (`signal.h`).
@@ -178,6 +181,43 @@ pub fn wait_nohang() -> Result<Option<i32>, std::io::Error> {
         Ok(None)
     } else {
         Ok(Some(pid))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File locking (`flock(2)`) — the `lockRead()`/`lockAcquire()` primitive (`src/common/lock.c`)
+// ---------------------------------------------------------------------------
+//
+// `std` exposes no advisory file lock, and the `stop` command's `lockRead()` must ask whether a
+// lock file is currently held before it reads it (`common/lock.c:317`). Like the process/signal
+// syscalls above, `flock(2)` is declared directly against the C runtime the binary already links,
+// so the call sites stay free of `unsafe` and no crate is added (AGENTS.md R8, D1).
+
+/// `LOCK_EX` — exclusive lock (`sys/file.h`).
+pub const LOCK_EX: i32 = 2;
+/// `LOCK_NB` — do not block (`sys/file.h`).
+pub const LOCK_NB: i32 = 4;
+
+/// Try to take an exclusive advisory lock without blocking (`flock(fd, LOCK_EX | LOCK_NB)`).
+///
+/// This is the `flock(fd, LOCK_EX | LOCK_NB)` of `lockAcquire()`/`lockRead()`. It succeeds only
+/// when no other process (or open file description) holds a lock on the file, which is how
+/// `lockRead()` distinguishes a file held by a live process (`lockReadStatusValid`/`Invalid`) from
+/// a stale one (`lockReadStatusUnlocked`).
+///
+/// # Errors
+/// The raw `flock(2)` error; in the contended case `EWOULDBLOCK`, which the caller reads as "the
+/// file is locked".
+pub fn flock_exclusive_nonblock(fd: RawFd) -> Result<(), std::io::Error> {
+    // SAFETY: `flock(2)` takes a live file descriptor and plain integer flags; it has no memory
+    // preconditions. The descriptor is borrowed from a `File`/`OwnedFd` the caller keeps alive for
+    // the duration of the call, so it cannot be closed underneath it.
+    let result = unsafe { c_flock(fd, LOCK_EX | LOCK_NB) };
+
+    if result != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

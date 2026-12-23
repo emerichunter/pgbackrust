@@ -1551,33 +1551,9 @@ fn pg_is_local_verify() -> Result<()> {
     Ok(())
 }
 
-/// Test for a stop file (`lockStopTest()`, `command/control/common.c:31-54`).
-pub(crate) fn lock_stop_test() -> Result<()> {
-    let lock_path = cfg_option_str(ConfigOption::LockPath);
-
-    if cfg_option_test(ConfigOption::Stanza) {
-        let path = format!("{lock_path}/{}.stop", cfg_option_str(ConfigOption::Stanza));
-        if Path::new(&path).exists() {
-            return Err(Error::throw(
-                error_type("stop"),
-                format!(
-                    "stop file exists for stanza {}",
-                    cfg_option_display(ConfigOption::Stanza)
-                ),
-            ));
-        }
-    }
-
-    let path = format!("{lock_path}/all.stop");
-    if Path::new(&path).exists() {
-        return Err(Error::throw(
-            error_type("stop"),
-            "stop file exists for all stanzas",
-        ));
-    }
-
-    Ok(())
-}
+/// Test for a stop file (`lockStopTest()`), re-exported from the control module where the shared
+/// helper (`command/control/common.c`) now lives.
+pub(crate) use crate::control::lock_stop_test;
 
 /// Push a WAL segment to the repository (`cmdArchivePush()`).
 ///

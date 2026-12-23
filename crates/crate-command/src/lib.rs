@@ -12,6 +12,7 @@
 //! - [`expire`] — backup expiration (`cmdExpire`): retention, adhoc/oldest expiration
 //! - [`annotate`] — backup annotation (`cmdAnnotate`)
 //! - [`manifest`] — manifest rendering (`cmdManifest`)
+//! - [`control`] — the `start`/`stop` stop-file commands (`cmdStart`, `cmdStop`)
 
 #![allow(missing_docs, missing_debug_implementations)]
 
@@ -25,6 +26,7 @@ pub mod block_incr;
 pub mod block_map;
 pub mod check;
 pub mod command;
+pub mod control;
 pub mod db;
 pub mod expire;
 pub mod info;

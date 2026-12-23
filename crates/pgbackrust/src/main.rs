@@ -130,6 +130,14 @@ fn dispatch_command(command: ConfigCommand) -> Result<i32> {
             crate_command::stanza::cmd_stanza_create()?;
             Ok(0)
         }
+        ConfigCommand::Start => {
+            crate_command::control::cmd_start()?;
+            Ok(0)
+        }
+        ConfigCommand::Stop => {
+            crate_command::control::cmd_stop()?;
+            Ok(0)
+        }
         ConfigCommand::RepoGet => crate_command::repo::cmd_storage_get(),
         ConfigCommand::RepoLs => {
             crate_command::repo::cmd_storage_list()?;
