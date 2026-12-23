@@ -33,6 +33,7 @@ pub mod lock;
 pub mod manifest;
 pub mod page_checksum;
 pub mod remote;
+pub mod repo;
 pub mod restore;
 pub mod restore_recovery;
 pub mod restore_timeline;
