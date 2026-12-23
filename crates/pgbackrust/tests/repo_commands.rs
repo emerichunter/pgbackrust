@@ -308,9 +308,10 @@ fn console_stderr_differential() {
     let conf = write_conf(&root, &repo, "");
     let conf_str = conf.to_str().unwrap().to_string();
 
-    // 1. Missing file (055). 2. Bad option value, an invalid filter (029). 3. Missing argument (043).
+    // 1. A missing info file (055). 2. Bad option value, an invalid filter (029). 3. A missing
+    //    argument (043).
     let cases: Vec<Vec<String>> = vec![
-        vec!["repo-get".into(), format!("backup/{STANZA}/missing")],
+        vec!["repo-get".into(), format!("backup/{STANZA}/backup.info")],
         vec!["repo-ls".into(), "--filter=[".into()],
         vec!["repo-get".into()],
     ];
