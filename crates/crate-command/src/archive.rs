@@ -54,6 +54,7 @@ use crate_log::{log_info, log_warn};
 use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::control::{PgControl, pg_control_buffer_from_file, pg_control_from_file};
 use crate_postgres::wal::pg_wal_from_file;
+use crate_protocol::server::{ProtocolServerResult, protocol_server_result_data};
 use crate_protocol::{
     ProtocolParallelJob, ProtocolParallelJobProvider, ProtocolStorageType, pack_new,
     protocol_keep_alive, protocol_local_get, protocol_parallel_client_add, protocol_parallel_done,
@@ -1551,7 +1552,7 @@ fn pg_is_local_verify() -> Result<()> {
 }
 
 /// Test for a stop file (`lockStopTest()`, `command/control/common.c:31-54`).
-fn lock_stop_test() -> Result<()> {
+pub(crate) fn lock_stop_test() -> Result<()> {
     let lock_path = cfg_option_str(ConfigOption::LockPath);
 
     if cfg_option_test(ConfigOption::Stanza) {
@@ -2239,6 +2240,106 @@ fn read_str_lst(pack: &mut PackRead<'_>) -> Result<Option<Vec<String>>> {
     }
 
     pack.read_array_end()?;
+    Ok(Some(result))
+}
+
+/// Process an archive-push-file request (`archivePushFileProtocol()`, `archive/push/protocol.c:30`).
+///
+/// Unpacks the job the async archive-push worker writes, pushes the WAL segment through the same
+/// [`archive_push_file`] core the synchronous path uses, and packs the warnings, the prior/repo
+/// error summary and the failed repository indexes the worker reads back.
+///
+/// # Errors
+/// Any pack error while unpacking, and any non-per-repository push error.
+pub fn archive_push_file_protocol(
+    param: Option<PackRead<'_>>,
+) -> Result<Option<ProtocolServerResult>> {
+    let mut param = param
+        .ok_or_else(|| Error::throw(error_type("assert"), "assertion 'param != NULL' failed"))?;
+
+    let wal_source = param
+        .read_str(IdParam::Default)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let header_check = param.read_bool(ReadParam::Default)?;
+    let mode_check = param.read_bool(ReadParam::Default)?;
+    let pg_version = param.read_u32(ReadParam::Default)?;
+    let pg_system_id = param.read_u64(ReadParam::Default)?;
+    let archive_file = param
+        .read_str(IdParam::Default)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let compress_type = param.read_u32(ReadParam::Default)?;
+    let compress_level = param.read_i32(ReadParam::Default)?;
+    let prior_error_list = read_str_lst(&mut param)?.unwrap_or_default();
+
+    let mut repo_list = Vec::new();
+    param.read_array_begin(IdParam::Default)?;
+
+    while !param.read_null(IdParam::Default)? {
+        param.read_obj_begin(IdParam::Default)?;
+
+        let repo_idx = param.read_u32(ReadParam::Default)?;
+        let archive_id = param
+            .read_str(IdParam::Default)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        let format = param.read_u32(ReadParam::Default)?;
+        let cipher_spec_archive = CipherSpec::from_pack(&mut param)?;
+        let cipher_id_archive = param
+            .read_str(IdParam::Default)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        param.read_obj_end()?;
+
+        repo_list.push(ArchivePushFileRepoData {
+            repo_idx,
+            archive_id,
+            format,
+            cipher_spec_archive,
+            cipher_id_archive,
+        });
+    }
+
+    param.read_array_end()?;
+
+    let compress_type =
+        CompressType::from_id(u64::from(compress_type)).expect("known compress type");
+
+    let file_result = archive_push_file(
+        ArchivePushFileParam {
+            header_check,
+            mode_check,
+            pg_version,
+            pg_system_id,
+            compress_type,
+            compress_level,
+        },
+        &wal_source,
+        &archive_file,
+        &repo_list,
+        &prior_error_list,
+    )?;
+
+    let mut result = ProtocolServerResult::new(0);
+    {
+        let pack = protocol_server_result_data(&mut result);
+        let warns: Vec<Vec<u8>> = file_result
+            .warn_list
+            .iter()
+            .map(|warning| warning.as_bytes().to_vec())
+            .collect();
+        pack.write_str_lst(Some(warns.as_slice()), IdParam::Default)?;
+        pack.write_str(
+            file_result.error.as_deref().map(str::as_bytes),
+            WriteParam::Default,
+        )?;
+        pack.write_array_begin(IdParam::Default)?;
+        for repo_error in &file_result.repo_error_list {
+            pack.write_u32(repo_error.repo_idx, WriteParam::DefaultWrite)?;
+        }
+        pack.write_array_end()?;
+    }
+
     Ok(Some(result))
 }
 

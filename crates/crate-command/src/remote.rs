@@ -1,0 +1,201 @@
+//! PgBackRust port of pgBackRest `src/command/remote/remote.c` — the repository-side server.
+//!
+//! `cmdRemote` is the process the coordinator starts for a remote repository. It reads the first
+//! request from the invoking process (which must be the `noop` the client sends right after the
+//! handshake), takes a command lock when the command needs one and this is the main remote
+//! process, answers success or the error over the protocol, and then serves the remote repository
+//! request loop.
+//!
+//! # Scope
+//!
+//! The handler list is the subset of upstream's `commandRemoteHandlerList` that is ported: the
+//! `opt-g` config-option handler. The `db` and storage-remote handlers, and the storage-remote
+//! filter-handler registration (`storageRemoteFilterHandlerSet`), arrive with the storage-remote
+//! proxy slice; they are the requests a remote *repository* serves, and the proxy that drives them
+//! is not ported yet.
+
+use crate_config::config::{
+    cfg_lock_remote_required, cfg_option_group, cfg_option_group_id, cfg_option_group_idx_to_key,
+    cfg_option_group_idx_total, cfg_option_idx_bool, cfg_option_idx_int64, cfg_option_idx_str,
+    cfg_option_idx_str_id, cfg_option_idx_test, cfg_option_uint,
+};
+use crate_config::parse::{
+    CfgParseOptionParam, ConfigOptionDataType, cfg_parse_option, cfg_parse_option_data_type,
+    cfg_parse_option_name,
+};
+use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_error::{Error, Result, error_type};
+use crate_pack::{IdParam, PackRead, WriteParam};
+use crate_protocol::protocol::PROTOCOL_COMMAND_NOOP;
+use crate_protocol::server::{
+    ProtocolServer, ProtocolServerHandler, ProtocolServerResponseParam, ProtocolServerResult,
+    protocol_server_error, protocol_server_process, protocol_server_request,
+    protocol_server_response, protocol_server_result_data,
+};
+use crate_types::json::json_from_var;
+use crate_types::variant::{
+    Variant, VariantList, var_new_bool, var_new_int64, var_new_str_z, var_new_uint64,
+    var_new_var_lst,
+};
+
+use crate::archive::lock_stop_test;
+use crate::lock::cmd_lock_acquire_p;
+
+/// `PROTOCOL_COMMAND_CONFIG_OPTION` = `STRID5("opt-g", 0x7dd20f0)` (`config/protocol.h:24`).
+const PROTOCOL_COMMAND_CONFIG_OPTION: u64 = 0x7dd20f0;
+
+/// Map a group id to its [`ConfigOptionGroup`] (`cfgOptionGroupId` is 0 for pg, 1 for repo).
+fn option_group_from_id(group_id: usize) -> ConfigOptionGroup {
+    if group_id == 0 {
+        ConfigOptionGroup::Pg
+    } else {
+        ConfigOptionGroup::Repo
+    }
+}
+
+/// Find the option index for a group key (`cfgOptionKeyToIdx()`, `config/config.c:357-385`).
+///
+/// # Errors
+/// `AssertError` when the key is not valid for the option's group.
+fn cfg_option_key_to_idx(option: ConfigOption, key: u32) -> Result<usize> {
+    if !cfg_option_group(option) {
+        return Ok(0);
+    }
+
+    let group = option_group_from_id(cfg_option_group_id(option));
+    let total = cfg_option_group_idx_total(group);
+
+    for idx in 0..total {
+        if cfg_option_group_idx_to_key(group, idx) as u32 == key {
+            return Ok(idx);
+        }
+    }
+
+    Err(Error::throw(
+        error_type("assert"),
+        format!(
+            "key '{key}' is not valid for '{}' option",
+            cfg_parse_option_name(option)
+        ),
+    ))
+}
+
+/// Get an option value as a Variant (`cfgOptionIdxVar()`, `config/config.c:703-750`).
+///
+/// Hash and list options need the Variant key-value/list infrastructure, which is not ported; they
+/// return a null variant, exactly as an unset option does.
+fn cfg_option_idx_var(option: ConfigOption, idx: usize) -> Variant {
+    if !cfg_option_idx_test(option, idx) {
+        return Variant::Null;
+    }
+
+    match cfg_parse_option_data_type(option) {
+        ConfigOptionDataType::Boolean => var_new_bool(cfg_option_idx_bool(option, idx)),
+        ConfigOptionDataType::Integer => var_new_int64(cfg_option_idx_int64(option, idx)),
+        ConfigOptionDataType::StringId => var_new_uint64(cfg_option_idx_str_id(option, idx)),
+        ConfigOptionDataType::String => var_new_str_z(cfg_option_idx_str(option, idx).as_bytes()),
+        ConfigOptionDataType::Hash | ConfigOptionDataType::List => Variant::Null,
+    }
+}
+
+/// Process a config-option request (`configOptionProtocol()`, `config/protocol.c:30-64`).
+///
+/// The request is a pack of option names; the response is the JSON array of their values, in the
+/// same order.
+///
+/// # Errors
+/// `AssertError` for an unknown option name, and any pack error.
+fn config_option_protocol(param: Option<PackRead<'_>>) -> Result<Option<ProtocolServerResult>> {
+    let mut param = param
+        .ok_or_else(|| Error::throw(error_type("assert"), "assertion 'param != NULL' failed"))?;
+
+    let mut option_list = VariantList::new();
+
+    while param.read_next()? {
+        let name = param.read_str(IdParam::Default)?.unwrap_or_default();
+        let name = crate_types::String::from_bytes(&name);
+        let option = cfg_parse_option(&name, CfgParseOptionParam::default());
+
+        if !option.found {
+            return Err(Error::throw(error_type("assert"), "option not found"));
+        }
+
+        let idx = cfg_option_key_to_idx(option.id, option.key_idx + 1)?;
+        option_list.add(&cfg_option_idx_var(option.id, idx));
+    }
+
+    let mut result = ProtocolServerResult::new(0);
+    {
+        let pack = protocol_server_result_data(&mut result);
+        let json = json_from_var(Some(&var_new_var_lst(&option_list)));
+        pack.write_str(Some(json.bytes()), WriteParam::Default)?;
+    }
+
+    Ok(Some(result))
+}
+
+/// The remote command handler list (`commandRemoteHandlerList`, `remote.c:31-35`).
+fn command_remote_handler_list() -> Vec<ProtocolServerHandler> {
+    vec![ProtocolServerHandler {
+        command: PROTOCOL_COMMAND_CONFIG_OPTION,
+        open: None,
+        process: Some(Box::new(config_option_protocol)),
+        process_session: None,
+        close: None,
+    }]
+}
+
+/// The handshake half of `cmdRemote()`: read the first request, take the lock when required, and
+/// answer.
+///
+/// # Errors
+/// `FormatError` when the first request is not `noop`, and any lock/stop-file error.
+fn remote_handshake(server: &mut ProtocolServer) -> Result<()> {
+    // Get the command. No need to check parameters since we know this is the first noop.
+    let request = protocol_server_request(server)?;
+
+    if request.id != PROTOCOL_COMMAND_NOOP {
+        return Err(Error::throw(error_type("format"), "noop expected"));
+    }
+
+    // Only try the lock if this is process 0, i.e. the remote started from the main process.
+    if cfg_option_uint(ConfigOption::Process) == 0 && cfg_lock_remote_required() {
+        // Make sure the local host is not stopped.
+        lock_stop_test()?;
+
+        // Acquire the lock.
+        cmd_lock_acquire_p()?;
+    }
+
+    // Notify the client of success.
+    protocol_server_response(server, ProtocolServerResponseParam::default())?;
+
+    Ok(())
+}
+
+/// Remote command (`cmdRemote()`, `remote.c:70-120`).
+///
+/// # Errors
+/// Any IO error writing the handshake error, and any non-fatal error from the request loop.
+pub fn cmd_remote(server: &mut ProtocolServer) -> Result<()> {
+    // Acquire a lock if this command needs one. The noop that is always sent from the client right
+    // after the handshake is used to return an error. The lock cannot be taken earlier because the
+    // error must go back through the protocol layer.
+    let mut success = false;
+
+    match remote_handshake(server) {
+        Ok(()) => success = true,
+        // `CATCH_ANY()` does not catch a fatal error, so it keeps propagating.
+        Err(error) if error.fatal() => return Err(error),
+        Err(error) => {
+            protocol_server_error(server, error.code(), error.message(), &error.stack_trace())?;
+        }
+    }
+
+    // If not successful we'll just exit.
+    if success {
+        protocol_server_process(server, None, &command_remote_handler_list())?;
+    }
+
+    Ok(())
+}
