@@ -12,7 +12,7 @@ use crate_error::Error;
 use crate_types::string_id::str_id_to_bytes;
 
 use super::session::{HostKeyCheckType, HostKeyHashType};
-use super::storage::{SftpNewParam, SftpStorage, storage_sftp_new};
+use super::storage::{STORAGE_SFTP_TYPE, SftpNewParam, SftpStorage, storage_sftp_new};
 use crate::remote::storage::PathExpressionCallback;
 
 /// Resolve the StringId spelling of an option value (e.g. `sha1`, `strict`).
@@ -35,9 +35,11 @@ pub fn storage_sftp_helper(
     // applied; the storage's base path handles the repo prefix.
     let _ = path_expression_callback;
 
-    let repo_type = option_str_id_spelling(ConfigOption::RepoType, repo_idx);
+    // Upstream asserts the repo type id (`storageSftpHelper`): `ASSERT(cfgOptionIdxStrId(cfgOptRepoType,
+    // repoIdx) == STORAGE_SFTP_TYPE)`.
+    let repo_type_id = cfg_option_idx_str_id(ConfigOption::RepoType, repo_idx);
     assert_eq!(
-        repo_type, "sftp",
+        repo_type_id, STORAGE_SFTP_TYPE,
         "assertion 'cfgOptionIdxStrId(cfgOptRepoType, repoIdx) == STORAGE_SFTP_TYPE' failed"
     );
 

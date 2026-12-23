@@ -354,6 +354,16 @@ mod tests {
         assert_eq!(ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME, 0x0000_000D);
     }
 
+    /// `STORAGE_SFTP_TYPE` must agree with the `STRID5` encoder, like upstream's macro.
+    #[test]
+    fn storage_sftp_type_matches_strid5() {
+        use crate_types::string_id::{STRING_ID_SEQ_NONE, str_id_from_zn};
+        assert_eq!(
+            str_id_from_zn(b"sftp", 4, STRING_ID_SEQ_NONE),
+            super::STORAGE_SFTP_TYPE
+        );
+    }
+
     fn temp_path(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
