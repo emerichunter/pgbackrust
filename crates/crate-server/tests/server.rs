@@ -119,6 +119,16 @@ fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Ensure the TLS key has the permissions `tlsCertKeyLoad` requires.
+///
+/// Git only records the executable bit, so a checkout can leave the key world-readable; the
+/// permission gate in `crate-io` requires `u=rw` (or `0640` when owned by root).
+fn ensure_key_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::set_permissions(fixture("server.key"), fs::Permissions::from_mode(0o600));
+}
+
 /// Connect a protocol client to `port`.
 fn connect_client(port: u16, service: &str) -> Result<ProtocolClient> {
     let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| {
@@ -248,6 +258,7 @@ impl Drop for ServerProcess {
 
 /// Write the server config file and return its path.
 fn write_server_conf(root: &Path, port: u16, repo: &Path) -> PathBuf {
+    ensure_key_mode();
     fs::create_dir_all(root.join("log")).expect("create log dir");
 
     let conf = root.join("pgbackrest.conf");
@@ -347,6 +358,7 @@ fn ping_succeeds_against_tls_server() {
     let root = temp_root("ping-ok");
     let port = free_port();
 
+    ensure_key_mode();
     let (tx, rx) = mpsc::channel();
     let server = thread::spawn(move || -> std::result::Result<(), String> {
         let mut socket_server = sck_server_new("127.0.0.1", u32::from(port), 20_000)
