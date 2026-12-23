@@ -131,3 +131,17 @@ impl LogLevel {
         self.seq() >= min.seq() && self.seq() <= max.seq()
     }
 }
+
+/// `logLevelEnum()` (`log.c:83-88`): convert an option sequence to a level.
+///
+/// # Errors
+/// `assert` (25) when `log_level_seq` is not below `LOG_LEVEL_MAX`, reproducing the C assert.
+pub fn log_level_enum(log_level_seq: u32) -> Result<LogLevel, Error> {
+    LogLevel::from_seq(log_level_seq)
+}
+
+/// `logLevelStr()` (`log.c:90-99`): the level's column name.
+#[must_use]
+pub const fn log_level_str(log_level: LogLevel) -> &'static str {
+    log_level.as_str()
+}

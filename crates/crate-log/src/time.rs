@@ -97,7 +97,7 @@ impl CivilDateTime {
     /// The complete 24-byte timestamp column: `format_log_second()` plus `".%03d "` (`log.c:372-373`).
     #[must_use]
     pub fn format_log_timestamp(self) -> String {
-        format!("{}.{} ", self.format_log_second(), self.msec)
+        format!("{}.{:03} ", self.format_log_second(), self.msec)
     }
 }
 
@@ -184,12 +184,12 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365; // [0, 399]
     let year = year_of_era + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); // [0, 365]
-    let shifted_month = (day_of_year + 51) / 153; // March-based month [0, 11]
+    let shifted_month = (5 * day_of_year + 2) / 153; // March-based month [0, 11]
     let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
     let month = shifted_month + if shifted_month < 10 { 3 } else { -9 };
 
     (
-        if shifted_month < 10 { year + 1 } else { year },
+        if shifted_month < 10 { year } else { year + 1 },
         month as u32,
         day as u32,
     )

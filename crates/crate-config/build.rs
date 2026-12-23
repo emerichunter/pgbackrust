@@ -422,6 +422,22 @@ fn to_enum_ident(name: &str) -> String {
         .collect()
 }
 
+/// Resolve an option field through the `inherit` chain in `config.yaml` (`build/lib/config/parse.py`).
+///
+/// An option's own key wins; otherwise the referenced option's value applies recursively. This is
+/// what gives `log-level-file` the `string-id` type and `global` section of `log-level-console`.
+fn opt_field<'a>(opt_node: &'a Yaml, name: &str, field: &str, depth: usize) -> Option<&'a Yaml> {
+    if depth > 16 {
+        return None;
+    }
+    let node = opt_node.get(name)?;
+    if let Some(value) = node.get(field) {
+        return Some(value);
+    }
+    let parent = node.get("inherit").and_then(Yaml::as_str)?;
+    opt_field(opt_node, &parent, field, depth + 1)
+}
+
 fn hash_get_str(hash: &Yaml, key: &str) -> Option<String> {
     hash.get(key).and_then(Yaml::as_str)
 }
@@ -431,16 +447,22 @@ fn hash_get_bool(hash: &Yaml, key: &str) -> Option<bool> {
 }
 
 /// Generate `Some("value")` or `None` for the default_value field (Option<&str>).
-fn default_val(hash: &Yaml) -> String {
-    match hash.get("default").and_then(Yaml::as_str) {
+fn default_val(hash: &Yaml, opt_node: &Yaml, name: &str) -> String {
+    match opt_field(opt_node, name, "default", 0)
+        .and_then(Yaml::as_str)
+        .or_else(|| hash.get("default").and_then(Yaml::as_str))
+    {
         Some(value) => format!("Some({value:?})"),
         None => "None".into(),
     }
 }
 
 /// Generate `Some("...")` or `None` for min/max fields.
-fn range_val(hash: &Yaml) -> (String, String) {
-    match hash.get("allow-range").and_then(Yaml::as_list) {
+fn range_val(hash: &Yaml, opt_node: &Yaml, name: &str) -> (String, String) {
+    match opt_field(opt_node, name, "allow-range", 0)
+        .and_then(Yaml::as_list)
+        .or_else(|| hash.get("allow-range").and_then(Yaml::as_list))
+    {
         Some(items) if items.len() >= 2 => {
             let min = items[0].as_str().unwrap_or_default();
             let max = items[1].as_str().unwrap_or_default();
@@ -450,8 +472,9 @@ fn range_val(hash: &Yaml) -> (String, String) {
     }
 }
 
-fn opt_type_enum(hash: &Yaml) -> String {
-    match hash_get_str(hash, "type").as_deref() {
+fn opt_type_enum(hash: &Yaml, opt_node: &Yaml, name: &str) -> String {
+    let inherited = opt_field(opt_node, name, "type", 0).and_then(Yaml::as_str);
+    match inherited.or_else(|| hash_get_str(hash, "type")).as_deref() {
         Some("boolean") => "ConfigOptionType::Boolean",
         Some("string") => "ConfigOptionType::String",
         Some("string-id") => "ConfigOptionType::StringId",
@@ -466,9 +489,15 @@ fn opt_type_enum(hash: &Yaml) -> String {
     .into()
 }
 
-fn negate_val(hash: &Yaml) -> bool {
-    let is_bool = hash_get_str(hash, "type").as_deref() == Some("boolean");
-    match hash_get_bool(hash, "negate") {
+fn negate_val(hash: &Yaml, opt_node: &Yaml, name: &str) -> bool {
+    let opt_type = opt_field(opt_node, name, "type", 0)
+        .and_then(Yaml::as_str)
+        .or_else(|| hash_get_str(hash, "type"));
+    let is_bool = opt_type.as_deref() == Some("boolean");
+    let explicit = opt_field(opt_node, name, "negate", 0)
+        .and_then(Yaml::as_bool)
+        .or_else(|| hash_get_bool(hash, "negate"));
+    match explicit {
         Some(v) => v,
         None => is_bool,
     }
@@ -750,24 +779,41 @@ fn main() {
         let Some(opt_yaml) = opt_node.get(name) else {
             panic!("option {name} not found");
         };
-        let type_str = opt_type_enum(opt_yaml);
-        let default_str = default_val(opt_yaml);
-        let (min_str, max_str) = range_val(opt_yaml);
-        let negate = negate_val(opt_yaml);
-        let reset = hash_get_bool(opt_yaml, "reset").unwrap_or(false);
-        let internal = hash_get_bool(opt_yaml, "internal").unwrap_or(false);
-        let secure = hash_get_bool(opt_yaml, "secure").unwrap_or(false);
-        let group = hash_get_str(opt_yaml, "group");
+        let type_str = opt_type_enum(opt_yaml, opt_node, name);
+        let default_str = default_val(opt_yaml, opt_node, name);
+        let (min_str, max_str) = range_val(opt_yaml, opt_node, name);
+        let negate = negate_val(opt_yaml, opt_node, name);
+        let reset = opt_field(opt_node, name, "reset", 0)
+            .and_then(Yaml::as_bool)
+            .or_else(|| hash_get_bool(opt_yaml, "reset"))
+            .unwrap_or(false);
+        let internal = opt_field(opt_node, name, "internal", 0)
+            .and_then(Yaml::as_bool)
+            .or_else(|| hash_get_bool(opt_yaml, "internal"))
+            .unwrap_or(false);
+        let secure = opt_field(opt_node, name, "secure", 0)
+            .and_then(Yaml::as_bool)
+            .or_else(|| hash_get_bool(opt_yaml, "secure"))
+            .unwrap_or(false);
+        let group = opt_field(opt_node, name, "group", 0)
+            .and_then(Yaml::as_str)
+            .or_else(|| hash_get_str(opt_yaml, "group"));
         let group_str = match group.as_deref() {
             Some("pg") | Some("repo") => format!("Some(\"{}\")", group.unwrap()),
             _ => "None".to_string(),
         };
-        let section_str = match hash_get_str(opt_yaml, "section").as_deref() {
+        let section = opt_field(opt_node, name, "section", 0)
+            .and_then(Yaml::as_str)
+            .or_else(|| hash_get_str(opt_yaml, "section"));
+        let section_str = match section.as_deref() {
             Some("global") => "ConfigSection::Global",
             Some("stanza") => "ConfigSection::Stanza",
             _ => "ConfigSection::CommandLine",
         };
-        let beta = hash_get_bool(opt_yaml, "beta").unwrap_or(false);
+        let beta = opt_field(opt_node, name, "beta", 0)
+            .and_then(Yaml::as_bool)
+            .or_else(|| hash_get_bool(opt_yaml, "beta"))
+            .unwrap_or(false);
         writeln!(
             out,
             "    OptionMeta {{ name: \"{name}\", opt_type: {type_str}, default_value: {default_str}, min: {min_str}, max: {max_str}, negate: {negate}, reset: {reset}, deprecated: false, internal: {internal}, secure: {secure}, group: {group_str}, section: {section_str}, beta: {beta} }},"
@@ -807,7 +853,7 @@ fn main() {
         lookup.push((
             name.clone(),
             to_enum_ident(name),
-            negate_val(opt_yaml),
+            negate_val(opt_yaml, opt_node, name),
             hash_get_bool(opt_yaml, "reset").unwrap_or(false),
             false,
         ));
@@ -823,7 +869,7 @@ fn main() {
         lookup.push((
             old_name.clone(),
             to_enum_ident(new_name),
-            negate_val(opt_yaml),
+            negate_val(opt_yaml, opt_node, new_name),
             hash_get_bool(opt_yaml, "reset").unwrap_or(false),
             true,
         ));

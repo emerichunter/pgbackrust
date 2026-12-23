@@ -81,6 +81,18 @@ use crate::level::{LOG_PROCESS_ID_NONE, LogLevel};
 use crate::time;
 use crate_error::{Error, error_type};
 
+/// Render an `io::Error` as C `strerror()` does (no std ` (os error N)` suffix).
+fn strerror_text(error: &io::Error) -> String {
+    let text = error.to_string();
+    match error.raw_os_error() {
+        Some(err_no) => {
+            let suffix = format!(" (os error {err_no})");
+            text.strip_suffix(&suffix).unwrap_or(&text).to_string()
+        }
+        None => text,
+    }
+}
+
 /// The destinations [`route`] may select, as flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Route {
@@ -182,11 +194,17 @@ pub trait Console: Send + Sync {
 }
 
 /// `logWrite()`'s throw (`log.c:285`) from an `io::Error`: `file-write` (64), `unable to write {detail}`.
+///
+/// Upstream calls `THROW_SYS_ERROR_FMT(FileWriteError, "unable to write %s", errorDetail)`, which
+/// renders the errno as `: [errNo] strerror`. [`Error::throw_sys`] produces that exact form when
+/// the OS error carries a raw errno.
 #[must_use]
 pub fn write_error(detail: &str, error: io::Error) -> Error {
-    Error::throw(
+    let err_no = error.raw_os_error().unwrap_or(0);
+    Error::throw_sys(
         error_type("file-write"),
-        format!("unable to write {detail}: {error}"),
+        err_no,
+        format!("unable to write {detail}"),
     )
 }
 
@@ -282,6 +300,18 @@ impl Config {
 
         level.seq() <= any.seq()
     }
+}
+
+/// Arguments of one `logInternal()` call, keeping the internal method signature small.
+struct LogCall<'a> {
+    level: LogLevel,
+    range_min: LogLevel,
+    range_max: LogLevel,
+    process_id: u32,
+    code: i32,
+    file: &'a str,
+    function: &'a str,
+    message: &'a str,
 }
 
 /// The handler: configuration plus destinations.
@@ -388,7 +418,8 @@ impl<C: Console> Logger<C> {
                     "common/log.c",
                     "logFileSet",
                     &format!(
-                        "unable to open log file '{path}': {error}\nNOTE: process will continue without log file."
+                        "unable to open log file '{path}': {}\nNOTE: process will continue without log file.",
+                        strerror_text(&error)
                     ),
                 )?;
 
@@ -454,18 +485,43 @@ impl<C: Console> Logger<C> {
         function: &str,
         message: &str,
     ) -> Result<(), Error> {
-        let config = self.config();
-
         // logAny() short-circuit: the LOG_* macros skip logInternal() entirely (log.h:64-71)
-        if !config.any(level, self.console.file_open()) {
+        if !self.any(level) {
             return Ok(());
         }
 
-        let header = self.header(level, process_id, code, file, function, &config);
+        self.log_internal(LogCall {
+            level,
+            range_min: LogLevel::Assert,
+            range_max: LogLevel::Trace,
+            process_id,
+            code,
+            file,
+            function,
+            message,
+        })
+    }
+
+    /// `logInternal()` (`log.c:525-545`) with the explicit range `logRangeMin`..`logRangeMax` and
+    /// process id upstream passes. Unlike the `LOG_*` macros this does not short-circuit on
+    /// `logAny()`; the range checks in `logPost()` decide the destinations, exactly as C does.
+    ///
+    /// # Errors
+    /// `file-write` when a destination rejects the bytes.
+    fn log_internal(&self, call: LogCall<'_>) -> Result<(), Error> {
+        let config = self.config();
+        let header = self.header(
+            call.level,
+            call.process_id,
+            call.code,
+            call.file,
+            call.function,
+            &config,
+        );
 
         self.emit(
-            &Line::new(&header, message),
-            self.route_for(level, &config, LogLevel::Assert, LogLevel::Trace),
+            &Line::new(&header, call.message),
+            self.route_for(call.level, &config, call.range_min, call.range_max),
         )
     }
 
@@ -758,4 +814,77 @@ pub fn log(
 /// `file-write` when a destination rejects the bytes.
 pub fn log_signal(level: LogLevel, signal_name: &str) -> Result<(), Error> {
     process().log_signal(level, signal_name)
+}
+
+/// `logInit()` (`log.c:136-171`) for the process-wide handler.
+///
+/// # Errors
+/// `assert` (25) when a process id exceeds upstream's 999 limit.
+pub fn log_init(
+    stdout: LogLevel,
+    stderr: LogLevel,
+    file: LogLevel,
+    timestamp: bool,
+    process_id: u32,
+    process_max: u32,
+    dry_run: bool,
+) -> Result<(), Error> {
+    init(
+        stdout,
+        stderr,
+        file,
+        timestamp,
+        process_id,
+        process_max,
+        dry_run,
+    )
+}
+
+/// `logClose()` (`log.c:236-243`) for the process-wide handler.
+///
+/// # Errors
+/// `file-write` from the close path.
+pub fn log_close() -> Result<(), Error> {
+    close()
+}
+
+/// `logFileSet()` (`log.c:190-227`) for the process-wide handler.
+///
+/// # Errors
+/// `file-write` when the warning about a failed open cannot be written.
+pub fn log_file_set(log_file: &str) -> Result<bool, Error> {
+    set_file(log_file)
+}
+
+/// `logAny()` (`log.c:125-134`) for the process-wide handler.
+#[must_use]
+pub fn log_any(level: LogLevel) -> bool {
+    any(level)
+}
+
+/// `logInternal()` (`log.c:525-545`) for the process-wide handler. `process_id == UINT_MAX`
+/// ([`LOG_PROCESS_ID_NONE`]) selects the id given to [`logInit`]; `range` is upstream's
+/// `logRangeMin..=logRangeMax`.
+///
+/// # Errors
+/// `file-write` when a destination rejects the bytes.
+pub fn log_internal(
+    level: LogLevel,
+    range: std::ops::RangeInclusive<LogLevel>,
+    process_id: u32,
+    code: i32,
+    file: &str,
+    function: &str,
+    message: &str,
+) -> Result<(), Error> {
+    process().log_internal(LogCall {
+        level,
+        range_min: *range.start(),
+        range_max: *range.end(),
+        process_id,
+        code,
+        file,
+        function,
+        message,
+    })
 }

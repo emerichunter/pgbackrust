@@ -15,6 +15,9 @@ use crate_error::{Error, Result, error_type};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // Capture the start time before anything else (`cmdInit()`, main.c:77).
+    crate_command::command::cmd_init();
+
     // Parse the command line to determine the command. A parse failure predates the dispatcher
     // and keeps its own reporting (upstream runs `logInit()` partway through `cfgLoad()`, so its
     // pre-log failures are not routed through `exitSafe()` either).
@@ -29,15 +32,9 @@ fn main() {
     match run_command(&args, parse_result.command) {
         Ok(result) => process::exit(result),
         Err(error) => {
-            // The one failure path: mirror `exitSafe()`'s `LOG_INTERNAL(logLevelError, ...,
-            // errorCode(), errorMessage())` so the code, formatting and destination all come from
-            // the same handler. The message is written even if a destination rejects it.
-            let _ = crate_log::log_error(
-                error.code() as u32,
-                error.file(),
-                error.function(),
-                error.message(),
-            );
+            // A failure from the lifecycle itself (e.g. the log destination could not be written):
+            // report it through the same formatter and exit with its code.
+            let _ = crate_command::command::cmd_exit_error(&error);
             process::exit(error.to_exit_status());
         }
     }
@@ -46,47 +43,14 @@ fn main() {
 /// Dispatch a parsed command, loading configuration and running the handler.
 ///
 /// The single source of truth for how a command is found; every handler returns a [`Result`] so
-/// its failure reaches [`main`]'s shared handler. A command with no handler yet produces the
+/// its failure reaches the shared error formatter. A command with no handler yet produces the
 /// upstream error for an unsupported command (`invalid command '<name>'`, code 48).
 fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
+    // Help and version do not touch configuration or the log (`help` is not ported this round).
     match command {
-        ConfigCommand::Backup => {
-            crate_config::load::cfg_load(args);
-            crate_command::backup::cmd_backup()?;
-            Ok(0)
-        }
-        ConfigCommand::Info => {
-            crate_config::load::cfg_load(args);
-            crate_command::info::cmd_info();
-            Ok(0)
-        }
-        ConfigCommand::Restore => {
-            crate_config::load::cfg_load(args);
-            crate_command::restore::cmd_restore()?;
-            Ok(0)
-        }
-        ConfigCommand::StanzaCreate => {
-            crate_config::load::cfg_load(args);
-            crate_command::stanza::cmd_stanza_create()?;
-            Ok(0)
-        }
-        ConfigCommand::RepoGet => {
-            crate_config::load::cfg_load(args);
-            crate_command::repo::cmd_storage_get()
-        }
-        ConfigCommand::RepoLs => {
-            crate_config::load::cfg_load(args);
-            crate_command::repo::cmd_storage_list()?;
-            Ok(0)
-        }
-        ConfigCommand::RepoRm => {
-            crate_config::load::cfg_load(args);
-            crate_command::repo::cmd_storage_remove()?;
-            Ok(0)
-        }
         ConfigCommand::Version => {
             println!("pgBackRust {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
+            return Ok(0);
         }
         ConfigCommand::Help => {
             println!(
@@ -99,6 +63,84 @@ fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
             println!("  info     Display backup information");
             println!("  help     Display help");
             println!("  version  Display version");
+            return Ok(0);
+        }
+        _ => {}
+    }
+
+    // Loading the configuration initializes logging and opens the command's log file
+    // (`cfgLoad()` in load.c). Then the begin row is emitted, and on every exit path the end row
+    // follows (`cmdBegin()`/`cmdEnd()`).
+    crate_config::load::cfg_load(args);
+    crate_command::command::cmd_begin_try()?;
+
+    match dispatch_command(command) {
+        Ok(code) => {
+            crate_command::command::cmd_end_try(None)?;
+            Ok(code)
+        }
+        Err(error) => {
+            // Mirror `exitSafe()`: log the error through the range-aware formatter, then log the
+            // command end with the aborted message.
+            crate_command::command::cmd_exit_error(&error)?;
+            let end_message = format!("aborted with exception [{:03}]", error.code());
+            crate_command::command::cmd_end_try(Some(&end_message))?;
+            Ok(error.to_exit_status())
+        }
+    }
+}
+
+/// Run one command handler without touching the lifecycle.
+fn dispatch_command(command: ConfigCommand) -> Result<i32> {
+    match command {
+        ConfigCommand::Annotate => {
+            crate_command::annotate::cmd_annotate()?;
+            Ok(0)
+        }
+        ConfigCommand::ArchiveGet => crate_command::archive::cmd_archive_get(),
+        ConfigCommand::ArchivePush => {
+            crate_command::archive::cmd_archive_push()?;
+            Ok(0)
+        }
+        ConfigCommand::Backup => {
+            crate_command::backup::cmd_backup()?;
+            Ok(0)
+        }
+        ConfigCommand::Check => {
+            crate_command::check::cmd_check()?;
+            Ok(0)
+        }
+        ConfigCommand::Expire => {
+            crate_command::expire::cmd_expire()?;
+            Ok(0)
+        }
+        ConfigCommand::Info => {
+            crate_command::info::cmd_info();
+            Ok(0)
+        }
+        ConfigCommand::Manifest => {
+            crate_command::manifest::cmd_manifest()?;
+            Ok(0)
+        }
+        ConfigCommand::Restore => {
+            crate_command::restore::cmd_restore()?;
+            Ok(0)
+        }
+        ConfigCommand::StanzaCreate => {
+            crate_command::stanza::cmd_stanza_create()?;
+            Ok(0)
+        }
+        ConfigCommand::RepoGet => crate_command::repo::cmd_storage_get(),
+        ConfigCommand::RepoLs => {
+            crate_command::repo::cmd_storage_list()?;
+            Ok(0)
+        }
+        ConfigCommand::RepoRm => {
+            crate_command::repo::cmd_storage_remove()?;
+            Ok(0)
+        }
+        ConfigCommand::Verify => {
+            crate_verify::cmd_verify()?;
             Ok(0)
         }
         // A command this binary does not implement is reported exactly as upstream reports a

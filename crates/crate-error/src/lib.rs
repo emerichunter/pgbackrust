@@ -226,11 +226,13 @@ impl Error {
         let message = if err_no == 0 {
             message
         } else {
-            // Upstream: snprintf(messageBuffer, SIZE, "%s: [%d] %s", message, errNo, strerror(errNo))
-            format!(
-                "{message}: [{err_no}] {}",
-                std::io::Error::from_raw_os_error(err_no)
-            )
+            // Upstream: snprintf(messageBuffer, SIZE, "%s: [%d] %s", message, errNo, strerror(errNo)).
+            // std renders the same strerror text with a " (os error N)" suffix; strip it so the
+            // message is byte-identical to the C.
+            let text = std::io::Error::from_raw_os_error(err_no).to_string();
+            let suffix = format!(" (os error {err_no})");
+            let strerror = text.strip_suffix(&suffix).unwrap_or(&text);
+            format!("{message}: [{err_no}] {strerror}")
         };
 
         Self::throw(error_type, message)

@@ -797,7 +797,11 @@ pub fn info_load(error_message: &str, callback: &mut dyn FnMut(u32) -> Result<bo
                 }
 
                 // Append the new error.
-                load_error_message.push_str(&format!("\n{}: {}", err.name(), err.message()));
+                load_error_message.push_str(&format!(
+                    "\n{}: {}",
+                    err.error_type().ident,
+                    err.message()
+                ));
 
                 // Try again.
                 try_count += 1;

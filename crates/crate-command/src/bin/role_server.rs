@@ -89,14 +89,22 @@ fn main() {
     let mut args = vec!["pgbackrust".to_string()];
     args.extend(std::env::args().skip(1));
     crate_config::load::cfg_load(&args);
+    if let Err(error) = crate_command::command::cmd_begin_try() {
+        let _ = crate_command::command::cmd_exit_error(&error);
+        process::exit(error.to_exit_status());
+    }
 
     let role = cfg_command_role();
     let service = match role {
         ConfigCommandRole::Local => PROTOCOL_SERVICE_LOCAL,
         ConfigCommandRole::Remote => PROTOCOL_SERVICE_REMOTE,
         _ => {
-            eprintln!("role-server requires the local or remote command role");
-            process::exit(1);
+            let error = Error::throw(
+                error_type("command-invalid"),
+                "role-server requires the local or remote command role",
+            );
+            let _ = crate_command::command::cmd_exit_error(&error);
+            process::exit(error.to_exit_status());
         }
     };
 
@@ -115,7 +123,9 @@ fn main() {
     let mut server = match protocol_server_new(&name, service, Box::new(read), Box::new(write)) {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("ERROR: [{}]: {}", error.code(), error.message());
+            let _ = crate_command::command::cmd_exit_error(&error);
+            let end_message = format!("aborted with exception [{:03}]", error.code());
+            let _ = crate_command::command::cmd_end_try(Some(&end_message));
             process::exit(error.to_exit_status());
         }
     };
@@ -130,7 +140,11 @@ fn main() {
     crate_protocol::protocol_free();
 
     if let Err(error) = result {
-        eprintln!("ERROR: [{}]: {}", error.code(), error.message());
+        let _ = crate_command::command::cmd_exit_error(&error);
+        let end_message = format!("aborted with exception [{:03}]", error.code());
+        let _ = crate_command::command::cmd_end_try(Some(&end_message));
         process::exit(error.to_exit_status());
     }
+
+    let _ = crate_command::command::cmd_end_try(None);
 }

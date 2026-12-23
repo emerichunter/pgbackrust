@@ -70,7 +70,8 @@ pub mod level;
 pub mod time;
 
 pub use format::{Header, Line};
-pub use level::LogLevel;
+pub use handler::{log_any, log_close, log_file_set, log_init, log_internal};
+pub use level::{LogLevel, log_level_enum, log_level_str};
 
 // The `LOG_*` macro surface of log.h: the level-specific entry points a caller actually uses.
 //

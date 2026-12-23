@@ -533,7 +533,7 @@ fn info_update_stanza(
             } else {
                 stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OTHER;
                 stanza_data.repo_list[repo_idx].error =
-                    Some(format!("[{}] {}", err.name(), err.message()));
+                    Some(format!("[{}] {}", err.error_type().ident, err.message()));
             }
             return;
         }
@@ -546,7 +546,7 @@ fn info_update_stanza(
         Err(err) => {
             stanza_data.repo_list[repo_idx].stanza_status = STATUS_CODE_OTHER;
             stanza_data.repo_list[repo_idx].error =
-                Some(format!("[{}] {}", err.name(), err.message()));
+                Some(format!("[{}] {}", err.error_type().ident, err.message()));
             return;
         }
     };

@@ -460,7 +460,7 @@ fn info_load_preserves_error_type() {
 
     assert_eq!(err.error_type(), error_type("crypto"));
     assert!(
-        err.message().contains("\ncrypto: unable to flush"),
+        err.message().contains("\nCryptoError: unable to flush"),
         "unexpected message: {}",
         err.message()
     );

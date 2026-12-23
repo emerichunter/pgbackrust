@@ -14,8 +14,10 @@
     dead_code
 )]
 
+#[cfg(test)]
+use crate::config::LogLevel;
 use crate::config::{
-    CfgValue, Config, ConfigSource, LogLevel, cfg_command, cfg_command_help, cfg_command_name,
+    CfgValue, Config, ConfigSource, cfg_command, cfg_command_help, cfg_command_name,
     cfg_command_role, cfg_init, cfg_log_file, cfg_option_bool, cfg_option_display,
     cfg_option_group_idx_to_key, cfg_option_group_idx_total, cfg_option_group_name,
     cfg_option_idx_bool, cfg_option_idx_display, cfg_option_idx_int64, cfg_option_idx_name,
@@ -32,21 +34,24 @@ use crate::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 /// Initialize logging settings from the loaded configuration.
 pub fn cfg_load_log_setting() {
     let log_level_console = if cfg_option_valid(ConfigOption::LogLevelConsole) {
-        log_level_from_seq(cfg_option_seq(ConfigOption::LogLevelConsole))
+        crate_log::log_level_enum(cfg_option_seq(ConfigOption::LogLevelConsole))
+            .expect("logLevelConsole option sequence is valid")
     } else {
-        LogLevel::Off
+        crate_log::LogLevel::Off
     };
 
     let log_level_stderr = if cfg_option_valid(ConfigOption::LogLevelStderr) {
-        log_level_from_seq(cfg_option_seq(ConfigOption::LogLevelStderr))
+        crate_log::log_level_enum(cfg_option_seq(ConfigOption::LogLevelStderr))
+            .expect("logLevelStderr option sequence is valid")
     } else {
-        LogLevel::Off
+        crate_log::LogLevel::Off
     };
 
     let log_level_file = if cfg_option_valid(ConfigOption::LogLevelFile) {
-        log_level_from_seq(cfg_option_seq(ConfigOption::LogLevelFile))
+        crate_log::log_level_enum(cfg_option_seq(ConfigOption::LogLevelFile))
+            .expect("logLevelFile option sequence is valid")
     } else {
-        LogLevel::Off
+        crate_log::LogLevel::Off
     };
 
     let log_timestamp = if cfg_option_valid(ConfigOption::LogTimestamp) {
@@ -63,42 +68,16 @@ pub fn cfg_load_log_setting() {
 
     let dry_run = cfg_option_valid(ConfigOption::DryRun) && cfg_option_bool(ConfigOption::DryRun);
 
-    // Stub: actual log_init() call would go here (crate-log).
-    // logInit(logLevelConsole, logLevelStdErr, logLevelFile, logTimestamp, 0, logProcessMax, dryRun);
-    let _ = (
+    crate_log::log_init(
         log_level_console,
         log_level_stderr,
         log_level_file,
         log_timestamp,
+        0,
         log_process_max,
         dry_run,
-    );
-}
-
-fn log_level_from_seq(seq: u32) -> LogLevel {
-    match seq {
-        0 => LogLevel::Off,
-        1 => LogLevel::Error,
-        2 => LogLevel::Warn,
-        3 => LogLevel::Info,
-        4 => LogLevel::Detail,
-        5 => LogLevel::Debug,
-        6 => LogLevel::Trace,
-        _ => LogLevel::Off,
-    }
-}
-
-fn _log_level_enum(level: &str) -> LogLevel {
-    match level {
-        "off" | "false" => LogLevel::Off,
-        "error" => LogLevel::Error,
-        "warn" => LogLevel::Warn,
-        "info" => LogLevel::Info,
-        "detail" => LogLevel::Detail,
-        "debug" => LogLevel::Debug,
-        "trace" => LogLevel::Trace,
-        _ => LogLevel::Off,
-    }
+    )
+    .expect("logInit() values come from validated options");
 }
 
 // ──── cfgLoadUpdateOption ────────────────────────────────────────────
@@ -452,20 +431,25 @@ pub fn cfg_load_log_file_name(command_role: ConfigCommandRole) -> String {
 /// Attempt to open the log file. Turn file logging off if it fails.
 pub fn cfg_load_log_file() {
     if cfg_log_file() && !cfg_command_help() {
-        // Stub: attempt to open the log file
-        // let opened = logFileSet(cfg_load_log_file_name(cfg_command_role()));
-        let _log_file_name = cfg_load_log_file_name(cfg_command_role());
-
-        // Stub: always succeed (real implementation would check access)
-        #[allow(clippy::bool_to_int_with_if)]
-        let opened = true;
+        // Attempt to open log file (load.c:432-438)
+        let opened = crate_log::log_file_set(&cfg_load_log_file_name(cfg_command_role()))
+            .expect("logFileSet() failed to write its warning");
 
         if !opened {
-            cfg_option_set(
-                ConfigOption::LogLevelFile,
-                ConfigSource::Param,
-                Some(CfgValue::Int(0)), // logLevelOff
-            );
+            // cfgOptionSet(cfgOptLogLevelFile, cfgSourceParam, VARUINT64(off)) (load.c:438): the
+            // option becomes "off" so the command-begin option row and every later log level
+            // check see it. The display and sequence are set the way the parser leaves them.
+            let mut g = crate::config::lock();
+            let o = &mut g.options[ConfigOption::LogLevelFile as usize];
+            let v = &mut o.index[0];
+            v.set = true;
+            v.negate = false;
+            v.reset = false;
+            v.sequence = 0;
+            v.source = ConfigSource::Param;
+            v.display = Some("off".to_string());
+            v.value = Some(CfgValue::StringId(0));
+            v.default_value = None;
         }
     }
 }
@@ -489,10 +473,10 @@ pub fn cfg_load(arg_list: &[String]) {
     let config = crate::parse::cfg_take_config();
 
     // Publish the config before anything reads it. Upstream does this inside cfgParse (parse.c:2896);
-    // here parsing is pure and returns a value, so the initialisation belongs at the end of the load
-    // step. Without it every cfgOption* call panics with "cfg_init not called". Clone because the
-    // loader keeps mutating its own copy.
-    cfg_init(config.clone());
+    // here parsing is pure and returns a value, so the initialisation belongs at the start of the
+    // load step. All later mutations (exec-id, log-level-file off, update rules) go through the
+    // global table, so it must stay published rather than being replaced by the pre-mutation copy.
+    cfg_init(config);
 
     // Init dry-run storage helper (stub)
     // storageHelperDryRunInit(cfgOptionValid(cfgOptDryRun) && cfgOptionBool(cfgOptDryRun));
@@ -591,9 +575,6 @@ pub fn cfg_load(arg_list: &[String]) {
 
     // Update options with complex rules
     cfg_load_update_option();
-
-    // Init the global config
-    cfg_init(config);
 }
 
 /// Initialize the options array in a Config with default empty values.

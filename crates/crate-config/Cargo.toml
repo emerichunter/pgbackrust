@@ -16,6 +16,9 @@ publish.workspace = true
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-crypto = { workspace = true }
+# Internal workspace crate: cfgLoadLogSetting()/cfgLoadLogFile() initialize and open the log
+# (src/config/load.c includes common/log.h). Not an external dependency.
+crate-log = { workspace = true }
 
 [lints]
 workspace = true

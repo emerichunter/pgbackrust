@@ -43,7 +43,7 @@
 //!   clamp in [`Line`] truncates at a byte count too and only walks back to a char boundary when the
 //!   message is a Rust `&str`. Since every message upstream produces is ASCII, the outputs agree.
 
-use crate::level::{LOG_LEVEL_SEQ, LogLevel};
+use crate::level::{LOG_LEVEL_SEQ, LogLevel, log_level_str};
 use crate::time::CivilDateTime;
 
 /// `LOG_BUFFER_SIZE` (`src/common/log.h:17`).
@@ -112,7 +112,7 @@ impl Header {
         }
 
         // Add process and aligned log level (log.c:376-379): "P%0*u %*s: "
-        let level_name = level.as_str();
+        let level_name = log_level_str(level);
         text.push_str(&format!(
             "P{process_id:0process_size$} {level_name:>LOG_LEVEL_WIDTH$}: "
         ));

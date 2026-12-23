@@ -840,6 +840,27 @@ pub fn cmd_restore() -> Result<()> {
     let stanza = cfg_option_str(ConfigOption::Stanza);
     let pg_path = cfg_option_str(ConfigOption::PgPath);
 
+    // Validate the restore destination before touching the repository (restore.c:87); this is
+    // where a running PostgreSQL (`postmaster.pid`) or a destructive `--delta`/`--force` against a
+    // non-data directory is rejected.
+    let delta_before = RestoreDelta::from_config();
+    let force_before = cfg_option_bool(ConfigOption::Force);
+    let (delta_after, force_after) = validate_restore_path(&pg_path, delta_before, force_before)?;
+    if delta_after.delta != delta_before.delta {
+        crate_config::config::cfg_option_set(
+            ConfigOption::Delta,
+            ConfigSource::Default,
+            Some(crate_config::config::CfgValue::Bool(false)),
+        );
+    }
+    if force_after != force_before {
+        crate_config::config::cfg_option_set(
+            ConfigOption::Force,
+            ConfigSource::Default,
+            Some(crate_config::config::CfgValue::Bool(false)),
+        );
+    }
+
     // `--set` has a default of "latest". Only an explicit value selects a label; the default means
     // "pick the latest non-error backup".
     let requested = if cfg_option_source(ConfigOption::Set) == ConfigSource::Default {
@@ -878,7 +899,12 @@ pub fn cmd_restore() -> Result<()> {
                 let _ = log_warn(
                     "command/restore",
                     "cmdRestore",
-                    &format!("repo{}: [{}] {}", repo_idx + 1, err.name(), err.message()),
+                    &format!(
+                        "repo{}: [{}] {}",
+                        repo_idx + 1,
+                        err.error_type().ident,
+                        err.message()
+                    ),
                 );
                 load_error = Some(err);
                 continue;

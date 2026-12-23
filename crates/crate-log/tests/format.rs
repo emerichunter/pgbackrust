@@ -180,3 +180,14 @@ fn signal_line_has_fixed_prefix() {
     assert_eq!(line.stderr_text(), "terminated on signal SIGTERM\n");
     assert_eq!(line.indent_size(), 4);
 }
+
+#[test]
+fn timestamp_rendering_matches_the_civil_calendar() {
+    // 2026-12-23 16:49:36.028 UTC: the millisecond field is zero-padded to three digits.
+    let stamp = crate_log::time::date_time_with_offset(1_798_044_576_028, 0);
+    assert_eq!(stamp.format_log_timestamp(), "2026-12-23 16:49:36.028 ");
+
+    let epoch = crate_log::time::date_time_with_offset(0, 0);
+    assert_eq!(epoch.format_log_timestamp(), "1970-01-01 00:00:00.000 ");
+    assert_eq!(crate_log::time::days_from_civil(2026, 12, 23), 20_810);
+}
