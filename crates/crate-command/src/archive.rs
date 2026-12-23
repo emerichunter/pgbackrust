@@ -1145,7 +1145,7 @@ fn archive_push_drop_warning(wal_file: &str, queue_max: u64) -> String {
 /// The suffix is capped at `GB` (a terabyte renders as `1024GB`), the quotient carries one decimal
 /// digit, and the fractional part is trimmed. The arithmetic is integer-only to match
 /// `cvtDivToZ()` exactly rather than approximate it with floating point.
-fn size_format(size: u64) -> String {
+pub(crate) fn size_format(size: u64) -> String {
     if size < 1024 {
         return format!("{size}B");
     }

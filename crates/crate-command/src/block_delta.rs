@@ -394,6 +394,57 @@ mod tests {
         }
     }
 
+    /// When a block checksum list from the existing destination is supplied, blocks whose
+    /// repository checksum matches are skipped and only the changed blocks appear in the read list.
+    /// This is the comparison the `--delta` restore is built on.
+    #[test]
+    fn matching_blocks_are_skipped_in_the_read_list() {
+        let map = four_block_map();
+
+        // Blocks 0, 1 and 2 match the repository (all-zero checksum); block 3 differs.
+        let mut checksums = vec![0x00u8; 15];
+        checksums.extend_from_slice(&[0xffu8; 5]);
+
+        let delta = block_delta_new(
+            &map,
+            3,
+            5,
+            Some(&checksums),
+            &CipherSpec::none(),
+            CompressType::None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            delta.read_list.len(),
+            1,
+            "only one super block holds a change"
+        );
+        let read = &delta.read_list[0];
+        assert_eq!(read.reference, 0);
+        assert_eq!(
+            read.offset, 6,
+            "the changed block is in the second super block"
+        );
+        assert_eq!(read.super_block_list.len(), 1);
+        let blocks = &read.super_block_list[0].block_list;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].offset, 9, "block index 3 at offset 9");
+
+        // With every block matching, the read list is empty: nothing needs to be fetched.
+        let all_match = vec![0x00u8; 20];
+        let delta = block_delta_new(
+            &map,
+            3,
+            5,
+            Some(&all_match),
+            &CipherSpec::none(),
+            CompressType::None,
+        )
+        .unwrap();
+        assert!(delta.read_list.is_empty());
+    }
+
     /// The four-block map of restoreTest.c's `BlockDelta` case: block size 3, two super blocks of
     /// six bytes each holding two blocks, built from literals.
     fn four_block_map() -> BlockMap {

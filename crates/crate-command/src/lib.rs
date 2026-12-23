@@ -14,6 +14,7 @@
 pub mod archive;
 pub mod async_exec;
 pub mod backup;
+pub mod block_checksum;
 pub mod block_delta;
 pub mod block_map;
 pub mod command;

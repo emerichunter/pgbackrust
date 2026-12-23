@@ -2,14 +2,20 @@
 //! + recovery configuration).
 //!
 //! # Scope
-//! Restores a full, differential or incremental backup into an empty `pg1-path`. The manifest is
+//! Restores a full, differential or incremental backup into `pg1-path`. The manifest is
 //! the contract: every path, link and file comes from it, and a file that exists in the repository
 //! but not in the manifest is never written. Referenced files in a diff/incr chain are read from
 //! the backup label named by `reference`. After restoration, recovery files are written
 //! (postgresql.auto.conf + recovery.signal for PG >= 12, recovery.conf for older).
 //!
-//! Still out of scope: `--delta`, `--data-only`, `--link-all`/`--link-map`, tablespace remapping
-//! and block-incremental/block-delta restores.
+//! With `--delta` the destination is allowed to be a populated data directory: each file is
+//! compared against its manifest checksum before it is written, and a matching file is left in
+//! place. A block-incremental file is compared block by block through [`crate::block_checksum`],
+//! so only the blocks that differ are fetched and rewritten. `--delta-force` skips the checksum
+//! and matches on size and modification time instead.
+//!
+//! Still out of scope: `--data-only`, `--link-all`/`--link-map`, removing files that are not in
+//! the manifest (`clean.c.inc`), and tablespace remapping (`remap.c.inc`).
 //!
 //! # Parity
 //! - `cmdRestore` — select a backup set, load and validate the manifest, build paths/links,
@@ -17,7 +23,9 @@
 //! - `restoreBackupSet` — `select.c.inc`.
 //! - `restorePathValidate` / `restoreManifestValidate` — `validate.c.inc`.
 //! - `restoreManifestMap` (base path only) — `remap.c.inc`.
-//! - `restoreFile` — `file.c.inc`: decompress, decrypt, verify SHA-1, restore mode/time.
+//! - `restoreFile` — `file.c.inc`: the delta decision (preserve/truncate/copy), decompress,
+//!   decrypt, verify SHA-1, restore mode/time.
+//! - `blockChecksumNew` / `blockChecksumNewPack` — `blockChecksum.c` (via `block_checksum`).
 //! - `manifestPathPg`/`manifestTargetPath` — `src/info/manifest`.
 //! - `restoreRecoveryOption` / `restoreRecoveryConf` / `restoreRecoveryWrite` — `config.c.inc`.
 //! - `timelineVerify` — `timeline.c` (via `restore_timeline` module).
@@ -38,9 +46,9 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate_config::config::{
-    ConfigSource, cfg_option_group_idx_default, cfg_option_group_idx_total, cfg_option_idx_str,
-    cfg_option_idx_str_id, cfg_option_idx_str_null, cfg_option_idx_test, cfg_option_source,
-    cfg_option_str, cfg_option_test,
+    ConfigSource, cfg_option_bool, cfg_option_group_idx_default, cfg_option_group_idx_total,
+    cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null, cfg_option_idx_test,
+    cfg_option_source, cfg_option_str, cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
@@ -54,11 +62,13 @@ use crate_info::manifest::{
 };
 use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
-use crate_log::{log_info, log_warn};
+use crate_log::{log_detail, log_info, log_warn};
+use crate_pack::{IdParam, PackRead};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
 use crate_types::Buffer;
 use crate_types::String as PgString;
 
+use crate::block_checksum::block_checksum_new;
 use crate::block_delta::{block_delta_new, block_delta_next};
 use crate::block_map::block_map_new_read;
 
@@ -68,9 +78,45 @@ const PG_DATA: &[u8] = b"pg_data";
 const PG_CONTROL: &str = "pg_data/global/pg_control";
 const TABLESPACE_MAP: &str = "pg_data/tablespace_map";
 const BACKUP_MANIFEST_FILE: &str = "backup.manifest";
+const PG_VERSION: &str = "PG_VERSION";
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 const BLOCK_INCR_EXT: &str = ".pgbi";
 const BUNDLE_DIR: &str = "bundle";
+
+/// The per-file delta switches taken from the restore job parameters.
+///
+/// Upstream passes `delta` and `deltaForce` into `restoreFile()` (`process.c.inc:214-215`);
+/// `deltaForce` is only ever true when `--delta` is also set, so `--force` alone never enables
+/// the comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreDelta {
+    /// `--delta`: compare the destination before writing a file.
+    pub delta: bool,
+    /// `--delta --force`: match on size and modification time instead of the checksum.
+    pub delta_force: bool,
+}
+
+impl RestoreDelta {
+    /// Delta disabled — the pre-existing whole-file behaviour.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            delta: false,
+            delta_force: false,
+        }
+    }
+
+    /// Read the switches from the loaded configuration, `cfgOptionBool(cfgOptDelta)` and
+    /// `cfgOptionBool(cfgOptDelta) && cfgOptionBool(cfgOptForce)`.
+    #[must_use]
+    pub fn from_config() -> Self {
+        let delta = cfg_option_bool(ConfigOption::Delta);
+        Self {
+            delta,
+            delta_force: delta && cfg_option_bool(ConfigOption::Force),
+        }
+    }
+}
 
 /// Restore the selected backup using the loaded configuration.
 ///
@@ -188,7 +234,14 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
         &format!("{repo_name}: restore backup set {label}"),
     );
 
-    restore_from_repo(&repo_path, &stanza, &label, &pg_path, &cipher)?;
+    restore_from_repo_with_delta(
+        &repo_path,
+        &stanza,
+        &label,
+        &pg_path,
+        &cipher,
+        RestoreDelta::from_config(),
+    )?;
 
     // Write recovery configuration (postgresql.auto.conf / recovery.signal / standby.signal)
     write_recovery_config(&pg_path, &stanza, &repo_path, repo_idx, &cipher)?;
@@ -220,6 +273,7 @@ pub fn select_backup_label(info: &InfoBackup, requested: Option<&str>) -> Option
 /// Restore one explicit backup set from a repository into `pg_path`.
 ///
 /// This is the testable core of [`cmd_restore`]: it performs selection-independent work only.
+/// Delta is disabled, which is the pre-existing whole-file behaviour.
 ///
 /// # Errors
 /// Path validation, manifest load/validation, repository reads, decompression/decryption and
@@ -231,7 +285,35 @@ pub fn restore_from_repo(
     pg_path: &str,
     cipher: &CipherSpec,
 ) -> Result<()> {
-    validate_restore_path(pg_path)?;
+    restore_from_repo_with_delta(
+        repo_path,
+        stanza,
+        backup_label,
+        pg_path,
+        cipher,
+        RestoreDelta::disabled(),
+    )
+}
+
+/// Restore one explicit backup set with an explicit delta setting.
+///
+/// This is [`restore_from_repo`] with the `--delta`/`--delta --force` switches passed in rather
+/// than read from the process configuration, so the delta decision can be exercised without a
+/// global config. `cmd_restore` reads the switches with [`RestoreDelta::from_config`].
+///
+/// # Errors
+/// Path validation, manifest load/validation, repository reads, decompression/decryption and
+/// checksum verification failures.
+pub fn restore_from_repo_with_delta(
+    repo_path: &str,
+    stanza: &str,
+    backup_label: &str,
+    pg_path: &str,
+    cipher: &CipherSpec,
+    delta: RestoreDelta,
+) -> Result<()> {
+    // Path validation can disable delta/force when `pg_path` does not look like a data directory.
+    let delta = validate_restore_path(pg_path, delta)?;
 
     let (manifest, manifest_cipher) = load_manifest(repo_path, stanza, backup_label, cipher)?;
     let data_cipher = manifest_cipher.unwrap_or_else(|| cipher.clone());
@@ -267,6 +349,11 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
 
     create_manifest_paths(&manifest, pg_path)?;
 
+    let size_total: u64 = (0..manifest.file_total())
+        .map(|idx| manifest.file(idx as u32).size)
+        .sum();
+    let mut size_restored: u64 = 0;
+
     // Restore pg_control last, as upstream does, so an interrupted restore cannot start the
     // cluster. Its checkpoint is invalidated for online backups before it is published.
     let mut pg_control: Option<&ManifestFile> = None;
@@ -282,7 +369,7 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
         if file.name.log_text() == TABLESPACE_MAP {
             continue;
         }
-        restore_file(
+        let outcome = restore_file(
             repo_path,
             stanza,
             backup_label,
@@ -292,13 +379,16 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             &data_cipher,
             &manifest,
             false,
+            delta,
         )?;
+        log_restore_file(file, pg_path, &outcome, size_restored, size_total);
+        size_restored += file.size;
     }
 
     // Restore pg_control last, with checkpoint invalidation for online backups.
     if let Some(file) = pg_control {
         let invalidate = manifest.data.backup_option_online;
-        restore_file(
+        let outcome = restore_file(
             repo_path,
             stanza,
             backup_label,
@@ -308,7 +398,10 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             &data_cipher,
             &manifest,
             invalidate,
+            delta,
         )?;
+        log_restore_file(file, pg_path, &outcome, size_restored, size_total);
+        size_restored += file.size;
     } else {
         let _ = log_info(
             "command/restore",
@@ -316,6 +409,16 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             "backup does not contain 'global/pg_control' -- cluster will not start",
         );
     }
+
+    let _ = log_info(
+        "command/restore",
+        "cmdRestore",
+        &format!(
+            "restore size = {}, file total = {}",
+            crate::archive::size_format(size_restored),
+            manifest.file_total()
+        ),
+    );
 
     Ok(())
 }
@@ -409,7 +512,13 @@ HINT: backup.manifest cannot be opened and is required to perform a restore."
     ))
 }
 
-fn validate_restore_path(pg_path: &str) -> Result<()> {
+/// Validate the restore destination, `restorePathValidate()` (`validate.c.inc`).
+///
+/// Returns the delta setting that should actually be used. Mirroring upstream, when `--delta` or
+/// `--force` is set but `pg_path` contains neither `PG_VERSION` nor `backup.manifest`, the
+/// destination cannot be confirmed as a data directory: the destructive flags are disabled, a
+/// warning is logged, and a non-empty directory then fails as it always did.
+fn validate_restore_path(pg_path: &str, delta: RestoreDelta) -> Result<RestoreDelta> {
     let path = Path::new(pg_path);
 
     if path.join("postmaster.pid").exists() {
@@ -423,6 +532,26 @@ HINT: remove 'postmaster.pid' only if PostgreSQL is not running."
         ));
     }
 
+    // A delta/force restore is destructive, so the destination must look like a data directory.
+    let mut delta = delta;
+    if (delta.delta || delta.delta_force)
+        && !path.join(PG_VERSION).exists()
+        && !path.join(BACKUP_MANIFEST_FILE).exists()
+    {
+        let _ = log_warn(
+            "command/restore",
+            "restorePathValidate",
+            &format!(
+                "--delta or --force specified but unable to find '{PG_VERSION}' or '{BACKUP_MANIFEST_FILE}' in '{pg_path}' to \
+confirm that this is a valid $PGDATA directory. --delta and --force have been disabled and if any files exist in the \
+destination directories the restore will be aborted."
+            ),
+        );
+
+        // Disable delta and force so the restore fails if the directories are not empty.
+        delta = RestoreDelta::disabled();
+    }
+
     if path.exists() {
         if !path.is_dir() {
             return Err(Error::throw(
@@ -434,29 +563,33 @@ HINT: try using --delta if this is what you intended."
             ));
         }
 
-        let entries = std::fs::read_dir(path).map_err(|error| {
-            Error::throw_sys(
-                error_type("path-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open path '{pg_path}'"),
-            )
-        })?;
+        // A delta restore is allowed to overwrite a populated directory; otherwise it must be
+        // empty (apart from a restart manifest from a prior incomplete restore).
+        if !(delta.delta || delta.delta_force) {
+            let entries = std::fs::read_dir(path).map_err(|error| {
+                Error::throw_sys(
+                    error_type("path-open"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to open path '{pg_path}'"),
+                )
+            })?;
 
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy() == BACKUP_MANIFEST_FILE {
-                continue;
-            }
-            return Err(Error::throw(
-                error_type("path-not-empty"),
-                format!(
-                    "unable to restore to path '{pg_path}' because it contains files\n\
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy() == BACKUP_MANIFEST_FILE {
+                    continue;
+                }
+                return Err(Error::throw(
+                    error_type("path-not-empty"),
+                    format!(
+                        "unable to restore to path '{pg_path}' because it contains files\n\
 HINT: try using --delta if this is what you intended."
-                ),
-            ));
+                    ),
+                ));
+            }
         }
     }
 
-    Ok(())
+    Ok(delta)
 }
 
 fn create_manifest_paths(manifest: &Manifest, pg_path: &str) -> Result<()> {
@@ -600,6 +733,331 @@ fn compress_type(compress: crate_info::manifest::CompressType) -> CompressType {
     }
 }
 
+/// The result of restoring one file: whether it was written and how much block-incremental delta
+/// was applied. Drives the per-file log and the size accounting.
+#[derive(Clone, Copy, Debug, Default)]
+struct RestoreFileOutcome {
+    /// The destination already matched; nothing was written.
+    preserved: bool,
+    /// Bytes rewritten by a block-incremental delta (0 for a whole-file copy).
+    block_incr_delta_size: u64,
+}
+
+/// The per-file delta decision from `file.c.inc:restoreFile()`.
+enum FileDelta {
+    /// The destination already matches the manifest; nothing is written.
+    Preserve,
+    /// The file must be written. `overwrite` is set when the destination already exists and must be
+    /// updated in place; `block_checksum` carries the destination's per-block checksums for a
+    /// block-incremental file so only changed blocks are fetched.
+    Copy {
+        overwrite: bool,
+        block_checksum: Option<Vec<u8>>,
+    },
+}
+
+/// Decide what to do with a file that may already exist in the destination, `file.c.inc:43-205`.
+///
+/// With delta off this is always [`FileDelta::Copy`] with nothing to reuse, which reproduces the
+/// pre-existing behaviour byte for byte.
+fn file_delta_decision(
+    destination: &str,
+    file: &ManifestFile,
+    delta: RestoreDelta,
+    copy_time_begin: i64,
+) -> Result<FileDelta> {
+    if !delta.delta {
+        return Ok(FileDelta::Copy {
+            overwrite: false,
+            block_checksum: None,
+        });
+    }
+
+    // The delta compares against an existing file. `metadata` follows symlinks like the storage
+    // info upstream asks for; a missing destination simply means there is nothing to reuse.
+    let Ok(info) = std::fs::metadata(destination) else {
+        return Ok(FileDelta::Copy {
+            overwrite: false,
+            block_checksum: None,
+        });
+    };
+    if !info.is_file() {
+        return Ok(FileDelta::Copy {
+            overwrite: false,
+            block_checksum: None,
+        });
+    }
+
+    let mut size = info.len();
+    let mtime = file_mtime(&info);
+
+    // Force compares size and modification time only.
+    if delta.delta_force {
+        if size == file.size && mtime == file.timestamp && mtime < copy_time_begin {
+            return Ok(FileDelta::Preserve);
+        }
+        return Ok(FileDelta::Copy {
+            overwrite: true,
+            block_checksum: None,
+        });
+    }
+
+    // Only continue delta when the file is at least the expected size, or when a block-incremental
+    // file can still reuse some of it. A zero-length file has nothing to reuse.
+    let block_incr = file.block_incr_map_size != 0;
+    if size < file.size && !(block_incr && size != 0) {
+        return Ok(FileDelta::Copy {
+            overwrite: true,
+            block_checksum: None,
+        });
+    }
+
+    // A file that grew since the backup might have been appended to; truncate it back to the
+    // recorded size before comparing so the earlier, possibly unchanged, portion can be reused.
+    if size > file.size {
+        truncate_file(destination, file.size)?;
+        size = file.size;
+    }
+
+    // Zero-length files are always preserved when they already exist.
+    if file.size == 0 {
+        set_time_if_needed(destination, file)?;
+        return Ok(FileDelta::Preserve);
+    }
+
+    // Hash the existing bytes: SHA-1 when the size matches, and the block checksum list when the
+    // file is block-incremental. Both are computed in a single read.
+    let hashes = hash_existing(
+        destination,
+        size == file.size,
+        block_incr,
+        file.block_incr_size as usize,
+        file.block_incr_checksum_size as usize,
+    )?;
+
+    // If the whole-file checksum matches then the destination is already correct.
+    if size == file.size && hashes.sha1.as_deref() == file.checksum_sha1.as_deref() {
+        set_time_if_needed(destination, file)?;
+        return Ok(FileDelta::Preserve);
+    }
+
+    Ok(FileDelta::Copy {
+        overwrite: true,
+        block_checksum: if block_incr {
+            hashes.block_checksum
+        } else {
+            None
+        },
+    })
+}
+
+/// Modification time in whole seconds, the precision the manifest carries.
+fn file_mtime(info: &std::fs::Metadata) -> i64 {
+    info.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+/// Truncate an existing destination to `size` bytes, `ftruncate()` in `file.c.inc:90`.
+fn truncate_file(path: &str, size: u64) -> Result<()> {
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open file '{path}' for write"),
+            )
+        })?;
+    handle.set_len(size).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-write"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to truncate file '{path}'"),
+        )
+    })
+}
+
+/// Set the destination's modification time to the backup time when it differs, `utime()` in
+/// `file.c.inc:181-194`.
+fn set_time_if_needed(destination: &str, file: &ManifestFile) -> Result<()> {
+    let Ok(info) = std::fs::metadata(destination) else {
+        return Ok(());
+    };
+    if file_mtime(&info) == file.timestamp {
+        return Ok(());
+    }
+
+    let timestamp = UNIX_EPOCH + Duration::from_secs(file.timestamp.max(0) as u64);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(timestamp)
+        .set_modified(timestamp);
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(destination)
+        .map_err(|error| {
+            Error::throw_sys(
+                error_type("file-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open file '{destination}' for write"),
+            )
+        })?;
+    handle.set_times(times).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-info"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to set time for '{destination}'"),
+        )
+    })
+}
+
+/// Digests computed over an existing destination file: the whole-file SHA-1 (only when the size
+/// matched) and the concatenated block checksums (only for a block-incremental file).
+#[derive(Debug, Default)]
+struct ExistingHashes {
+    sha1: Option<Vec<u8>>,
+    block_checksum: Option<Vec<u8>>,
+}
+
+/// Hash an existing destination: SHA-1 when requested, and/or the concatenated block checksums.
+///
+/// The file is streamed once, so a large relation is never buffered whole.
+fn hash_existing(
+    destination: &str,
+    sha1_needed: bool,
+    block_incr: bool,
+    block_size: usize,
+    checksum_size: usize,
+) -> Result<ExistingHashes> {
+    let mut input = std::fs::File::open(destination).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{destination}' for read"),
+        )
+    })?;
+
+    let mut hash = if sha1_needed {
+        Some(CryptoHash::new(HASH_TYPE_SHA1)?)
+    } else {
+        None
+    };
+    let mut block_filter = if block_incr {
+        Some(block_checksum_new(block_size, checksum_size))
+    } else {
+        None
+    };
+
+    let mut chunk = vec![0u8; READ_BUFFER_SIZE];
+    loop {
+        let read = input.read(&mut chunk).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-read"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to read file '{destination}'"),
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        if let Some(hash) = hash.as_mut() {
+            hash.update(&chunk[..read]);
+        }
+        if let Some(filter) = block_filter.as_mut() {
+            filter.process_in(&Buffer::from_bytes(&chunk[..read]));
+        }
+    }
+
+    let sha1 = hash.map(|mut hash| hash.final_hash());
+    let block_checksum = block_filter
+        .and_then(|mut filter| filter.result())
+        .and_then(|result| {
+            let mut reader = PackRead::new(&result);
+            reader.read_bin(IdParam::Default).ok().flatten()
+        });
+
+    Ok(ExistingHashes {
+        sha1,
+        block_checksum,
+    })
+}
+
+/// Log one restored file at detail level, the `LOG_DETAIL_PID` line from `process.c.inc`.
+///
+/// A differential compares these lines for write counts, so a preserved file is marked with
+/// `- exists and matches ...` exactly like upstream.
+fn log_restore_file(
+    file: &ManifestFile,
+    pg_path: &str,
+    outcome: &RestoreFileOutcome,
+    size_restored: u64,
+    size_total: u64,
+) {
+    let relative = manifest_path_pg(&file.name).log_text();
+    let destination = format!("{pg_path}/{relative}");
+
+    let mut log = format!("restore file {destination}");
+
+    if outcome.preserved {
+        log.push_str(" - exists and matches backup");
+    }
+
+    // Block-incremental delta reports how many bytes the delta actually rewrote, skipping the
+    // count when it equals the whole file (upstream `process.c.inc:214-221`).
+    if file.block_incr_map_size != 0 && !outcome.preserved {
+        log.push_str(" (bi ");
+        if outcome.block_incr_delta_size != file.size {
+            log.push_str(&crate::archive::size_format(outcome.block_incr_delta_size));
+            log.push('/');
+        }
+    } else {
+        log.push_str(" (");
+    }
+
+    let mut buffer = [0u8; 32];
+    let used = crate_types::cvt_pct_to_z(
+        size_restored.saturating_add(file.size).min(size_total),
+        size_total.max(1),
+        &mut buffer,
+        32,
+    );
+    let pct = String::from_utf8_lossy(&buffer[..used]);
+
+    log.push_str(&format!(
+        "{}, {pct})",
+        crate::archive::size_format(file.size)
+    ));
+
+    if file.size != 0
+        && !outcome.preserved
+        && let Some(checksum) = file.checksum_sha1.as_ref()
+    {
+        log.push_str(&format!(" checksum {}", encode_hex(checksum)));
+    }
+
+    let _ = log_detail("command/restore", "restoreJobResult", &log);
+}
+
+/// Open a destination for writing, either fresh or overwriting an existing delta destination.
+fn open_output(destination: &str, mode: u32, overwrite: bool) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).mode(mode);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    options.open(destination).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{destination}' for write"),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn restore_file(
     repo_path: &str,
@@ -611,7 +1069,8 @@ fn restore_file(
     cipher: &CipherSpec,
     manifest: &Manifest,
     invalidate_pg_control: bool,
-) -> Result<()> {
+    delta: RestoreDelta,
+) -> Result<RestoreFileOutcome> {
     let relative = manifest_path_pg(&file.name).log_text();
     if relative.is_empty() {
         return Err(Error::throw(
@@ -621,9 +1080,33 @@ fn restore_file(
     }
     let destination = format!("{pg_path}/{relative}");
 
+    // pg_control must always be rewritten so its checkpoint can be invalidated (upstream restores
+    // it to a temp path that a delta never matches, so it is never preserved either).
+    let (overwrite, block_checksum) = if invalidate_pg_control {
+        (Path::new(&destination).exists(), None)
+    } else {
+        match file_delta_decision(
+            &destination,
+            file,
+            delta,
+            manifest.data.backup_timestamp_copy_start,
+        )? {
+            FileDelta::Preserve => {
+                return Ok(RestoreFileOutcome {
+                    preserved: true,
+                    block_incr_delta_size: 0,
+                });
+            }
+            FileDelta::Copy {
+                overwrite,
+                block_checksum,
+            } => (overwrite, block_checksum),
+        }
+    };
+
     if file.size == 0 {
-        write_empty_file(&destination, file)?;
-        return Ok(());
+        write_empty_file(&destination, file, overwrite)?;
+        return Ok(RestoreFileOutcome::default());
     }
 
     // A block-incremental file is reconstructed from its block map and the super blocks it
@@ -638,6 +1121,8 @@ fn restore_file(
                 compress,
                 cipher,
                 invalidate_pg_control,
+                overwrite,
+                block_checksum,
             },
             current_label,
             manifest,
@@ -652,7 +1137,7 @@ fn restore_file(
     // A bundled file lives inside its bundle at `bundle_offset`, stored with raw compression and
     // encryption when the backup is block-incremental.
     if file.bundle_id != 0 {
-        return restore_file_bundled(
+        restore_file_bundled(
             RestoreFileParam {
                 repo_path,
                 stanza,
@@ -661,10 +1146,13 @@ fn restore_file(
                 compress,
                 cipher,
                 invalidate_pg_control,
+                overwrite,
+                block_checksum: None,
             },
             &source_label,
             manifest.data.bundle_raw,
-        );
+        )?;
+        return Ok(RestoreFileOutcome::default());
     }
 
     let repo_file = format!(
@@ -686,10 +1174,12 @@ fn restore_file(
         verify_checksum(file, &data, &destination)?;
         pg_control_checkpoint_invalidate(&mut data)
             .map_err(|message| Error::throw(error_type("format"), message))?;
-        return write_file(&destination, &data, file);
+        write_file(&destination, &data, file, overwrite)?;
+        return Ok(RestoreFileOutcome::default());
     }
 
-    restore_stream(&repo_file, &destination, file, compress, cipher)
+    restore_stream(&repo_file, &destination, file, compress, cipher, overwrite)?;
+    Ok(RestoreFileOutcome::default())
 }
 
 /// The repository path of a block-incremental file: the map and super blocks share this layout,
@@ -718,6 +1208,10 @@ struct RestoreFileParam<'a> {
     compress: CompressType,
     cipher: &'a CipherSpec,
     invalidate_pg_control: bool,
+    /// The destination already exists and must be updated in place rather than created.
+    overwrite: bool,
+    /// Per-block checksums of the existing destination, reused by a block-incremental delta.
+    block_checksum: Option<Vec<u8>>,
 }
 
 /// Restore a block-incremental file: read its block map, rebuild the read list, fetch each super
@@ -726,7 +1220,7 @@ fn restore_file_block_incr(
     param: RestoreFileParam<'_>,
     current_label: &str,
     manifest: &Manifest,
-) -> Result<()> {
+) -> Result<RestoreFileOutcome> {
     let RestoreFileParam {
         repo_path,
         stanza,
@@ -735,6 +1229,8 @@ fn restore_file_block_incr(
         compress,
         cipher,
         invalidate_pg_control,
+        overwrite,
+        block_checksum,
     } = param;
     let source_label = file.reference.as_ref().map_or_else(
         || current_label.to_string(),
@@ -766,27 +1262,37 @@ fn restore_file_block_incr(
         file.block_incr_checksum_size as usize,
     )?;
 
+    // The delta comparison: blocks whose repository checksum matches the existing destination are
+    // skipped, so only changed blocks are fetched and written.
     let mut delta = block_delta_new(
         &block_map,
         file.block_incr_size as usize,
         file.block_incr_checksum_size as usize,
-        None,
+        block_checksum.as_deref(),
         cipher,
         compress,
     )?;
 
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(file.mode)
-        .open(destination)
-        .map_err(|error| {
-            Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open file '{destination}' for write"),
-            )
-        })?;
+    // An in-place delta opens the existing file without truncating so unchanged bytes survive. A
+    // fresh file (or one whose whole content must be replaced) is truncated.
+    let mut output = if overwrite && block_checksum.is_some() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(file.mode)
+            .open(destination)
+            .map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-open"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to open file '{destination}' for write"),
+                )
+            })?
+    } else {
+        open_output(destination, file.mode, overwrite)?
+    };
+
+    let mut block_incr_delta_size: u64 = 0;
 
     for read_idx in 0..delta.read_list.len() {
         let read = delta.read_list[read_idx].clone();
@@ -819,6 +1325,7 @@ fn restore_file_block_incr(
                     format!("unable to write restored file '{destination}'"),
                 )
             })?;
+            block_incr_delta_size += write.block.len() as u64;
         }
     }
 
@@ -851,7 +1358,12 @@ fn restore_file_block_incr(
         overwrite_file(destination, &data)?;
     }
 
-    finish_file(destination, file)
+    finish_file(destination, file)?;
+
+    Ok(RestoreFileOutcome {
+        preserved: false,
+        block_incr_delta_size,
+    })
 }
 
 /// Overwrite an existing restored file in place, then re-apply its mode and time via the caller.
@@ -898,6 +1410,8 @@ fn restore_file_bundled(
         compress,
         cipher,
         invalidate_pg_control,
+        overwrite,
+        ..
     } = param;
     let path = format!(
         "{repo_path}/backup/{stanza}/{source_label}/{BUNDLE_DIR}/{}",
@@ -914,7 +1428,7 @@ fn restore_file_bundled(
             .map_err(|message| Error::throw(error_type("format"), message))?;
     }
 
-    write_file(destination, &plain, file)
+    write_file(destination, &plain, file, overwrite)
 }
 
 /// Read `limit` bytes from `path` starting at `offset`.
@@ -1089,6 +1603,7 @@ fn restore_stream(
     file: &ManifestFile,
     compress: CompressType,
     cipher: Option<&CipherSpec>,
+    overwrite: bool,
 ) -> Result<()> {
     let mut input = std::fs::File::open(repo_file).map_err(|error| {
         Error::throw_sys(
@@ -1098,18 +1613,7 @@ fn restore_stream(
         )
     })?;
 
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(file.mode)
-        .open(destination)
-        .map_err(|error| {
-            Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open file '{destination}' for write"),
-            )
-        })?;
+    let mut output = open_output(destination, file.mode, overwrite)?;
 
     let mut cipher_block = cipher.map(|cipher| {
         CipherBlock::new(
@@ -1296,19 +1800,8 @@ fn read_plain(
     Ok(output)
 }
 
-fn write_empty_file(destination: &str, file: &ManifestFile) -> Result<()> {
-    let handle = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(file.mode)
-        .open(destination)
-        .map_err(|error| {
-            Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open file '{destination}' for write"),
-            )
-        })?;
+fn write_empty_file(destination: &str, file: &ManifestFile, overwrite: bool) -> Result<()> {
+    let handle = open_output(destination, file.mode, overwrite)?;
 
     handle.sync_all().map_err(|error| {
         Error::throw_sys(
@@ -1322,19 +1815,8 @@ fn write_empty_file(destination: &str, file: &ManifestFile) -> Result<()> {
     finish_file(destination, file)
 }
 
-fn write_file(destination: &str, data: &[u8], file: &ManifestFile) -> Result<()> {
-    let mut handle = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(file.mode)
-        .open(destination)
-        .map_err(|error| {
-            Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open file '{destination}' for write"),
-            )
-        })?;
+fn write_file(destination: &str, data: &[u8], file: &ManifestFile, overwrite: bool) -> Result<()> {
+    let mut handle = open_output(destination, file.mode, overwrite)?;
 
     handle.write_all(data).map_err(|error| {
         Error::throw_sys(
@@ -1615,5 +2097,290 @@ fn load_archive_cipher_spec(
     match info_archive_load_file(&archive_info_path, pass) {
         Ok(archive_info) => Some(archive_info.cipher_spec_map),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+    use crate_crypto::hash::hash_one;
+    use crate_types::String as PgString;
+    use std::os::unix::fs::MetadataExt as _;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "pgbr-delta-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock before epoch")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    /// A manifest file whose bytes are `raw`, hashed exactly as the manifest writer would.
+    fn manifest_file(raw: &[u8], block_incr: bool, timestamp: i64) -> ManifestFile {
+        ManifestFile {
+            name: PgString::from_bytes(b"pg_data/base/1/rel"),
+            copy: true,
+            delta: false,
+            resume: false,
+            checksum_page: false,
+            checksum_page_error: false,
+            mode: 0o600,
+            checksum_sha1: Some(hash_one(HASH_TYPE_SHA1, raw).expect("sha1")),
+            checksum_repo_sha1: None,
+            checksum_page_error_list: None,
+            user: None,
+            group: None,
+            reference: None,
+            bundle_id: 0,
+            bundle_offset: 0,
+            block_incr_size: if block_incr { 3 } else { 0 },
+            block_incr_checksum_size: 8,
+            block_incr_map_size: if block_incr { 24 } else { 0 },
+            size: raw.len() as u64,
+            size_original: raw.len() as u64,
+            size_repo: raw.len() as u64,
+            timestamp,
+        }
+    }
+
+    /// Set a file's modification time to the manifest timestamp so the preserve path is a no-op.
+    fn set_time(path: &std::path::Path, timestamp: i64) {
+        let time = UNIX_EPOCH + Duration::from_secs(timestamp.max(0) as u64);
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for time");
+        handle
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(time)
+                    .set_modified(time),
+            )
+            .expect("set time");
+    }
+
+    fn delta() -> RestoreDelta {
+        RestoreDelta {
+            delta: true,
+            delta_force: false,
+        }
+    }
+
+    const COPY_TIME_BEGIN: i64 = 1_700_000_500;
+
+    /// An identical destination is preserved and, because the time already matches, no write of
+    /// any kind happens: the inode and mtime are untouched.
+    #[test]
+    fn identical_destination_is_preserved_untouched() {
+        let root = temp_dir("identical");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABCDEFGHI").expect("write destination");
+        set_time(&destination, 1_700_000_000);
+
+        let file = manifest_file(b"ABCDEFGHI", true, 1_700_000_000);
+        let before = std::fs::metadata(&destination).expect("before");
+
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            delta(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+        assert!(matches!(decision, FileDelta::Preserve));
+
+        let after = std::fs::metadata(&destination).expect("after");
+        assert_eq!(before.ino(), after.ino(), "inode must not change");
+        assert_eq!(before.mtime(), after.mtime(), "mtime must not change");
+        assert_eq!(std::fs::read(&destination).expect("read"), b"ABCDEFGHI");
+    }
+
+    /// One changed block still fetches the file, and the block checksum list is computed over the
+    /// bytes that are actually in the destination.
+    #[test]
+    fn one_changed_block_produces_a_block_checksum() {
+        let root = temp_dir("changed");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABCDEFGHX").expect("write destination");
+
+        let file = manifest_file(b"ABCDEFGHI", true, 1_700_000_000);
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            delta(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+
+        match decision {
+            FileDelta::Copy {
+                overwrite,
+                block_checksum,
+            } => {
+                assert!(overwrite, "an existing destination is updated in place");
+                assert_eq!(
+                    block_checksum.expect("block checksums"),
+                    crate::block_checksum::block_checksum_data(3, 8, b"ABCDEFGHX")
+                );
+            }
+            FileDelta::Preserve => panic!("a changed block must not be preserved"),
+        }
+    }
+
+    /// A destination that stops mid-file (a block past the end) still yields block checksums for
+    /// the blocks that do exist, so the missing ones are fetched.
+    #[test]
+    fn block_past_the_end_still_compares() {
+        let root = temp_dir("short");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABC").expect("write destination");
+
+        let file = manifest_file(b"ABCDEFGHI", true, 1_700_000_000);
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            delta(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+
+        match decision {
+            FileDelta::Copy { block_checksum, .. } => assert_eq!(
+                block_checksum.expect("block checksums"),
+                crate::block_checksum::block_checksum_data(3, 8, b"ABC")
+            ),
+            FileDelta::Preserve => panic!("a short file must be completed"),
+        }
+    }
+
+    /// A destination that grew since the backup is truncated back to the recorded size, and if the
+    /// prefix then matches it is preserved in place.
+    #[test]
+    fn length_mismatch_truncates_to_the_recorded_size() {
+        let root = temp_dir("long");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABCDEFGHIJK").expect("write destination");
+        set_time(&destination, 1_700_000_000);
+
+        let file = manifest_file(b"ABCDEFGHI", false, 1_700_000_000);
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            delta(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+
+        assert!(matches!(decision, FileDelta::Preserve));
+        assert_eq!(std::fs::read(&destination).expect("read"), b"ABCDEFGHI");
+        assert_eq!(
+            std::fs::metadata(&destination).expect("meta").len(),
+            9,
+            "the appended bytes must be truncated"
+        );
+    }
+
+    /// A normal (non block-incremental) file whose checksum differs is copied over the existing
+    /// destination.
+    #[test]
+    fn whole_file_checksum_mismatch_is_copied() {
+        let root = temp_dir("mismatch");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"XXXXXXXXX").expect("write destination");
+
+        let file = manifest_file(b"ABCDEFGHI", false, 1_700_000_000);
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            delta(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+
+        match decision {
+            FileDelta::Copy {
+                overwrite,
+                block_checksum,
+            } => {
+                assert!(overwrite);
+                assert!(block_checksum.is_none());
+            }
+            FileDelta::Preserve => panic!("a mismatched checksum must be copied"),
+        }
+    }
+
+    /// With delta off the destination is never inspected.
+    #[test]
+    fn delta_off_always_copies() {
+        let root = temp_dir("off");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABCDEFGHI").expect("write destination");
+
+        let file = manifest_file(b"ABCDEFGHI", true, 1_700_000_000);
+        let decision = file_delta_decision(
+            destination.to_str().expect("path"),
+            &file,
+            RestoreDelta::disabled(),
+            COPY_TIME_BEGIN,
+        )
+        .expect("decision");
+
+        match decision {
+            FileDelta::Copy {
+                overwrite,
+                block_checksum,
+            } => {
+                assert!(!overwrite, "a fresh create is used when delta is off");
+                assert!(block_checksum.is_none());
+            }
+            FileDelta::Preserve => panic!("delta off must not preserve"),
+        }
+    }
+
+    /// `--delta --force` matches on size and modification time, and requires the file time to
+    /// predate the copy start of the backup.
+    #[test]
+    fn delta_force_matches_size_and_time() {
+        let root = temp_dir("force");
+        let destination = root.join("rel");
+        std::fs::write(&destination, b"ABCDEFGHI").expect("write destination");
+        set_time(&destination, 1_700_000_000);
+
+        let force = RestoreDelta {
+            delta: true,
+            delta_force: true,
+        };
+
+        // Size and time match and the time predates copy start.
+        let file = manifest_file(b"ABCDEFGHI", false, 1_700_000_000);
+        assert!(matches!(
+            file_delta_decision(destination.to_str().unwrap(), &file, force, COPY_TIME_BEGIN)
+                .expect("decision"),
+            FileDelta::Preserve
+        ));
+
+        // A file time at or after copy start is not trustworthy, so it is copied.
+        let file = manifest_file(b"ABCDEFGHI", false, COPY_TIME_BEGIN);
+        set_time(&destination, COPY_TIME_BEGIN);
+        assert!(matches!(
+            file_delta_decision(destination.to_str().unwrap(), &file, force, COPY_TIME_BEGIN)
+                .expect("decision"),
+            FileDelta::Copy { .. }
+        ));
+
+        // A size mismatch is copied even when the time matches.
+        let file = manifest_file(b"ABCDEFGHIX", false, 1_700_000_000);
+        set_time(&destination, 1_700_000_000);
+        assert!(matches!(
+            file_delta_decision(destination.to_str().unwrap(), &file, force, COPY_TIME_BEGIN)
+                .expect("decision"),
+            FileDelta::Copy { .. }
+        ));
     }
 }
