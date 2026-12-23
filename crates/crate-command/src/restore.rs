@@ -22,8 +22,10 @@
 //! its contents in place (`remap.c.inc`).
 //!
 //! Out of scope: PostgreSQL has no `--data-only` restore option in this checkout, so no such
-//! switch is honoured; removing files that are not in the manifest (`clean.c.inc`) and the
-//! parallel restore protocol (`protocol.c`) remain for later slices.
+//! switch is honoured; removing files that are not in the manifest (`clean.c.inc`) and the client
+//! half of the parallel restore protocol (`restoreJobCallback`/`restoreJobResult` and the bundle
+//! multi-read in `process.c.inc`) remain for later slices. The per-worker handler itself
+//! (`restoreFileProtocol`, `protocol.c`) is ported.
 //!
 //! # Parity
 //! - `cmdRestore` — select a backup set, load and validate the manifest, build paths/links,
@@ -33,6 +35,8 @@
 //! - `restoreManifestMap` — `remap.c.inc`: data directory, tablespace and link remapping.
 //! - `restoreFile` — `file.c.inc`: the delta decision (preserve/truncate/copy), decompress,
 //!   decrypt, verify SHA-1, restore mode/time.
+//! - `restoreFileProtocol` — `protocol.c`: unpack a `restore-file` job, restore each file, pack
+//!   the `(manifest file, result, block-incremental delta size)` triples.
 //! - `blockChecksumNew` / `blockChecksumNewPack` — `blockChecksum.c` (via `block_checksum`).
 //! - `manifestPathPg`/`manifestTargetPath` — `src/info/manifest`.
 //! - `restoreRecoveryOption` / `restoreRecoveryConf` / `restoreRecoveryWrite` — `config.c.inc`.
@@ -72,8 +76,9 @@ use crate_info::manifest::{
 use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
 use crate_log::{log_detail, log_info, log_warn};
-use crate_pack::{IdParam, PackRead};
+use crate_pack::{IdParam, PackRead, ReadParam, WriteParam};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
+use crate_protocol::{ProtocolServerResult, protocol_server_result_data};
 use crate_types::Buffer;
 use crate_types::String as PgString;
 
@@ -791,15 +796,17 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             continue;
         }
         let outcome = restore_file(
-            repo_path,
-            stanza,
-            backup_label,
-            pg_path,
+            &RestoreFileContext {
+                repo_path,
+                stanza,
+                current_label: backup_label,
+                pg_path,
+                compress,
+                cipher: &data_cipher,
+                manifest,
+                invalidate_pg_control: false,
+            },
             file,
-            compress,
-            &data_cipher,
-            manifest,
-            false,
             delta,
         )?;
         log_restore_file(file, pg_path, &outcome, size_restored, size_total);
@@ -810,15 +817,17 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
     if let Some(file) = pg_control {
         let invalidate = manifest.data.backup_option_online;
         let outcome = restore_file(
-            repo_path,
-            stanza,
-            backup_label,
-            pg_path,
+            &RestoreFileContext {
+                repo_path,
+                stanza,
+                current_label: backup_label,
+                pg_path,
+                compress,
+                cipher: &data_cipher,
+                manifest,
+                invalidate_pg_control: invalidate,
+            },
             file,
-            compress,
-            &data_cipher,
-            manifest,
-            invalidate,
             delta,
         )?;
         log_restore_file(file, pg_path, &outcome, size_restored, size_total);
@@ -1523,19 +1532,37 @@ fn open_output(destination: &str, mode: u32, overwrite: bool) -> Result<std::fs:
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_file(
-    repo_path: &str,
-    stanza: &str,
-    current_label: &str,
-    pg_path: &str,
-    file: &ManifestFile,
+/// The repository and standby context a restore of one file runs in. Grouped rather than passed
+/// positionally, so a call site reads as what it carries instead of as ten arguments
+/// (`file.c.inc:31`).
+#[derive(Clone, Copy)]
+struct RestoreFileContext<'a> {
+    repo_path: &'a str,
+    stanza: &'a str,
+    current_label: &'a str,
+    pg_path: &'a str,
     compress: CompressType,
-    cipher: &CipherSpec,
-    manifest: &Manifest,
+    cipher: &'a CipherSpec,
+    manifest: &'a Manifest,
     invalidate_pg_control: bool,
+}
+
+/// Restore one file of a backup, `restoreFile()` (`file.c.inc:31`).
+fn restore_file(
+    ctx: &RestoreFileContext<'_>,
+    file: &ManifestFile,
     delta: RestoreDelta,
 ) -> Result<RestoreFileOutcome> {
+    let RestoreFileContext {
+        repo_path,
+        stanza,
+        current_label,
+        pg_path,
+        compress,
+        cipher,
+        manifest,
+        invalidate_pg_control,
+    } = *ctx;
     let relative = manifest_path_pg(&file.name).log_text();
     if relative.is_empty() {
         return Err(Error::throw(
@@ -2563,6 +2590,478 @@ fn load_archive_cipher_spec(
         Ok(archive_info) => Some(archive_info.cipher_spec_map),
         Err(_) => None,
     }
+}
+
+// ──── protocol.c: restoreFileProtocol ────────────────────────────────
+
+/// `PROTOCOL_COMMAND_RESTORE_FILE` = `STRID5("rs-f", 0x36e720)` (`restore/protocol.h:21`).
+pub const PROTOCOL_COMMAND_RESTORE_FILE: u64 = 0x36e720;
+
+/// The outcome of one file in a restore job (`RestoreResult`, `restore/protocol.h:11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreResult {
+    /// The destination already matched and nothing was written.
+    Preserve = 0,
+    /// The file was created zero-length or sparse-zeroed.
+    Zero = 1,
+    /// The file was copied (or reconstructed from its block map).
+    Copy = 2,
+}
+
+/// One file in a `restore-file` protocol request (the unpacked `RestoreFile`, `file.c.inc:4`).
+///
+/// `name` is the absolute PostgreSQL destination path the client computed with
+/// `restoreFilePgPath()`; `manifest_file` is the manifest name used to address the repository file.
+pub struct RestoreFileInput {
+    pub name: String,
+    pub manifest_file: String,
+    pub checksum: Vec<u8>,
+    pub size: u64,
+    pub time_modified: i64,
+    pub mode: u32,
+    pub zero: bool,
+    pub offset: u64,
+    pub limit: Option<u64>,
+    pub block_incr_size: u64,
+    pub block_incr_checksum_size: u64,
+    pub block_incr_map_size: u64,
+}
+
+/// The result of one file in a `restore-file` protocol request (`RestoreFileResult`, `file.c.inc:24`).
+#[derive(Clone, Debug)]
+pub struct RestoreFileResult {
+    pub manifest_file: String,
+    pub result: RestoreResult,
+    pub block_incr_delta_size: u64,
+}
+
+/// Read a string list in the pack wire format (`pckReadStrLstP`).
+fn protocol_read_str_lst(pack: &mut PackRead<'_>) -> Result<Vec<String>> {
+    if pack.read_null(IdParam::Default)? {
+        return Ok(Vec::new());
+    }
+
+    pack.read_array_begin(IdParam::Default)?;
+    let mut result = Vec::new();
+    while !pack.read_null(IdParam::Default)? {
+        result.push(protocol_read_str(pack)?);
+    }
+    pack.read_array_end()?;
+    Ok(result)
+}
+
+fn protocol_read_str(pack: &mut PackRead<'_>) -> Result<String> {
+    Ok(pack
+        .read_str(IdParam::Default)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default())
+}
+
+fn required_str(bytes: Option<Vec<u8>>) -> String {
+    String::from_utf8_lossy(bytes.as_deref().unwrap_or_default()).into_owned()
+}
+
+/// The per-worker `restore-file` handler, `restoreFileProtocol()` (`restore/protocol.c:38`).
+///
+/// Unpacks the job parameter pack the parallel restore client writes (`restore/process.c.inc`),
+/// restores each requested file through the same delta/copy/block-incremental code the synchronous
+/// path uses, and packs the `(manifest name, result, block-incremental delta size)` triples the
+/// client reads back in `restoreJobResult()`.
+///
+/// This is the server half of the parallel restore protocol. The caller half
+/// (`restoreJobCallback` / `restoreJobResult`) and the batch reader over a bundle are the
+/// parallel-restore slice; this handler is nonetheless complete for the request format and is
+/// driven directly by the tests.
+///
+/// # Errors
+/// Any pack error while unpacking, and any restore/checksum error propagated from the file core.
+pub fn restore_file_protocol(param: Option<PackRead<'_>>) -> Result<Option<ProtocolServerResult>> {
+    let mut param = param.ok_or_else(|| {
+        Error::throw(
+            error_type("format"),
+            "restore-file protocol request requires a parameter pack",
+        )
+    })?;
+
+    let repo_file = protocol_read_str(&mut param)?;
+    let repo_idx = param.read_u32(ReadParam::Default)?;
+    let compress_id = param.read_u32(ReadParam::Default)?;
+    let copy_time_begin = param.read_time(ReadParam::Default)?;
+    let delta = param.read_bool(ReadParam::Default)?;
+    let delta_force = param.read_bool(ReadParam::Default)?;
+    let bundle_raw = param.read_bool(ReadParam::Default)?;
+    let cipher = CipherSpec::from_pack(&mut param)?;
+    let reference_list = protocol_read_str_lst(&mut param)?;
+
+    let compress = CompressType::from_id(u64::from(compress_id)).ok_or_else(|| {
+        Error::throw(
+            error_type("format"),
+            format!("unknown compress type {compress_id}"),
+        )
+    })?;
+    let restore_delta = RestoreDelta { delta, delta_force };
+
+    let mut files = Vec::new();
+    while !param.read_null(IdParam::Default)? {
+        let name = required_str(param.read_str(IdParam::Default)?);
+        let checksum = param.read_bin(IdParam::Default)?.unwrap_or_default();
+        let size = param.read_u64(ReadParam::Default)?;
+        let time_modified = param.read_time(ReadParam::Default)?;
+        let mode = param.read_mode(ReadParam::Default)?;
+        let zero = param.read_bool(ReadParam::Default)?;
+        // noSyncFile is a durability hint (sync-file off); the writers always sync, which only
+        // costs time, never changes the bytes.
+        let _no_sync_file = param.read_bool(ReadParam::Default)?;
+        let _user = param.read_str(IdParam::Default)?;
+        let _group = param.read_str(IdParam::Default)?;
+
+        let mut offset = 0;
+        let mut limit = None;
+        if param.read_bool(ReadParam::Default)? {
+            offset = param.read_u64(ReadParam::Default)?;
+            limit = Some(param.read_u64(ReadParam::Default)?);
+        }
+
+        let block_incr_map_size = param.read_u64(ReadParam::Default)?;
+        let (block_incr_size, block_incr_checksum_size) = if block_incr_map_size != 0 {
+            (
+                param.read_u64(ReadParam::Default)?,
+                param.read_u64(ReadParam::Default)?,
+            )
+        } else {
+            (0, 0)
+        };
+
+        let manifest_file = required_str(param.read_str(IdParam::Default)?);
+
+        files.push(RestoreFileInput {
+            name,
+            manifest_file,
+            checksum,
+            size,
+            time_modified,
+            mode,
+            zero,
+            offset,
+            limit,
+            block_incr_size,
+            block_incr_checksum_size,
+            block_incr_map_size,
+        });
+    }
+
+    let mut results = Vec::with_capacity(files.len());
+    for file in &files {
+        results.push(restore_protocol_file(
+            &RestoreProtocolContext {
+                repo_file: &repo_file,
+                compress,
+                bundle_raw,
+                copy_time_begin,
+                cipher: &cipher,
+                reference_list: &reference_list,
+                repo_idx,
+            },
+            file,
+            restore_delta,
+        )?);
+    }
+
+    let mut result = ProtocolServerResult::new(0);
+    {
+        let pack = protocol_server_result_data(&mut result);
+        for file_result in &results {
+            pack.write_str(
+                Some(file_result.manifest_file.as_bytes()),
+                WriteParam::Default,
+            )?;
+            pack.write_u32(file_result.result as u32, WriteParam::DefaultWrite)?;
+            pack.write_u64(file_result.block_incr_delta_size, WriteParam::DefaultWrite)?;
+        }
+    }
+
+    Ok(Some(result))
+}
+
+/// Restore one file from a protocol request, `restoreFile()` (`file.c.inc:31`).
+/// The repository-side context a restore worker builds from its protocol request. Both worker
+/// functions take it, so it is the request's shape rather than either function's argument list
+/// (`file.c.inc:31`).
+#[derive(Clone, Copy)]
+struct RestoreProtocolContext<'a> {
+    repo_file: &'a str,
+    compress: CompressType,
+    bundle_raw: bool,
+    copy_time_begin: i64,
+    cipher: &'a CipherSpec,
+    reference_list: &'a [String],
+    repo_idx: u32,
+}
+
+/// Restore one file from a protocol request, `restoreFile()` (`file.c.inc:31`).
+fn restore_protocol_file(
+    ctx: &RestoreProtocolContext<'_>,
+    input: &RestoreFileInput,
+    delta: RestoreDelta,
+) -> Result<RestoreFileResult> {
+    let RestoreProtocolContext {
+        repo_file,
+        compress,
+        bundle_raw,
+        copy_time_begin,
+        cipher,
+        reference_list,
+        repo_idx,
+    } = *ctx;
+    let destination = input.name.as_str();
+    let file = protocol_manifest_file(input);
+
+    // Delta is skipped for a file that will be zeroed, matching `restoreFile()`'s `!file->zero`.
+    let (overwrite, block_checksum) = if delta.delta && !input.zero {
+        match file_delta_decision(destination, &file, delta, copy_time_begin)? {
+            FileDelta::Preserve => {
+                return Ok(RestoreFileResult {
+                    manifest_file: input.manifest_file.clone(),
+                    result: RestoreResult::Preserve,
+                    block_incr_delta_size: 0,
+                });
+            }
+            FileDelta::Copy {
+                overwrite,
+                block_checksum,
+            } => (overwrite, block_checksum),
+        }
+    } else {
+        // A fresh create (or a zeroed file) truncates any existing destination.
+        (true, None)
+    };
+
+    // Zero-length and sparsely zeroed files are created rather than copied.
+    if input.size == 0 || input.zero {
+        create_zero_file(destination, &file, input.zero)?;
+        return Ok(RestoreFileResult {
+            manifest_file: input.manifest_file.clone(),
+            result: RestoreResult::Zero,
+            block_incr_delta_size: 0,
+        });
+    }
+
+    if input.block_incr_map_size != 0 {
+        let block_incr_delta_size = restore_protocol_file_block_incr(
+            &RestoreProtocolContext {
+                repo_file,
+                compress,
+                cipher,
+                reference_list,
+                repo_idx,
+                bundle_raw,
+                copy_time_begin,
+            },
+            input,
+            &file,
+            overwrite,
+            block_checksum,
+        )?;
+        return Ok(RestoreFileResult {
+            manifest_file: input.manifest_file.clone(),
+            result: RestoreResult::Copy,
+            block_incr_delta_size,
+        });
+    }
+
+    // A bundled file is read from its offset/limit inside `repo_file`; a plain file is streamed
+    // whole from `repo_file` (offset 0, no limit).
+    if let Some(limit) = input.limit {
+        let stored = read_file_range(repo_file, input.offset, limit)?;
+        let plain = decrypt_decompress(&stored, compress, cipher, bundle_raw)?;
+        verify_checksum(&file, &plain, destination)?;
+        write_file(destination, &plain, &file, overwrite)?;
+    } else {
+        let cipher = if cipher.cipher_type() == CIPHER_TYPE_NONE {
+            None
+        } else {
+            Some(cipher)
+        };
+        restore_stream(repo_file, destination, &file, compress, cipher, overwrite)?;
+    }
+
+    Ok(RestoreFileResult {
+        manifest_file: input.manifest_file.clone(),
+        result: RestoreResult::Copy,
+        block_incr_delta_size: 0,
+    })
+}
+
+/// Build the manifest-file metadata a protocol request carries (`RestoreFile`, `file.c.inc:4`).
+fn protocol_manifest_file(input: &RestoreFileInput) -> ManifestFile {
+    ManifestFile {
+        name: PgString::from_bytes(input.manifest_file.as_bytes()),
+        copy: false,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        mode: input.mode,
+        checksum_sha1: Some(input.checksum.clone()),
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+        user: None,
+        group: None,
+        reference: None,
+        bundle_id: 0,
+        bundle_offset: 0,
+        block_incr_size: input.block_incr_size,
+        block_incr_checksum_size: input.block_incr_checksum_size,
+        block_incr_map_size: input.block_incr_map_size,
+        size: input.size,
+        size_original: input.size,
+        size_repo: input.size,
+        timestamp: input.time_modified,
+    }
+}
+
+/// Create the destination for a zero-length or sparsely zeroed file, then set mode/time.
+fn create_zero_file(destination: &str, file: &ManifestFile, zero: bool) -> Result<()> {
+    let handle = open_output(destination, file.mode, true)?;
+    if zero {
+        handle.set_len(file.size).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-write"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to truncate '{destination}'"),
+            )
+        })?;
+    }
+    handle.sync_all().map_err(|error| {
+        Error::throw_sys(
+            error_type("file-sync"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to sync file '{destination}' after write"),
+        )
+    })?;
+    drop(handle);
+    finish_file(destination, file)
+}
+
+/// Reconstruct a block-incremental file from a protocol request (`file.c.inc:255-334`).
+///
+/// The block map is read from `repo_file` at the request's `offset`/`block_incr_map_size`; the
+/// super blocks it references are read from the `.pgbi` file or bundle of each reference, which is
+/// rebuilt from the repository path, the stanza and `reference_list`.
+fn restore_protocol_file_block_incr(
+    ctx: &RestoreProtocolContext<'_>,
+    input: &RestoreFileInput,
+    file: &ManifestFile,
+    overwrite: bool,
+    block_checksum: Option<Vec<u8>>,
+) -> Result<u64> {
+    let RestoreProtocolContext {
+        repo_file,
+        compress,
+        cipher,
+        reference_list,
+        repo_idx,
+        ..
+    } = *ctx;
+    let map_stored = read_file_range(repo_file, input.offset, input.block_incr_map_size)?;
+    let map_plain = if cipher.cipher_type() != CIPHER_TYPE_NONE {
+        decrypt_one_shot_raw(cipher.pass(), cipher.digest(), &map_stored)?
+    } else {
+        map_stored
+    };
+
+    let map_buffer = Buffer::from_bytes(&map_plain);
+    let mut map_read = crate_io::Read::new_open(BufferRead::new(&map_buffer))?;
+    let block_map = block_map_new_read(
+        &mut map_read,
+        input.block_incr_size as usize,
+        input.block_incr_checksum_size as usize,
+    )?;
+
+    let mut delta = block_delta_new(
+        &block_map,
+        input.block_incr_size as usize,
+        input.block_incr_checksum_size as usize,
+        block_checksum.as_deref(),
+        cipher,
+        compress,
+    )?;
+
+    let destination = input.name.as_str();
+    let mut output = if overwrite && block_checksum.is_some() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(file.mode)
+            .open(destination)
+            .map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-open"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to open file '{destination}' for write"),
+                )
+            })?
+    } else {
+        open_output(destination, file.mode, overwrite)?
+    };
+
+    // The repository root and stanza address the super blocks of each reference.
+    let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx as usize);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+
+    let mut block_incr_delta_size: u64 = 0;
+    for read_idx in 0..delta.read_list.len() {
+        let read = delta.read_list[read_idx].clone();
+        let ref_label = reference_list
+            .get(read.reference as usize)
+            .cloned()
+            .unwrap_or_default();
+        let super_path = block_incr_repo_path(
+            &repo_path,
+            &stanza,
+            &ref_label,
+            &input.manifest_file,
+            read.bundle_id,
+        );
+        let stored = read_file_range(&super_path, read.offset, read.size)?;
+        let stored_buffer = Buffer::from_bytes(&stored);
+        let mut super_read = crate_io::Read::new_open(BufferRead::new(&stored_buffer))?;
+
+        while let Some(write) = block_delta_next(&mut delta, &read, &mut super_read)? {
+            output
+                .seek(SeekFrom::Start(write.offset))
+                .map_err(|error| {
+                    Error::throw_sys(
+                        error_type("file-write"),
+                        error.raw_os_error().unwrap_or(0),
+                        format!("unable to seek file '{destination}'"),
+                    )
+                })?;
+            output.write_all(&write.block).map_err(|error| {
+                Error::throw_sys(
+                    error_type("file-write"),
+                    error.raw_os_error().unwrap_or(0),
+                    format!("unable to write restored file '{destination}'"),
+                )
+            })?;
+            block_incr_delta_size += write.block.len() as u64;
+        }
+    }
+
+    output.sync_all().map_err(|error| {
+        Error::throw_sys(
+            error_type("file-sync"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to sync file '{destination}' after write"),
+        )
+    })?;
+    drop(output);
+
+    let actual = hash_file(destination)?;
+    verify_checksum_hash(file, &actual, destination)?;
+    finish_file(destination, file)?;
+
+    Ok(block_incr_delta_size)
 }
 
 #[cfg(test)]
