@@ -22,12 +22,11 @@ use crate_config::config::{
 };
 use crate_config::load::cfg_load_stanza;
 use crate_config::parse::cfg_parse_stanza_list;
-use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_log::{log_info, log_warn};
 
-use crate::stanza::stanza_cipher_pass_check;
-use common::{check_stanza_info, load_stanza_info_pair, repo_cipher};
+use crate::stanza::stanza_cipher_pass_check_repo;
+use common::{check_stanza_info, load_stanza_info_pair};
 use report::check_report;
 
 /// Perform standard checks, mirroring `cmdCheck()` (check.c:189-260).
@@ -119,7 +118,7 @@ fn cmd_check_output(out: &mut dyn Write) -> Result<()> {
 ///
 /// When `repo-cipher-pass-old` is set the stanza must be rekeyed: if the info files still carry a
 /// prior key the warning says so, otherwise it says the stanza has been rekeyed. Otherwise the
-/// configured passphrase is validated with the shared [`stanza_cipher_pass_check`].
+/// configured passphrase is validated with the shared [`stanza_cipher_pass_check_repo`].
 ///
 /// # Errors
 /// Any error loading the info files, or the `option-invalid-value` error the passphrase check
@@ -145,26 +144,11 @@ fn check_cipher_pass() -> Result<()> {
             log_warn("command/check/check", "checkCipherPass", &message)?;
         } else {
             let (_archive, backup) = load_stanza_info_pair(repo_idx)?;
-            let (cipher_type, pass) = repo_cipher(repo_idx);
-            let pass = pass.unwrap_or_default();
-            let option_name = cfg_option_idx_name(ConfigOption::RepoCipherPass, repo_idx);
-            let spec = if cipher_type == CIPHER_TYPE_NONE {
-                None
-            } else {
-                Some(
-                    CipherSpec::new(cipher_type, 0, pass.as_bytes())
-                        .expect("configured cipher must build"),
-                )
-            };
 
-            stanza_cipher_pass_check(
-                cipher_type,
-                backup.format,
-                None,
-                &pass,
-                &option_name,
-                spec.as_ref(),
-            )?;
+            // The format comes from the loaded backup info, as `infoBackupFormat(infoBackupRepoIdxP())`
+            // does upstream. `stanza_cipher_pass_check_repo` resolves the cipher options itself so the
+            // policy and its messages live in one place (check.c:190).
+            stanza_cipher_pass_check_repo(repo_idx, backup.format, None)?;
         }
     }
 

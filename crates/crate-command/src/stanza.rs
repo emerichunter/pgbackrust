@@ -108,11 +108,13 @@ pub fn cmd_stanza_create() -> Result<()> {
         let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
         let format = cfg_option_idx_uint(ConfigOption::RepoFormat, repo_idx);
 
-        // The repo cipher is the two option values cfgCipherSpecMainIdx builds its spec from.
-        let repo_spec = cfg_cipher_spec_main_idx(repo_idx);
+        // The repo cipher is the two option values cfgCipherSpecMainIdx builds its spec from. The
+        // context tests `repo-cipher-type` before reading it, so an unencrypted repository (where
+        // the option is unset) resolves to the none cipher instead of reading a null option.
+        let cipher_ctx = StanzaCipherPassContext::from_config(repo_idx, format);
         let repo_cipher = RepoCipher {
-            cipher_type: repo_spec.cipher_type(),
-            pass: String::from_utf8_lossy(repo_spec.pass()).into_owned(),
+            cipher_type: cipher_ctx.cipher_type,
+            pass: cipher_ctx.pass.clone(),
         };
 
         let _ = log_info(
@@ -287,26 +289,111 @@ pub fn generated_pass_warn_msg(option_name: &str) -> String {
     )
 }
 
+/// The resolved repository inputs `stanzaCipherPassCheck()` reads from configuration for one
+/// repository (common.c:188-216).
+///
+/// Upstream resolves the cipher type, passphrase, option name and spec from `cfgOptionIdx*` inside
+/// the function. Bundling the resolved values keeps the shared check's signature small and makes it
+/// callable from `stanza_create_repo`, which is testable without a loaded configuration.
+#[derive(Debug, Clone)]
+pub struct StanzaCipherPassContext {
+    /// `repo[N]-cipher-type` StringId.
+    pub cipher_type: u64,
+    /// The repository format the passphrase is checked against.
+    pub format: u32,
+    /// `repo[N]-cipher-pass` text. Empty when the repo is not encrypted.
+    pub pass: String,
+    /// `cfgOptionIdxName(cfgOptRepoCipherPass, repoIdx)` — the name the message names.
+    pub option_name: String,
+    /// `cfgCipherSpecMainIdx(repoIdx)` for an encrypted repo; `None` when unencrypted.
+    pub cipher_spec: Option<CipherSpec>,
+}
+
+impl StanzaCipherPassContext {
+    /// Resolve the context from a [`RepoCipher`], for callers that already hold the repository's
+    /// cipher (e.g. `stanza_create_repo`). The option name still comes from the configuration when
+    /// it is loaded, matching `cfgOptionIdxName()`.
+    #[must_use]
+    pub fn from_repo(repo_idx: usize, format: u32, repo_cipher: &RepoCipher) -> Self {
+        Self {
+            cipher_type: repo_cipher.cipher_type,
+            format,
+            pass: repo_cipher.pass.clone(),
+            option_name: cipher_pass_option_name(repo_idx),
+            cipher_spec: if repo_cipher.cipher_type == CIPHER_TYPE_NONE {
+                None
+            } else {
+                Some(repo_cipher.to_spec())
+            },
+        }
+    }
+
+    /// Resolve the context from the loaded configuration for `repo_idx`, mirroring the
+    /// `cfgOptionIdx*`/`cfgCipherSpecMainIdx()` reads at the top of `stanzaCipherPassCheck()`.
+    ///
+    /// An unencrypted repository leaves `repo-cipher-type` unset, so the type is tested before it is
+    /// read — the same guard `repo_cipher()` uses.
+    #[must_use]
+    pub fn from_config(repo_idx: usize, format: u32) -> Self {
+        let option_name = cipher_pass_option_name(repo_idx);
+
+        if !crate_config::config::cfg_option_idx_test(ConfigOption::RepoCipherType, repo_idx) {
+            return Self {
+                cipher_type: CIPHER_TYPE_NONE,
+                format,
+                pass: String::new(),
+                option_name,
+                cipher_spec: None,
+            };
+        }
+
+        let spec = cfg_cipher_spec_main_idx(repo_idx);
+
+        Self {
+            cipher_type: spec.cipher_type(),
+            format,
+            pass: String::from_utf8_lossy(spec.pass()).into_owned(),
+            option_name,
+            cipher_spec: if spec.cipher_type() == CIPHER_TYPE_NONE {
+                None
+            } else {
+                Some(spec)
+            },
+        }
+    }
+}
+
+/// `cfgOptionIdxName(cfgOptRepoCipherPass, repoIdx)`, with the `repoN-cipher-pass` fallback used
+/// before the configuration is loaded (the `stanza_create_repo` unit tests).
+fn cipher_pass_option_name(repo_idx: usize) -> String {
+    if crate_config::config::cfg_inited() {
+        crate_config::config::cfg_option_idx_name(ConfigOption::RepoCipherPass, repo_idx)
+    } else {
+        format!("repo{}-cipher-pass", repo_idx + 1)
+    }
+}
+
 /// Validate the passphrase of an encrypted repository. Errors when the passphrase is a
 /// documentation example or, at Format >= 6, does not look generated. The `action` parameter
 /// completes the error message, e.g. `"create a stanza"`. When `action` is `None`, warn instead
-/// of error. Mirrors `stanzaCipherPassCheck()` (common.c:86-130).
+/// of error. Mirrors `stanzaCipherPassCheck()` (common.c:188-216).
 ///
-/// Future call sites (`check`, `stanza-upgrade`) should guard this with `!repo-cipher-pass-old`:
-/// when the old passphrase option is set, the check is skipped since `stanza-rekey` validates
-/// the new passphrase. Mirrors `checkCipherPass()` (check.c) and `cmdStanzaUpgrade()` (upgrade.c).
+/// Call sites that warn (`check`, `stanza-upgrade`) guard this with `!repo-cipher-pass-old`: when
+/// the old passphrase option is set, the check is skipped since `stanza-rekey` validates the new
+/// passphrase. Mirrors `checkCipherPass()` (check.c:166-192) and `cmdStanzaUpgrade()` (upgrade.c).
 ///
 /// # Errors
 /// `OptionInvalidValueError` when the passphrase fails validation and `action` is `Some(_)`.
-pub fn stanza_cipher_pass_check(
-    cipher_type: u64,
-    format: u32,
-    action: Option<&str>,
-    pass: &str,
-    option_name: &str,
-    cipher_spec: Option<&CipherSpec>,
-) -> Result<()> {
-    if cipher_type != CIPHER_TYPE_NONE {
+pub fn stanza_cipher_pass_check(ctx: &StanzaCipherPassContext, action: Option<&str>) -> Result<()> {
+    let StanzaCipherPassContext {
+        cipher_type,
+        format,
+        pass,
+        option_name,
+        cipher_spec,
+    } = ctx;
+
+    if *cipher_type != CIPHER_TYPE_NONE {
         // Error or warn when the passphrase is a documentation example
         if pass.starts_with(CIPHER_PASS_EXAMPLE_PREFIX) {
             match action {
@@ -326,8 +413,10 @@ pub fn stanza_cipher_pass_check(
             }
         }
         // Format >= 6 requires the passphrase to look generated
-        else if format >= REPOSITORY_FORMAT_6
-            && cipher_spec.is_none_or(|spec| !cipher_pass_generated(spec))
+        else if *format >= REPOSITORY_FORMAT_6
+            && cipher_spec
+                .as_ref()
+                .is_none_or(|spec| !cipher_pass_generated(spec))
         {
             match action {
                 Some(action_str) => {
@@ -348,6 +437,24 @@ pub fn stanza_cipher_pass_check(
     }
 
     Ok(())
+}
+
+/// The upstream-shaped entry point: `stanzaCipherPassCheck(repoIdx, format, action)` (common.c:188).
+///
+/// Resolves the repository's cipher options from the loaded configuration and applies the shared
+/// [`stanza_cipher_pass_check`], so `check` and `stanza-upgrade` share one policy and one message.
+///
+/// # Errors
+/// `OptionInvalidValueError` when the passphrase fails validation and `action` is `Some(_)`.
+pub fn stanza_cipher_pass_check_repo(
+    repo_idx: usize,
+    format: u32,
+    action: Option<&str>,
+) -> Result<()> {
+    stanza_cipher_pass_check(
+        &StanzaCipherPassContext::from_config(repo_idx, format),
+        action,
+    )
 }
 
 /// Read `pg_control` directly from the configured PostgreSQL data directory.
@@ -457,23 +564,8 @@ pub fn stanza_create_repo(
 
         // ── Passphrase checks (create.c:81) ────────────────────────────────────────────────
         {
-            let option_name = if crate_config::config::cfg_inited() {
-                crate_config::config::cfg_option_idx_name(
-                    crate_config::ConfigOption::RepoCipherPass,
-                    repo_idx,
-                )
-            } else {
-                format!("repo{}-cipher-pass", repo_idx + 1)
-            };
-
-            stanza_cipher_pass_check(
-                repo_cipher.cipher_type,
-                format,
-                Some("create a stanza"),
-                &repo_cipher.pass,
-                &option_name,
-                Some(&repo_cipher.to_spec()),
-            )?;
+            let ctx = StanzaCipherPassContext::from_repo(repo_idx, format, repo_cipher);
+            stanza_cipher_pass_check(&ctx, Some("create a stanza"))?;
         }
 
         // ── Generate cipher sub-keys for dependent files ────────────────────────────────────
@@ -688,12 +780,28 @@ mod tests {
     use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CIPHER_TYPE_NONE, CipherSpec};
 
     use super::{
-        CIPHER_PASS_EXAMPLE_PREFIX, REPOSITORY_FORMAT_6, example_pass_error_msg,
-        example_pass_warn_msg, generated_pass_error_msg, generated_pass_warn_msg,
-        stanza_cipher_pass_check,
+        CIPHER_PASS_EXAMPLE_PREFIX, REPOSITORY_FORMAT_6, StanzaCipherPassContext,
+        example_pass_error_msg, example_pass_warn_msg, generated_pass_error_msg,
+        generated_pass_warn_msg, stanza_cipher_pass_check,
     };
 
     const OPTION_NAME: &str = "repo1-cipher-pass";
+
+    /// The resolved context the shared check receives for an encrypted repository, built the way
+    /// `cfgCipherSpecMainIdx()` builds the spec from the configured passphrase.
+    fn cipher_ctx(cipher_type: u64, format: u32, pass: &str) -> StanzaCipherPassContext {
+        StanzaCipherPassContext {
+            cipher_type,
+            format,
+            pass: pass.to_string(),
+            option_name: OPTION_NAME.to_string(),
+            cipher_spec: if cipher_type == CIPHER_TYPE_NONE {
+                None
+            } else {
+                Some(CipherSpec::new(cipher_type, 0, pass.as_bytes()).unwrap())
+            },
+        }
+    }
 
     // Verify every message function produces the exact expected bytes (trailing punctuation
     // included). The warn messages end with `, and change it with stanza-rekey.`
@@ -738,17 +846,53 @@ mod tests {
         );
     }
 
-    // ─── warn path: action = None → Ok(()) ─────────────────────────────────────────
+    // ─── warn path: action = None → Ok(()) and the exact new HINT ───────────────────
+
+    /// The warn branch the `check`/`stanza-upgrade` call sites reach through the shared check must
+    /// log exactly the new HINT, including the ` and change it with stanza-rekey.` suffix
+    /// (stanzaTest.c "stanza-upgrade - example passphrase", checkTest.c "example passphrase").
+    #[test]
+    fn warn_path_example_pass_emits_the_new_hint() {
+        assert!(
+            stanza_cipher_pass_check(
+                &cipher_ctx(CIPHER_TYPE_AES_256_CBC, 5, CIPHER_PASS_EXAMPLE_PREFIX),
+                None,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            example_pass_warn_msg(OPTION_NAME),
+            "option 'repo1-cipher-pass' should not be the example passphrase from the documentation\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+            change it with stanza-rekey.",
+        );
+    }
+
+    /// The format >= 6 warn branch emits the new HINT and the rekey suffix (checkTest.c "example
+    /// passphrase" is the example branch; this is its generated-passphrase sibling).
+    #[test]
+    fn warn_path_non_generated_pass_emits_the_new_hint() {
+        assert!(
+            stanza_cipher_pass_check(
+                &cipher_ctx(CIPHER_TYPE_AES_256_CBC, REPOSITORY_FORMAT_6, "12345678"),
+                None,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            generated_pass_warn_msg(OPTION_NAME),
+            "option 'repo1-cipher-pass' should be at least 256 random bits encoded as hex, base64, or base64url at \
+            repository format 6 or higher\n\
+            HINT: generate a passphrase from at least 256 random bits, e.g. with 'openssl rand -base64 32', and \
+            change it with stanza-rekey.",
+        );
+    }
 
     #[test]
     fn warn_path_example_pass_format_5() {
         assert!(
             stanza_cipher_pass_check(
-                CIPHER_TYPE_AES_256_CBC,
-                5,
-                None,
-                CIPHER_PASS_EXAMPLE_PREFIX,
-                OPTION_NAME,
+                &cipher_ctx(CIPHER_TYPE_AES_256_CBC, 5, CIPHER_PASS_EXAMPLE_PREFIX),
                 None,
             )
             .is_ok()
@@ -759,11 +903,11 @@ mod tests {
     fn warn_path_example_pass_format_6() {
         assert!(
             stanza_cipher_pass_check(
-                CIPHER_TYPE_AES_256_CBC,
-                REPOSITORY_FORMAT_6,
-                None,
-                CIPHER_PASS_EXAMPLE_PREFIX,
-                OPTION_NAME,
+                &cipher_ctx(
+                    CIPHER_TYPE_AES_256_CBC,
+                    REPOSITORY_FORMAT_6,
+                    CIPHER_PASS_EXAMPLE_PREFIX
+                ),
                 None,
             )
             .is_ok()
@@ -775,12 +919,8 @@ mod tests {
     fn warn_path_non_generated_pass_format_6() {
         assert!(
             stanza_cipher_pass_check(
-                CIPHER_TYPE_AES_256_CBC,
-                REPOSITORY_FORMAT_6,
+                &cipher_ctx(CIPHER_TYPE_AES_256_CBC, REPOSITORY_FORMAT_6, "12345678"),
                 None,
-                "12345678",
-                OPTION_NAME,
-                Some(&CipherSpec::new(CIPHER_TYPE_AES_256_CBC, 0, "12345678".as_bytes(),).unwrap()),
             )
             .is_ok()
         );
@@ -791,19 +931,12 @@ mod tests {
     fn warn_path_generated_pass_format_6() {
         assert!(
             stanza_cipher_pass_check(
-                CIPHER_TYPE_AES_256_CBC,
-                REPOSITORY_FORMAT_6,
-                None,
-                "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=",
-                OPTION_NAME,
-                Some(
-                    &CipherSpec::new(
-                        CIPHER_TYPE_AES_256_CBC,
-                        0,
-                        "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=".as_bytes(),
-                    )
-                    .unwrap()
+                &cipher_ctx(
+                    CIPHER_TYPE_AES_256_CBC,
+                    REPOSITORY_FORMAT_6,
+                    "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=",
                 ),
+                None,
             )
             .is_ok()
         );
@@ -815,11 +948,7 @@ mod tests {
         for format in [0, 5, REPOSITORY_FORMAT_6] {
             assert!(
                 stanza_cipher_pass_check(
-                    CIPHER_TYPE_NONE,
-                    format,
-                    None,
-                    CIPHER_PASS_EXAMPLE_PREFIX,
-                    OPTION_NAME,
+                    &cipher_ctx(CIPHER_TYPE_NONE, format, CIPHER_PASS_EXAMPLE_PREFIX),
                     None,
                 )
                 .is_ok()
@@ -829,20 +958,14 @@ mod tests {
 
     #[test]
     fn warn_path_cipher_none_example_format_6() {
-        let cipher_spec = CipherSpec::new(
-            CIPHER_TYPE_AES_256_CBC,
-            0,
-            CIPHER_PASS_EXAMPLE_PREFIX.as_bytes(),
-        )
-        .unwrap();
         assert!(
             stanza_cipher_pass_check(
-                CIPHER_TYPE_NONE,
-                REPOSITORY_FORMAT_6,
+                &cipher_ctx(
+                    CIPHER_TYPE_NONE,
+                    REPOSITORY_FORMAT_6,
+                    CIPHER_PASS_EXAMPLE_PREFIX
+                ),
                 None,
-                CIPHER_PASS_EXAMPLE_PREFIX,
-                OPTION_NAME,
-                Some(&cipher_spec),
             )
             .is_ok()
         );
@@ -853,12 +976,12 @@ mod tests {
     #[test]
     fn error_path_example_pass_format_6() {
         let err = stanza_cipher_pass_check(
-            CIPHER_TYPE_AES_256_CBC,
-            REPOSITORY_FORMAT_6,
+            &cipher_ctx(
+                CIPHER_TYPE_AES_256_CBC,
+                REPOSITORY_FORMAT_6,
+                CIPHER_PASS_EXAMPLE_PREFIX,
+            ),
             Some("create a stanza"),
-            CIPHER_PASS_EXAMPLE_PREFIX,
-            OPTION_NAME,
-            None,
         )
         .expect_err("example passphrase must be rejected");
         assert_eq!(err.error_type(), super::error_type("option-invalid-value"));
@@ -868,12 +991,8 @@ mod tests {
     #[test]
     fn error_path_non_generated_pass_format_6() {
         let err = stanza_cipher_pass_check(
-            CIPHER_TYPE_AES_256_CBC,
-            REPOSITORY_FORMAT_6,
+            &cipher_ctx(CIPHER_TYPE_AES_256_CBC, REPOSITORY_FORMAT_6, "12345678"),
             Some("create a stanza"),
-            "12345678",
-            OPTION_NAME,
-            Some(&CipherSpec::new(CIPHER_TYPE_AES_256_CBC, 0, "12345678".as_bytes()).unwrap()),
         )
         .expect_err("non-generated passphrase must be rejected");
         assert_eq!(err.error_type(), super::error_type("option-invalid-value"));
