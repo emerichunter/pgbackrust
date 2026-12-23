@@ -3,9 +3,8 @@
 //! The reference binary for this round is the one built from the same upstream commit as the
 //! ported configuration snapshot (`8a4119022064`, "Add per-repository GCS KMS key option"): the
 //! option set, the default values and the help text all come from that declaration, so the oracle
-//! must be at that commit or the comparison measures drift rather than rendering. The binary is
-//! looked up at `PGBR_HELP_ORACLE`, then at the pinned symlink; when it is absent the fixture
-//! comparison still runs.
+//! must be at that commit or the comparison measures drift rather than rendering. When the binary
+//! is absent the fixture comparison still runs.
 //!
 //! Both binaries are run with `argv[0]` set to `./pgbackrest`, because the `--cmd` default is the
 //! executable path — the same relative path is what makes that field comparable without
@@ -21,15 +20,8 @@ fn pgbackrust() -> &'static str {
     env!("CARGO_BIN_EXE_pgbackrust")
 }
 
-fn oracle() -> Option<String> {
-    if let Ok(path) = std::env::var("PGBR_HELP_ORACLE") {
-        if Path::new(&path).exists() {
-            return Some(path);
-        }
-    }
-    Path::new(PINNED_ORACLE)
-        .exists()
-        .then(|| PINNED_ORACLE.to_string())
+fn oracle() -> Option<&'static str> {
+    Path::new(PINNED_ORACLE).exists().then_some(PINNED_ORACLE)
 }
 
 /// Run `bin` with `argv[0] = ./pgbackrest` and capture its streams.
@@ -78,7 +70,7 @@ fn help_matches_oracle_byte_for_byte() {
         &["version", "--output=num"][..],
     ] {
         let (ours_rc, ours_out, ours_err) = run_help(pgbackrust(), args);
-        let (theirs_rc, theirs_out, theirs_err) = run_help(&oracle, args);
+        let (theirs_rc, theirs_out, theirs_err) = run_help(oracle, args);
 
         assert_eq!(
             ours_rc, theirs_rc,
@@ -112,7 +104,7 @@ fn help_errors_match_oracle() {
         &["version", "--output=bogus"][..],
     ] {
         let (ours_rc, ours_out, ours_err) = run_help(pgbackrust(), args);
-        let (theirs_rc, theirs_out, theirs_err) = run_help(&oracle, args);
+        let (theirs_rc, theirs_out, theirs_err) = run_help(oracle, args);
 
         assert_eq!(
             ours_rc, theirs_rc,
