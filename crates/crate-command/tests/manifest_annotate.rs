@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate_command::annotate::cmd_annotate;
 use crate_command::backup::cmd_backup;
 use crate_command::block_map::{BlockMap, BlockMapItem, block_map_write};
-use crate_command::manifest::manifest_render;
+use crate_command::manifest::{cmd_manifest, manifest_render};
 use crate_command::stanza::{RepoCipher, pg_control_from_path, stanza_create_repo};
 use crate_config::load::cfg_load;
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
@@ -241,6 +241,22 @@ fn manifest_text_matches_the_fixture() {
     );
 
     assert_eq!(manifest_render().expect("render"), MANIFEST_TEXT);
+}
+
+/// `cmdManifest` writes the same rendering to stdout and returns `Ok`.
+#[test]
+fn cmd_manifest_writes_the_rendering() {
+    let _guard = config_lock();
+    let root = temp_root("manifest-cmd");
+    let repo = build_repo(&root);
+    load_config(
+        &repo,
+        &log_dir(&root),
+        "manifest",
+        &["--set=20240101-000000F"],
+    );
+
+    cmd_manifest().expect("cmd_manifest");
 }
 
 #[test]
