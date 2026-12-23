@@ -5,7 +5,7 @@
 //! | module | upstream source |
 //! | --- | --- |
 //! | [`read`] | `src/common/io/read.c`, `read.h`, `read.intern.h` |
-//! | [`write`] | `src/common/io/write.c`, `write.h`, `write.intern.h` |
+//! | [`mod@write`] | `src/common/io/write.c`, `write.h`, `write.intern.h` |
 //! | [`io`] | `src/common/io/io.c`, `io.h` |
 //! | [`buffer_read`] | `src/common/io/bufferRead.c` |
 //! | [`buffer_write`] | `src/common/io/bufferWrite.c` |
@@ -13,6 +13,7 @@
 //! | [`fd_read`] | `src/common/io/fdRead.c` |
 //! | [`fd_write`] | `src/common/io/fdWrite.c` |
 //! | fd helpers | `src/common/io/fd.c` |
+//! | [`socket`] | `src/common/io/socket/address.c`, `client.c`, `server.c`, `session.c` |
 //!
 //! # Scope and tracked gaps
 //!
@@ -70,6 +71,7 @@ pub mod filter_size;
 pub mod io;
 pub mod limit_read;
 pub mod read;
+pub mod socket;
 pub mod write;
 
 pub use crate_error::{Error, Result};
