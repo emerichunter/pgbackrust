@@ -65,6 +65,9 @@ fn stanza_create_writes_both_info_files_for_an_unencrypted_repository() {
         format!("--config={}", conf.display()),
         format!("--stanza={STANZA}"),
         "--allow-root".to_string(),
+        // This test is about the on-disk repository, so the offline branch is used: the control
+        // file is read from `pg-path` and no database connection is required (common.c:77-79).
+        "--no-online".to_string(),
         "stanza-create".to_string(),
     ];
     cfg_load(&args);

@@ -23,9 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
     CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool,
-    cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_int,
-    cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id, cfg_option_test,
-    cfg_option_uint64, cfg_option_valid,
+    cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_idx_uint,
+    cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
+    cfg_option_test, cfg_option_uint64, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type};
@@ -206,7 +206,11 @@ HINT: is this the correct stanza?",
         timestamp_start,
     )?;
 
-    let mut db = Db::open(Path::new(&pg_path), "postgres", &os_user())?;
+    // Connect on the configured pg-port, exactly as dbGetIdx() builds the session (helper.c:35).
+    // Two clusters can share a socket directory, so the port is what selects the one pg-path names.
+    let pg_idx = cfg_option_group_idx_default(ConfigOptionGroup::Pg);
+    let pg_port = cfg_option_idx_uint(ConfigOption::PgPort, pg_idx) as u16;
+    let mut db = Db::open_with_port(Path::new(&pg_path), "postgres", &os_user(), pg_port)?;
 
     if archive_check {
         check_archive_config(&mut db)?;

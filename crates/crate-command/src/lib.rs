@@ -25,6 +25,7 @@ pub mod block_incr;
 pub mod block_map;
 pub mod check;
 pub mod command;
+pub mod db;
 pub mod expire;
 pub mod info;
 pub mod local;

@@ -193,6 +193,42 @@ fn log_dir(root: &Path) -> PathBuf {
     log
 }
 
+/// The tail of every log file in `log`, so a failed differential says *why* it failed.
+///
+/// The oracle runs with `log-level-console=off`, so its stderr is empty and the useful message is
+/// only in the stanza log. Printing it here is what turns "oracle manifest failed:" into a
+/// diagnosable failure.
+fn log_tail(log: &Path) -> String {
+    let mut out = String::new();
+
+    let entries = match std::fs::read_dir(log) {
+        Ok(entries) => entries,
+        Err(_) => return out,
+    };
+
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("log"))
+        .collect();
+    files.sort();
+
+    for path in files {
+        let data = match std::fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
+        let tail: Vec<&str> = data.lines().rev().take(15).collect();
+        out.push_str(&format!("--- {} (tail) ---\n", path.display()));
+        for line in tail.iter().rev() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
 /// The reference pgBackRest binary, if it is installed.
 fn oracle() -> Option<&'static str> {
     let path = "/root/.hermes/tools/pgbackrest-oracle-65a32af7";
@@ -219,8 +255,9 @@ fn oracle_manifest(repo: &Path, log: &Path, set: &str, extra: &[&str]) -> String
     let output = command.output().expect("run oracle manifest");
     assert!(
         output.status.success(),
-        "oracle manifest failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "oracle manifest failed:\nstderr:\n{}\nstanza log:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        log_tail(log)
     );
 
     String::from_utf8(output.stdout).expect("oracle stdout is utf-8")
@@ -522,6 +559,98 @@ fn annotate_keeps_backup_info_readable_by_the_oracle() {
     );
 }
 
+/// The annotate + oracle-verify pair: after this port's `backup` writes a repository and its
+/// `annotate` rewrites the selected set's `backup.info`, the reference binary's `verify` must
+/// accept the whole repository. A wrong checksum updated for the annotation would surface here as
+/// a checksum error, so this is the write-compatibility proof for the round's second command.
+///
+/// Needs a live cluster (the frozen fixture) and the reference binary, so it is opt-in via
+/// `PGBR_VERIFY_ORACLE=1`.
+#[test]
+fn annotate_then_oracle_verify() {
+    let _guard = config_lock();
+    if std::env::var("PGBR_VERIFY_ORACLE").is_err() {
+        eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the annotate + oracle verify pair");
+        return;
+    }
+    let Some(oracle) = oracle() else {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    };
+
+    let root = temp_root("annotate-verify-oracle");
+    let repo = root.join("repo");
+    let log = log_dir(&root);
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    // A real repository: an empty stanza, then a full backup read from the live cluster.
+    let pg_path = pgdata();
+    let control = pg_control_from_path(&pg_path).expect("read pg_control");
+    stanza_create_repo(
+        STANZA,
+        &control,
+        "repo1",
+        repo.to_str().unwrap(),
+        REPO_FORMAT,
+        0,
+        &RepoCipher::none(),
+    )
+    .expect("stanza-create");
+
+    let conf = log.parent().expect("log parent").join("verify-backup.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\n\n\
+             [test]\npg1-path={pg_path}\npg1-port={}\n",
+            repo.display(),
+            log.display(),
+            pgport(),
+        ),
+    )
+    .expect("write config");
+    cfg_load(&[
+        "pgbackrust".to_string(),
+        format!("--config={}", conf.display()),
+        format!("--stanza={STANZA}"),
+        "--allow-root".to_string(),
+        "backup".to_string(),
+        "--type=full".to_string(),
+        "--no-archive-check".to_string(),
+    ]);
+    cmd_backup().expect("backup");
+
+    let label = std::fs::read_link(repo.join("backup").join(STANZA).join("latest"))
+        .expect("latest symlink")
+        .to_string_lossy()
+        .to_string();
+
+    // Annotate that set, then have the reference binary verify the repository.
+    load_config(
+        &repo,
+        &log,
+        "annotate",
+        &[&format!("--set={label}"), "--annotation=key1=value1"],
+    );
+    cmd_annotate().expect("annotate");
+
+    let output = std::process::Command::new(oracle)
+        .arg("--stanza=test")
+        .arg(format!("--repo1-path={}", repo.display()))
+        .arg(format!("--log-path={}", log.display()))
+        .arg("--log-level-console=off")
+        .arg("--allow-root")
+        .arg("verify")
+        .output()
+        .expect("run oracle verify");
+    assert!(
+        output.status.success(),
+        "oracle verify failed after annotation:\nstderr:\n{}\nstanza log:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        log_tail(&log)
+    );
+}
+
 #[test]
 fn annotate_writes_and_reloads_the_annotation() {
     let _guard = config_lock();
@@ -658,6 +787,20 @@ fn pgdata() -> String {
     std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
 }
 
+/// The port of the fixture cluster, read from the environment the way `pgdata` is and defaulting
+/// to the frozen copy's 55432. Read this rather than hardcoding 5432: the frozen cluster that
+/// `PGBR_PGDATA` points at listens on 55432, so a hardcoded 5432 reaches a *different* cluster and
+/// the differential would test the wrong thing (or abort with a `pg-path`/`pg-port` mismatch).
+fn pgport() -> String {
+    std::env::var("PGBR_PGPORT").unwrap_or_else(|_| {
+        if std::env::var("PGBR_PGDATA").is_ok() {
+            "55432".to_string()
+        } else {
+            "5432".to_string()
+        }
+    })
+}
+
 /// Render our JSON manifest for an encrypted repository.
 fn encrypted_manifest_json(repo: &Path, log: &Path, label: &str, pg_path: &str) -> String {
     let conf = log.parent().expect("log parent").join("encrypted.conf");
@@ -665,9 +808,10 @@ fn encrypted_manifest_json(repo: &Path, log: &Path, label: &str, pg_path: &str) 
         &conf,
         format!(
             "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={CIPHER_PASS}\n\
-             log-path={}\nlog-level-console=off\nlog-level-stderr=off\n\n[test]\npg1-path={pg_path}\n",
+             log-path={}\nlog-level-console=off\nlog-level-stderr=off\n\n[test]\npg1-path={pg_path}\npg1-port={}\n",
             repo.display(),
             log.display(),
+            pgport(),
         ),
     )
     .expect("write config");
@@ -702,8 +846,9 @@ fn oracle_encrypted_manifest(repo: &Path, log: &Path, label: &str) -> String {
         .expect("run oracle manifest");
     assert!(
         output.status.success(),
-        "oracle encrypted manifest failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "oracle encrypted manifest failed:\nstderr:\n{}\nstanza log:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        log_tail(log)
     );
     String::from_utf8(output.stdout).expect("oracle stdout is utf-8")
 }
@@ -726,6 +871,7 @@ fn manifest_encrypted_matches_the_oracle() {
     let root = temp_root("manifest-encrypted-oracle");
     let log = log_dir(&root);
     let pg_path = pgdata();
+    let pg_port = pgport();
     let control = pg_control_from_path(&pg_path).expect("read pg_control");
 
     // ── our encrypted repository ────────────────────────────────────────────────────────────────
@@ -750,7 +896,7 @@ fn manifest_encrypted_matches_the_oracle() {
         &conf,
         format!(
             "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={CIPHER_PASS}\n\
-             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={pg_path}\npg1-port=5432\n",
+             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={pg_path}\npg1-port={pg_port}\n",
             our_repo.display(),
             log.display(),
         ),
@@ -785,7 +931,7 @@ fn manifest_encrypted_matches_the_oracle() {
         &oracle_backup_config,
         format!(
             "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={CIPHER_PASS}\n\
-             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={pg_path}\npg1-port=5432\n",
+             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={pg_path}\npg1-port={pg_port}\n",
             oracle_repo.display(),
             log.display(),
         ),
@@ -817,8 +963,9 @@ fn manifest_encrypted_matches_the_oracle() {
             .expect("run oracle");
         assert!(
             output.status.success(),
-            "oracle command {command:?} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            "oracle command {command:?} failed:\nstderr:\n{}\nstanza log:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            log_tail(&log)
         );
     }
 

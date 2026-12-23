@@ -45,22 +45,36 @@ impl std::fmt::Debug for PgClient {
 }
 
 impl PgClient {
-    /// Connect via Unix socket to the cluster at `pgdata`.
+    /// Connect via Unix socket to the cluster at `pgdata` on the default port (5432).
     ///
-    /// Uses peer auth: the server authenticates by the connecting OS user.
-    /// Sends the startup packet with protocol 3.0, consumes the server's
-    /// AuthenticationOk / ParameterStatus / BackendKeyData / ReadyForQuery sequence.
-    ///
-    /// The socket directory is read from the cluster's `postgresql.conf`
-    /// (`unix_socket_directories`), falling back to `/var/run/postgresql`.
+    /// See [`PgClient::connect_port`] for the connection semantics.
     ///
     /// # Errors
     ///
     /// `DbConnectError` if the socket cannot be opened or the startup packet is rejected, and
     /// `DbQueryError` if the server sends an ErrorResponse.
     pub fn connect(pgdata: &Path, database: &str, user: &str) -> Result<Self> {
+        Self::connect_port(pgdata, database, user, 5432)
+    }
+
+    /// Connect via Unix socket to the cluster at `pgdata` on `port`.
+    ///
+    /// Uses peer auth: the server authenticates by the connecting OS user.
+    /// Sends the startup packet with protocol 3.0, consumes the server's
+    /// AuthenticationOk / ParameterStatus / BackendKeyData / ReadyForQuery sequence.
+    ///
+    /// The socket directory is read from the cluster's `postgresql.conf`
+    /// (`unix_socket_directories`), falling back to `/var/run/postgresql`. The socket file is
+    /// `.s.PGSQL.<port>`, so two clusters sharing one socket directory are distinguished by the
+    /// configured `pg-port`.
+    ///
+    /// # Errors
+    ///
+    /// `DbConnectError` if the socket cannot be opened or the startup packet is rejected, and
+    /// `DbQueryError` if the server sends an ErrorResponse.
+    pub fn connect_port(pgdata: &Path, database: &str, user: &str, port: u16) -> Result<Self> {
         let sock_dir = find_socket_dir(pgdata);
-        let sock_path = sock_dir.join(".s.PGSQL.5432");
+        let sock_path = sock_dir.join(format!(".s.PGSQL.{port}"));
 
         let stream = UnixStream::connect(&sock_path).map_err(|e| {
             Error::throw(

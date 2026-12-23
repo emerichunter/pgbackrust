@@ -56,8 +56,15 @@ pub struct Db {
     pub(crate) standby: bool,
     /// Cached pg_control data, loaded at open and reloaded by `replay_wait()`.
     pub(crate) pg_control: PgControl,
-    /// Data directory path, used to reload `pg_control` from disk.
+    /// Data directory reported by the `data_directory` GUC, compared against the configured
+    /// `pg-path` by `checkDbConfig()`.
     pg_data_path: String,
+    /// `archive_mode` GUC reported by the database (`off`, `on` or `always`).
+    archive_mode: String,
+    /// `archive_command` GUC reported by the database.
+    archive_command: String,
+    /// `checkpoint_timeout` GUC in milliseconds, used by the `start-fast` warning.
+    checkpoint_timeout: u64,
     /// Last time (in seconds since epoch) the cluster was pinged.
     ping_time_last: u64,
 }
@@ -73,40 +80,77 @@ impl std::fmt::Debug for Db {
 }
 
 impl Db {
-    /// Open a session on the cluster at `pgdata`, connecting as `user` to `database`.
+    /// Open a session on the cluster at `pgdata` on the default port (5432), connecting as `user`
+    /// to `database`.
     ///
-    /// Sets `search_path` and `client_encoding` as upstream `dbOpen()` does, then reads
-    /// `server_version_num`, `pg_is_in_recovery()`, and `pg_control` to determine the
-    /// cluster state.
+    /// See [`Db::open_with_port`] for the connection semantics.
     pub fn open(pgdata: &Path, database: &str, user: &str) -> Result<Self> {
-        let mut client = PgClient::connect(pgdata, database, user)?;
+        Self::open_with_port(pgdata, database, user, 5432)
+    }
+
+    /// Open a session on the cluster at `pgdata` on `port`, connecting as `user` to `database`.
+    ///
+    /// Sets `search_path` and `client_encoding` as upstream `dbOpen()` does, then reads the
+    /// `server_version_num`, `data_directory`, `archive_mode`, `archive_command` and
+    /// `checkpoint_timeout` GUCs in one row, `pg_is_in_recovery()`, and `pg_control` to determine
+    /// the cluster state (db.c:260-320).
+    ///
+    /// # Errors
+    ///
+    /// `db-connect` when the socket cannot be opened, `db-query` when the server rejects the
+    /// session or a `pg_settings` row is hidden, and the `pg_control` errors when the control file
+    /// cannot be read.
+    pub fn open_with_port(pgdata: &Path, database: &str, user: &str, port: u16) -> Result<Self> {
+        let mut client = PgClient::connect_port(pgdata, database, user, port)?;
 
         client.simple_query("set search_path = 'pg_catalog'")?;
         client.simple_query("set client_encoding = 'UTF8'")?;
 
-        // Query server_version_num
+        // Query the version, data directory, archive mode, archive command and checkpoint timeout
+        // in one row (db.c:260-275). The five `is null` columns carry the per-column null check
+        // upstream reads from the pack (db.c:277-288); this client maps NULL and empty text to the
+        // same value, so the null-ness has to be requested explicitly or an empty `archive_command`
+        // would be mistaken for a hidden row.
         let result = client.simple_query(
-            "select (select setting from pg_catalog.pg_settings where name = 'server_version_num')::int4",
+            "select (select setting from pg_catalog.pg_settings where name = 'server_version_num')::int4,\
+             (select setting from pg_catalog.pg_settings where name = 'data_directory')::text,\
+             (select setting from pg_catalog.pg_settings where name = 'archive_mode')::text,\
+             (select setting from pg_catalog.pg_settings where name = 'archive_command')::text,\
+             (select setting from pg_catalog.pg_settings where name = 'checkpoint_timeout')::int4,\
+             (select setting from pg_catalog.pg_settings where name = 'server_version_num') is null,\
+             (select setting from pg_catalog.pg_settings where name = 'data_directory') is null,\
+             (select setting from pg_catalog.pg_settings where name = 'archive_mode') is null,\
+             (select setting from pg_catalog.pg_settings where name = 'archive_command') is null,\
+             (select setting from pg_catalog.pg_settings where name = 'checkpoint_timeout') is null",
         )?;
-        let server_version_num: u32 = result
-            .rows
-            .first()
-            .and_then(|row| row.first())
-            .ok_or_else(|| {
-                Error::throw(
-                    error_type("db-query"),
-                    "server_version_num query returned no rows",
-                )
-            })?
-            .parse()
-            .map_err(|error| {
-                Error::throw(
-                    error_type("db-query"),
-                    format!("unable to parse server_version_num: {error}"),
-                )
-            })?;
 
+        let row = result.rows.first().ok_or_else(pg_settings_hidden_error)?;
+
+        // Upstream throws when any column is null, which is the case when the session cannot read
+        // all rows in pg_settings (db.c:277-288).
+        if row.len() < 10 || row[5..10].iter().any(|flag| flag == "t") {
+            return Err(pg_settings_hidden_error());
+        }
+
+        let server_version_num: u32 = row[0].parse().map_err(|error| {
+            Error::throw(
+                error_type("db-query"),
+                format!("unable to parse server_version_num: {error}"),
+            )
+        })?;
+
+        // Strip the minor version off since we do not need it (db.c:293).
         let pg_version = pg_version_from_server_num(server_version_num);
+
+        let pg_data_path = row[1].clone();
+        let archive_mode = row[2].clone();
+        let archive_command = row[3].clone();
+        let checkpoint_timeout: i64 = row[4].parse().map_err(|error| {
+            Error::throw(
+                error_type("db-query"),
+                format!("unable to parse checkpoint_timeout: {error}"),
+            )
+        })?;
 
         // Set application name
         let app_name = format!("pgBackRest [{pg_version}]");
@@ -124,7 +168,8 @@ impl Db {
             .map(|val| val == "t" || val == "true")
             .unwrap_or(false);
 
-        // Read pg_control from disk (the file path is pgdata/global/pg_control)
+        // Read pg_control from the configured data directory (db.c:318 uses storagePgIdx, the
+        // configured pg-path, not the data_directory the server reports).
         let pg_control_path = pgdata.join("global").join("pg_control");
         let pg_control = match fs::read(&pg_control_path) {
             Ok(data) => {
@@ -163,9 +208,54 @@ impl Db {
             backup_open: false,
             standby,
             pg_control,
-            pg_data_path: pgdata.to_string_lossy().to_string(),
+            pg_data_path,
+            archive_mode,
+            archive_command,
+            checkpoint_timeout: (checkpoint_timeout.max(0) as u64) * 1000,
             ping_time_last: 0,
         })
+    }
+
+    /// The cached `pg_control` read from the configured `pg-path` (`dbPgControl()`, db.h:53).
+    #[must_use]
+    pub fn pg_control(&self) -> PgControl {
+        self.pg_control.clone()
+    }
+
+    /// The cluster version the server reports (`dbPgVersion()`, db.h:66).
+    #[must_use]
+    pub const fn pg_version(&self) -> u32 {
+        self.pg_version
+    }
+
+    /// The `data_directory` GUC the server reports (`dbPgDataPath()`, db.h:59).
+    #[must_use]
+    pub fn pg_data_path(&self) -> &str {
+        &self.pg_data_path
+    }
+
+    /// The `archive_mode` GUC the server reports (`dbArchiveMode()`, db.h:47).
+    #[must_use]
+    pub fn archive_mode(&self) -> &str {
+        &self.archive_mode
+    }
+
+    /// The `archive_command` GUC the server reports (`dbArchiveCommand()`, db.h:53).
+    #[must_use]
+    pub fn archive_command(&self) -> &str {
+        &self.archive_command
+    }
+
+    /// The `checkpoint_timeout` GUC in milliseconds (`dbCheckpointTimeout()`, db.h:71).
+    #[must_use]
+    pub const fn checkpoint_timeout(&self) -> u64 {
+        self.checkpoint_timeout
+    }
+
+    /// Is the cluster a standby? (`dbIsStandby()`, db.h:63).
+    #[must_use]
+    pub const fn is_standby(&self) -> bool {
+        self.standby
     }
 
     /// Whether this session currently has an online backup open.
@@ -602,6 +692,18 @@ impl Drop for Db {
             let _ = self.backup_stop();
         }
     }
+}
+
+/// `DbQueryError` when any `pg_settings` row the session needs is hidden.
+///
+/// Parity: the `DbQueryError` in `dbOpen()` (db.c:283-286) for a null column.
+fn pg_settings_hidden_error() -> Error {
+    Error::throw(
+        error_type("db-query"),
+        "unable to select some rows from pg_settings\n\
+         HINT: is the backup running as the postgres user?\n\
+         HINT: is the pg_read_all_settings role assigned for PostgreSQL >= 10?",
+    )
 }
 
 /// Build the backup-start query, matching `dbBackupStartQuery()`.

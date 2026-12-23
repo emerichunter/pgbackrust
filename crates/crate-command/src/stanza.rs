@@ -4,7 +4,9 @@
 //! - `cmdStanzaCreate` — create an empty stanza (`create.c`).
 //! - `cipherSpecGen` — generate a sub passphrase for a new stanza (`common.c`).
 //! - `cipherPassGenerated` — the format-6 "looks generated" passphrase check (`create.c`).
-//! - `pgValidate` — read the cluster identifier from `pg_control` (`common.c`).
+//! - `pgValidate` — validate and return the database information; the online branch discovers the
+//!   primary through `dbGet`, reads its `pg_control`, and checks the configured path/version and
+//!   archive settings (`common.c`).
 //!
 //! This round covers local repositories only. Remote storage is deliberately not implied here:
 //! the path expression is resolved locally exactly as `storageRepoPathExpression()` does for
@@ -13,7 +15,7 @@
 use std::path::Path;
 
 use crate_config::config::{
-    cfg_cipher_spec_main_idx, cfg_option_group_idx_total, cfg_option_group_name,
+    cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_group_idx_total, cfg_option_group_name,
     cfg_option_idx_str, cfg_option_idx_uint, cfg_option_str,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
@@ -32,6 +34,8 @@ use crate_storage::storage::{
     InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
 };
 use crate_types::{EncodingType, decode_to_bin, encode_to_str};
+
+use crate::check::common::{DbConfig, check_db_config};
 
 const ARCHIVE_PATH: &str = "archive";
 const BACKUP_PATH: &str = "backup";
@@ -139,14 +143,45 @@ pub fn cmd_stanza_create() -> Result<()> {
 
 /// Validate and return database information, mirroring `pgValidate()` (common.c:53-80).
 ///
-/// Reads `pg_control` from the configured `pg-path`. The online path (SQL session) is not
-/// ported in this round; our `pg_control_from_path` mirrors the offline path exactly.
+/// When `--online` is set (the default) the primary is discovered through the database helper
+/// (`dbGet(false, true, backup-standby=n)`), its `pg_control` is returned, and the configured
+/// `pg-path`/version and archive settings are checked against the live cluster through
+/// `checkDbConfig()`. When `--no-online` is set the control file is read directly from the
+/// configured `pg-path` with `pgControlFromFile()`, as upstream does.
 ///
 /// # Errors
-/// `file-open`, `version-not-supported`, `checksum`, or `format` — same as `pg_control_from_path`.
+/// `db-connect` when no primary cluster can be reached, `db-mismatch` when the configured
+/// `pg-path`/version do not match the cluster, `archive-disabled`/`feature-not-supported`/
+/// `archive-command-invalid` when the command validates the archive configuration, or the
+/// `file-open`/`version-not-supported`/`checksum`/`format` errors of the offline control-file read.
 pub fn pg_validate() -> Result<PgControl> {
-    let pg_path = cfg_option_str(ConfigOption::PgPath);
-    pg_control_from_path(&pg_path)
+    if cfg_option_bool(ConfigOption::Online) {
+        // Check the primary connection and return the primary database object (common.c:59-69).
+        let db_group = crate::db::db_get(false, true, false)?;
+        let primary = db_group.primary.as_ref().ok_or_else(|| {
+            Error::throw(
+                error_type("db-connect"),
+                "unable to find primary cluster - cannot proceed\n\
+                 HINT: are all available clusters in recovery?",
+            )
+        })?;
+
+        // Get the pgControl information from the pg*-path deemed to be the primary, then check the
+        // user configured path and version against the database (common.c:63-69).
+        let pg_control = primary.pg_control();
+        check_db_config(
+            pg_control.version,
+            db_group.primary_idx,
+            &DbConfig::from_db(primary),
+            false,
+        )?;
+
+        Ok(pg_control)
+    } else {
+        // If the database is not online, assume that pg1 is the primary (common.c:77-79).
+        let pg_path = cfg_option_str(ConfigOption::PgPath);
+        pg_control_from_path(&pg_path)
+    }
 }
 
 /// Generate a sub passphrase for a file at this format, mirroring `cipherSpecGen()`

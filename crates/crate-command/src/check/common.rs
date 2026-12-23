@@ -28,6 +28,7 @@ use crate_error::{Error, Result, error_type};
 use crate_info::info_archive::{InfoArchive, info_archive_load_file};
 use crate_info::info_backup::{InfoBackup, info_backup_load_file};
 use crate_info::info_pg::{InfoPg, pg_version_to_str};
+use crate_postgres::db::Db;
 
 /// The project binary name `archive_command` must contain (`PROJECT_BIN`, build.h).
 pub const PROJECT_BIN: &str = "pgbackrest";
@@ -54,6 +55,23 @@ pub struct DbConfig {
     pub archive_mode: Option<String>,
     /// `dbArchiveCommand()`; `None` when unset.
     pub archive_command: Option<String>,
+}
+
+impl DbConfig {
+    /// Build the context from the upstream `Db` accessors `checkDbConfig()` reads: `dbPgVersion()`,
+    /// `dbPgDataPath()`, `dbArchiveMode()` and `dbArchiveCommand()` (common.c:60-73).
+    ///
+    /// The archive fields are always present for a live session: `dbOpen()` refuses to proceed
+    /// when any of the `pg_settings` rows is null, so a session that exists has read all four.
+    #[must_use]
+    pub fn from_db(db: &Db) -> Self {
+        Self {
+            version: db.pg_version(),
+            data_path: db.pg_data_path().to_string(),
+            archive_mode: Some(db.archive_mode().to_string()),
+            archive_command: Some(db.archive_command().to_string()),
+        }
+    }
 }
 
 /// Validate the `archive_command` setting, mirroring `checkArchiveCommand()` (common.c:21-45).
