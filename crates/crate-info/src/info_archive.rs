@@ -78,18 +78,17 @@ impl InfoArchive {
         info_cipher_spec_map_set(&mut info_obj, Some(&self.cipher_spec_map));
 
         info_save(&info_obj, &mut |save, section_next| {
-            // Write [db] and [db:history] when the engine asks for remaining sections.
-            if section_next.is_none() {
-                for section in [&db_sec, &history_sec] {
-                    if info_save_section(save, &section.name.log_text(), None) {
-                        for (key, value) in &section.entries {
-                            info_save_value(
-                                save,
-                                &section.name.log_text(),
-                                &key.log_text(),
-                                &value.log_text(),
-                            );
-                        }
+            // Write [db] and [db:history] as the engine asks for them: both sort after [cipher],
+            // so they are written when the engine requests the remaining sections.
+            for section in [&db_sec, &history_sec] {
+                if info_save_section(save, &section.name.log_text(), section_next) {
+                    for (key, value) in &section.entries {
+                        info_save_value(
+                            save,
+                            &section.name.log_text(),
+                            &key.log_text(),
+                            &value.log_text(),
+                        );
                     }
                 }
             }

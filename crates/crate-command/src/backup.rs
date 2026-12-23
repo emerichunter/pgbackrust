@@ -22,22 +22,22 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    CfgValue, ConfigSource, cfg_option_bool, cfg_option_group_idx_default, cfg_option_idx_str,
-    cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
-    cfg_option_test, cfg_option_uint64, cfg_option_valid,
+    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool,
+    cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_int,
+    cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id, cfg_option_test,
+    cfg_option_uint64, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type};
 use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{
-    BackupType as InfoBackupType, InfoBackup, InfoBackupData, info_backup_load_file,
-    info_backup_save_to_storage,
+    BackupType as InfoBackupType, InfoBackup, InfoBackupData, info_backup_cipher_spec_add,
+    info_backup_cipher_spec_manifest, info_backup_load_file, info_backup_save_to_storage,
 };
 use crate_info::info_pg::pg_version_to_str;
 use crate_info::manifest::{
     BackupType, Manifest, manifest_build_complete, manifest_build_incr, manifest_build_validate,
-    manifest_load_file, manifest_new_build, manifest_path_pg, manifest_save_to_storage,
-    manifest_validate,
+    manifest_load_file_cipher, manifest_new_build, manifest_path_pg, manifest_validate,
 };
 use crate_io::compress::CompressType;
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
@@ -50,11 +50,13 @@ use crate_types::buffer::Buffer;
 use crate_types::list::SortOrder;
 use crate_types::variant::{var_bool, var_uint_force};
 
+use crate_crypto::cipher_block::{CipherBlock, CipherBlockHeader, CipherMode, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1, hash_one};
-use crate_crypto::spec::CipherSpec;
+use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
+use crate_format::format::REPOSITORY_FORMAT_6;
 use crate_system::time::epoch_to_parts;
 
-use crate::stanza::pg_control_from_path;
+use crate::stanza::{cipher_spec_gen, pg_control_from_path};
 
 const BACKUP_MANIFEST: &str = "backup.manifest";
 const BACKUP_MANIFEST_EXT: &str = "manifest";
@@ -96,6 +98,16 @@ pub fn cmd_backup() -> Result<()> {
     validate_compress_level(compress, compress_level)?;
     let archive_timeout = cfg_option_uint64(ConfigOption::ArchiveTimeout);
 
+    // Repository cipher, `cfgCipherSpecMainIdx()`. Its digest is unset because the format of the
+    // file it opens decides the digest; the info files it encrypts supply their own. An unset
+    // `repo-cipher-type` means no encryption, matching the option's default.
+    let repo_spec = if cfg_option_idx_test(ConfigOption::RepoCipherType, repo_idx) {
+        cfg_cipher_spec_main_idx(repo_idx)
+    } else {
+        CipherSpec::none()
+    };
+    let cipher_type = repo_spec.cipher_type();
+
     if !online {
         return Err(Error::throw(
             error_type("feature-not-supported"),
@@ -116,10 +128,16 @@ pub fn cmd_backup() -> Result<()> {
     };
 
     // Load backup.info before touching the cluster. A missing stanza must produce upstream's
-    // file-missing message, not a panic.
+    // file-missing message, not a panic. The file is encrypted with the repository passphrase when
+    // the repository is encrypted.
     let backup_dir = format!("backup/{stanza}");
     let info_backup_path = format!("{repo_path}/{backup_dir}/{INFO_BACKUP}");
-    let mut info_backup = info_backup_load_file(&info_backup_path, None)?;
+    let info_pass: Option<&[u8]> = if cipher_type == CIPHER_TYPE_NONE {
+        None
+    } else {
+        Some(repo_spec.pass())
+    };
+    let mut info_backup = info_backup_load_file(&info_backup_path, info_pass)?;
     let format = info_backup.format;
 
     let pg_control = pg_control_from_path(&pg_path)?;
@@ -289,18 +307,43 @@ HINT: this may be a symptom of repository corruption!",
 
     manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
 
+    // The manifest stores the passphrase its data files are encrypted with. A new backup always
+    // generates a fresh one; `cipherSpecGen` returns the none spec when the repository is not
+    // encrypted, so this is a no-op then.
+    let file_cipher = cipher_spec_gen(cipher_type, format)?;
+    manifest.cipher_spec_set(Some(&file_cipher));
+
+    // Format >= 6 stores a manifest key for a new backup set in backup.info before the manifest is
+    // encrypted with it, so a crashed backup still has the key the manifest will need. Earlier
+    // formats use the shared key generated at stanza-create.
+    if format >= REPOSITORY_FORMAT_6
+        && backup_type == BackupType::Full
+        && cipher_type != CIPHER_TYPE_NONE
+    {
+        let set_cipher = cipher_spec_gen(cipher_type, format)?;
+        info_backup_cipher_spec_add(&mut info_backup, &label, &set_cipher);
+        info_backup_save_to_storage(&info_backup, &storage, &info_backup_path, &repo_spec)?;
+    }
+
+    // Key the manifest itself is encrypted with: the per-set key at format >= 6, else the shared
+    // key, else none.
+    let manifest_key = info_backup_cipher_spec_manifest(&info_backup, &label)?;
+
     // Create every path in the manifest, as an unbundled full backup does upstream.
     create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
 
     // Copy the tree through the compression filter, recording the raw and repo checksums.
     copy_manifest_files(
-        &storage,
-        &pg_storage,
-        &format!("{backup_dir}/{label}"),
         &mut manifest,
-        compress,
-        compress_level,
-        cfg_option_uint64(ConfigOption::BufferSize) as usize,
+        CopyManifestFiles {
+            storage: &storage,
+            pg_storage: &pg_storage,
+            backup_path: &format!("{backup_dir}/{label}"),
+            compress,
+            compress_level,
+            buffer_size: cfg_option_uint64(ConfigOption::BufferSize) as usize,
+            cipher: &file_cipher,
+        },
     )?;
 
     let stop = db
@@ -308,27 +351,31 @@ HINT: this may be a symptom of repository corruption!",
         .map_err(|message| Error::throw(error_type("db-query"), message))?;
 
     backup_file_put(
-        &storage,
-        &pg_storage,
-        &format!("{backup_dir}/{label}"),
         &mut manifest,
-        "pg_data/backup_label",
-        &stop.backup_label,
-        stop_timestamp(),
-        compress,
-        compress_level,
+        BackupFilePut {
+            storage: &storage,
+            backup_path: &format!("{backup_dir}/{label}"),
+            name: "pg_data/backup_label",
+            content: &stop.backup_label,
+            timestamp: stop_timestamp(),
+            compress,
+            compress_level,
+            cipher: &file_cipher,
+        },
     )?;
     if let Some(tablespace_map) = stop.tablespace_map.as_deref() {
         backup_file_put(
-            &storage,
-            &pg_storage,
-            &format!("{backup_dir}/{label}"),
             &mut manifest,
-            "pg_data/tablespace_map",
-            tablespace_map,
-            stop_timestamp(),
-            compress,
-            compress_level,
+            BackupFilePut {
+                storage: &storage,
+                backup_path: &format!("{backup_dir}/{label}"),
+                name: "pg_data/tablespace_map",
+                content: tablespace_map,
+                timestamp: stop_timestamp(),
+                compress,
+                compress_level,
+                cipher: &file_cipher,
+            },
         )?;
     }
 
@@ -373,23 +420,27 @@ HINT: this may be a symptom of repository corruption!",
         &format!("{backup_dir}/{label}"),
         &backup_dir,
         &label,
+        &manifest_key,
     )?;
 
     append_backup_info(
-        &storage,
         &mut info_backup,
         &manifest,
-        &format!("{backup_dir}/{INFO_BACKUP}"),
-        archive_check,
-        archive_copy,
-        compress,
+        AppendBackupInfo {
+            storage: &storage,
+            info_path: &format!("{backup_dir}/{INFO_BACKUP}"),
+            archive_check,
+            archive_copy,
+            compress,
+            repo_cipher: &repo_spec,
+        },
     )?;
 
     // Saving archive.info refreshes its timestamps so lifecycle rules do not remove it early.
     if let Some(mut info) = archive {
         let path = format!("archive/{stanza}/{INFO_ARCHIVE}");
         info.format_set(info.format);
-        info_archive_save_to_storage(&info, &storage, &path, &CipherSpec::none())?;
+        info_archive_save_to_storage(&info, &storage, &path, &repo_spec)?;
     }
 
     Ok(())
@@ -538,7 +589,10 @@ fn select_prior_backup(
         "{repo_path}/{backup_dir}/{}/backup.manifest",
         prior_label.log_text()
     );
-    let mut manifest = manifest_load_file(&path)?;
+    // The prior manifest is encrypted with the manifest key of its backup set: a per-set key at
+    // format >= 6, the shared key before that, none when the repository is unencrypted.
+    let manifest_key = info_backup_cipher_spec_manifest(info_backup, &prior_label.log_text())?;
+    let mut manifest = manifest_load_file_cipher(&path, &manifest_key)?;
 
     // Older manifests may not carry a reference list; the loaded prior still belongs to its own
     // backup set, so make sure its label is present before it is copied into the new manifest.
@@ -872,6 +926,7 @@ fn copy_file(
     compress: CompressType,
     compress_level: i32,
     buffer_size: usize,
+    cipher: &CipherSpec,
 ) -> Result<CopiedFile> {
     use std::io::Read as _;
 
@@ -888,8 +943,12 @@ fn copy_file(
     write.set_compression(None);
     write.open()?;
 
+    let encrypted = cipher.cipher_type() != CIPHER_TYPE_NONE;
+
     let mut raw_hash = CryptoHash::new(HASH_TYPE_SHA1)?;
-    let mut repo_hash = if compress == CompressType::None {
+    // The repo checksum is over the bytes actually stored, so it is only meaningful once the bytes
+    // differ from the source: compression or encryption both change them.
+    let mut repo_hash = if compress == CompressType::None && !encrypted {
         None
     } else {
         Some(CryptoHash::new(HASH_TYPE_SHA1)?)
@@ -899,11 +958,49 @@ fn copy_file(
     } else {
         Some(compress.compress_filter(compress_level, false)?)
     };
+    // A backup data file is encrypted raw with the Salted__ magic (file.c.inc:374-377): the file
+    // key lives in the manifest, so the file itself carries no header.
+    let mut cipher_block = if encrypted {
+        Some(CipherBlock::new(
+            CipherMode::Encrypt,
+            cipher.pass(),
+            cipher.digest(),
+            CipherBlockHeader::Magic,
+        ))
+    } else {
+        None
+    };
 
     let mut chunk = vec![0u8; buffer_size.max(1)];
     let output_size = 64 * 1024;
     let mut raw_size = 0u64;
     let mut repo_size = 0u64;
+
+    // Feed one slice of stored bytes through the cipher (when configured), then hash and write the
+    // ciphertext. Without a cipher the slice is written as is.
+    macro_rules! emit {
+        ($stored:expr) => {{
+            let stored: &[u8] = $stored;
+            if let Some(cipher_block) = cipher_block.as_mut() {
+                let mut out = Vec::new();
+                cipher_block.process(stored, &mut out)?;
+                if !out.is_empty() {
+                    repo_hash
+                        .as_mut()
+                        .expect("cipher implies a repo hash")
+                        .update(&out);
+                    repo_size += out.len() as u64;
+                    write.write(&out)?;
+                }
+            } else {
+                if let Some(hash) = repo_hash.as_mut() {
+                    hash.update(stored);
+                }
+                repo_size += stored.len() as u64;
+                write.write(stored)?;
+            }
+        }};
+    }
 
     loop {
         let read = input.read(&mut chunk).map_err(|error| {
@@ -929,12 +1026,7 @@ fn copy_file(
             filter.process_in_out(Some(&input_buffer), &mut output);
             loop {
                 if output.used() > 0 {
-                    repo_hash
-                        .as_mut()
-                        .expect("compression implies a repo hash")
-                        .update(output.bytes());
-                    repo_size += output.used() as u64;
-                    write.write(output.bytes())?;
+                    emit!(output.bytes());
                 }
                 if output.used() < output_size {
                     break;
@@ -947,8 +1039,7 @@ fn copy_file(
                 filter.process_in_out(Some(&empty), &mut output);
             }
         } else {
-            repo_size += read as u64;
-            write.write(&chunk[..read])?;
+            emit!(&chunk[..read]);
         }
     }
 
@@ -959,12 +1050,21 @@ fn copy_file(
             if output.used() == 0 {
                 break;
             }
+            emit!(output.bytes());
+        }
+    }
+
+    // Flush the final cipher block, if any.
+    if let Some(cipher_block) = cipher_block.as_mut() {
+        let mut out = Vec::new();
+        cipher_block.finish(&mut out)?;
+        if !out.is_empty() {
             repo_hash
                 .as_mut()
-                .expect("compression implies a repo hash")
-                .update(output.bytes());
-            repo_size += output.used() as u64;
-            write.write(output.bytes())?;
+                .expect("cipher implies a repo hash")
+                .update(&out);
+            repo_size += out.len() as u64;
+            write.write(&out)?;
         }
     }
 
@@ -983,15 +1083,27 @@ fn manifest_source_path(pg_path: &str, name: &PgString) -> String {
     format!("{pg_path}/{relative}")
 }
 
-fn copy_manifest_files(
-    storage: &PosixStorage,
-    pg_storage: &PosixStorage,
-    backup_path: &str,
-    manifest: &mut Manifest,
+/// Inputs for [`copy_manifest_files`] beyond the manifest it updates.
+struct CopyManifestFiles<'a> {
+    storage: &'a PosixStorage,
+    pg_storage: &'a PosixStorage,
+    backup_path: &'a str,
     compress: CompressType,
     compress_level: i32,
     buffer_size: usize,
-) -> Result<()> {
+    cipher: &'a CipherSpec,
+}
+
+fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) -> Result<()> {
+    let CopyManifestFiles {
+        storage,
+        pg_storage,
+        backup_path,
+        compress,
+        compress_level,
+        buffer_size,
+        cipher,
+    } = context;
     let mut missing: Vec<String> = Vec::new();
 
     for idx in 0..manifest.file_total() {
@@ -1035,6 +1147,7 @@ fn copy_manifest_files(
             compress,
             compress_level,
             buffer_size,
+            cipher,
         )?;
 
         let updated = manifest.file(idx as u32);
@@ -1055,18 +1168,30 @@ fn copy_manifest_files(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn backup_file_put(
-    storage: &PosixStorage,
-    _pg_storage: &PosixStorage,
-    backup_path: &str,
-    manifest: &mut Manifest,
-    name: &str,
-    content: &str,
+/// Inputs for [`backup_file_put`] beyond the manifest and the content name.
+struct BackupFilePut<'a> {
+    storage: &'a PosixStorage,
+    backup_path: &'a str,
+    name: &'a str,
+    content: &'a str,
     timestamp: i64,
     compress: CompressType,
     compress_level: i32,
-) -> Result<()> {
+    cipher: &'a CipherSpec,
+}
+
+fn backup_file_put(manifest: &mut Manifest, context: BackupFilePut<'_>) -> Result<()> {
+    let BackupFilePut {
+        storage,
+        backup_path,
+        name,
+        content,
+        timestamp,
+        compress,
+        compress_level,
+        cipher,
+    } = context;
+
     if content.is_empty() {
         return Ok(());
     }
@@ -1074,14 +1199,16 @@ fn backup_file_put(
     let raw = content.as_bytes();
     let raw_checksum = hash_sha1(raw)?;
     let compressed = compress_bytes(raw, compress, compress_level)?;
-    let repo_checksum = if compress == CompressType::None {
-        None
-    } else {
-        Some(hash_sha1(&compressed)?)
-    };
+    let stored = encrypt_stored(&compressed, cipher)?;
+    let repo_checksum =
+        if compress == CompressType::None && cipher.cipher_type() == CIPHER_TYPE_NONE {
+            None
+        } else {
+            Some(hash_sha1(&stored)?)
+        };
 
     let repo_relative = format!("{backup_path}/{name}{}", compress_ext(compress));
-    write_repo_file(storage, &repo_relative, &compressed)?;
+    write_repo_file(storage, &repo_relative, &stored)?;
 
     let base_mode = manifest
         .path_find(&PgString::from_bytes(b"pg_data"))
@@ -1109,12 +1236,28 @@ fn backup_file_put(
         block_incr_map_size: 0,
         size: raw.len() as u64,
         size_original: raw.len() as u64,
-        size_repo: compressed.len() as u64,
+        size_repo: stored.len() as u64,
         timestamp,
     };
     manifest.file_add(&file);
 
     Ok(())
+}
+
+/// Encrypt bytes stored raw with the `Salted__` magic (the backup data and the manifest are not
+/// self-describing; the key lives in the file one level up). A none spec returns the bytes
+/// unchanged.
+fn encrypt_stored(bytes: &[u8], cipher: &CipherSpec) -> Result<Vec<u8>> {
+    if cipher.cipher_type() == CIPHER_TYPE_NONE {
+        return Ok(bytes.to_vec());
+    }
+
+    encrypt_one_shot(
+        cipher.pass(),
+        cipher.digest(),
+        CipherBlockHeader::Magic,
+        bytes,
+    )
 }
 
 fn finish_manifest(
@@ -1123,22 +1266,43 @@ fn finish_manifest(
     backup_path: &str,
     backup_dir: &str,
     label: &str,
+    manifest_key: &CipherSpec,
 ) -> Result<()> {
     manifest_validate(manifest, true)?;
 
+    // Write the manifest copy encrypted with the backup-set key, then publish those exact bytes as
+    // backup.manifest so both files carry the same ciphertext (upstream copies the copy to the
+    // manifest in `backupComplete()`).
+    let manifest_copy = format!("{backup_path}/{BACKUP_MANIFEST}.copy");
     let manifest_name = format!("{backup_path}/{BACKUP_MANIFEST}");
-    manifest_save_to_storage(manifest, storage, &manifest_name)?;
-    manifest_save_to_storage(manifest, storage, &format!("{manifest_name}.copy"))?;
+    crate_info::manifest::manifest_save_to_storage_cipher(
+        manifest,
+        storage,
+        &manifest_copy,
+        manifest_key,
+    )?;
+    let stored = std::fs::read(storage_abs(storage, &manifest_copy)).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-read"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to read file '{manifest_copy}'"),
+        )
+    })?;
+    write_repo_file(storage, &manifest_name, &stored)?;
 
     // History keeps a gzip-compressed copy at level 9 for compatibility with upstream's
-    // expire/history readers regardless of the backup compression type.
+    // expire/history readers regardless of the backup compression type. It is written without the
+    // backup's file passphrase so the history manifest outlives the backup with no key material in
+    // it (upstream 7320d787e91e).
+    manifest.cipher_spec_set(None);
     let bytes = crate_info::manifest::manifest_save(manifest);
+    let compressed = compress_bytes(bytes.bytes(), CompressType::Gz, 9)?;
+    let history_stored = encrypt_stored(&compressed, manifest_key)?;
     let year = label.get(0..4).unwrap_or("0000");
     let history_name = format!(
         "{backup_dir}/backup.history/{year}/{label}.{BACKUP_MANIFEST_EXT}{COMPRESS_EXT_GZ}"
     );
-    let compressed = compress_bytes(bytes.bytes(), CompressType::Gz, 9)?;
-    write_repo_file(storage, &history_name, &compressed)?;
+    write_repo_file(storage, &history_name, &history_stored)?;
 
     // latest is informational; upstream removes any existing entry first.
     let latest = format!("{backup_dir}/latest");
@@ -1163,15 +1327,29 @@ fn storage_abs(storage: &PosixStorage, path: &str) -> String {
     }
 }
 
-fn append_backup_info(
-    storage: &PosixStorage,
-    info_backup: &mut InfoBackup,
-    manifest: &Manifest,
-    info_path: &str,
+/// Inputs for [`append_backup_info`] beyond the info object and the completed manifest.
+struct AppendBackupInfo<'a> {
+    storage: &'a PosixStorage,
+    info_path: &'a str,
     archive_check: bool,
     archive_copy: bool,
     compress: CompressType,
+    repo_cipher: &'a CipherSpec,
+}
+
+fn append_backup_info(
+    info_backup: &mut InfoBackup,
+    manifest: &Manifest,
+    context: AppendBackupInfo<'_>,
 ) -> Result<()> {
+    let AppendBackupInfo {
+        storage,
+        info_path,
+        archive_check,
+        archive_copy,
+        compress,
+        repo_cipher,
+    } = context;
     let mut size = 0u64;
     let mut size_delta = 0u64;
     let mut repo_size = 0u64;
@@ -1286,7 +1464,7 @@ fn append_backup_info(
 
     info_backup.data_add(&entry);
     info_backup.format_set(manifest.format);
-    info_backup_save_to_storage(info_backup, storage, info_path, &CipherSpec::none())
+    info_backup_save_to_storage(info_backup, storage, info_path, repo_cipher)
 }
 
 // ── WAL archive checking ────────────────────────────────────────────────

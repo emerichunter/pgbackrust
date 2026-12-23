@@ -467,7 +467,7 @@ impl InfoSave {
             last.compare(&String::from_bytes(section.as_bytes())) < 0
         });
         let before_next = section_next.is_none_or(|next| {
-            String::from_bytes(section.as_bytes()).compare(&String::from_bytes(next.as_bytes())) > 0
+            String::from_bytes(next.as_bytes()).compare(&String::from_bytes(section.as_bytes())) > 0
         });
 
         after_last && before_next
@@ -572,6 +572,98 @@ pub fn info_save_value(info_save_data: &mut InfoSave, section: &str, key: &str, 
     info_save_data.save_value(section, key, json_value);
 }
 
+/// Render the `[cipher]` section entries for a non-empty cipher map, mirroring the cipher block of
+/// `infoSave()` (info.c:455-520).
+///
+/// The returned list always starts with `cipher-pass` and, when the map has a current id, ends with
+/// `cipher-pass-current`. The rendering is shared by every info-like file that carries a `[cipher]`
+/// section (info files and backup manifests) so the bytes cannot drift between them.
+///
+/// # Panics
+/// When a key has no digest (a format-6 file cannot store a key no reader can derive), when the map
+/// is empty, or when a pre-format-6 file stores more than one key.
+#[must_use]
+pub fn info_cipher_section_entries(
+    format: u32,
+    cipher_spec_map: &CipherSpecMap,
+) -> Vec<(String, String)> {
+    assert!(
+        cipher_spec_map_size(cipher_spec_map) != 0,
+        "the cipher section is only written for a non-empty map"
+    );
+
+    let cipher_pass_json: std::string::String =
+        if format >= crate_format::format::REPOSITORY_FORMAT_6 {
+            // Format >= 6 stores every key by id along with the digest it derives with.
+            let mut json = JsonWrite::new();
+            json.object_begin();
+
+            for key_idx in 0..cipher_spec_map_size(cipher_spec_map) {
+                let item = cipher_spec_map.get_idx(key_idx);
+
+                // A key must have a digest to store. Release builds check this too (info.c:475).
+                assert!(
+                    item.cipher_spec.digest() != 0,
+                    "cipher key must have a digest from format 6"
+                );
+
+                json.key_z(item.id.as_bytes()).object_begin();
+                json.key_z(INFO_KEY_CIPHER_DIGEST)
+                    .write_str(Some(&digest_name(item.cipher_spec.digest())));
+
+                // A key that derives with SHA-1 is from format 5 and is stored as its text.
+                // Format 6 keys are stored as base64 and decoded to the bytes they derive with
+                // (info.c:486-489, upstream 528a84366a15).
+                let key_value = if item.cipher_spec.digest() == HASH_TYPE_SHA1 {
+                    item.cipher_spec.pass().to_vec()
+                } else {
+                    crate_types::encode_to_str(EncodingType::Base64, item.cipher_spec.pass())
+                        .bytes()
+                        .to_vec()
+                };
+                json.key_z(INFO_KEY_CIPHER_KEY).write_z(Some(&key_value));
+
+                // Time the key was added, when recorded (upstream 545c05e2e651).
+                if item.time != 0 {
+                    json.key_z(INFO_KEY_CIPHER_TIME).write_int64(item.time);
+                }
+
+                json.object_end();
+            }
+
+            json.object_end();
+            json.result().log_text()
+        } else {
+            // Else store only the key.
+            assert!(
+                cipher_spec_map_size(cipher_spec_map) == 1,
+                "only one cipher key can be stored before format 6"
+            );
+            let item = cipher_spec_map.get_idx(0);
+            assert!(
+                item.cipher_spec.digest() == HASH_TYPE_SHA1,
+                "cipher key must derive with sha1 before format 6"
+            );
+
+            json_from_var(Some(&var_new_str_z(item.cipher_spec.pass()))).log_text()
+        };
+
+    let mut entries = vec![(
+        String::from_bytes(INFO_KEY_CIPHER_PASS),
+        String::from_bytes(cipher_pass_json.as_bytes()),
+    )];
+
+    // Record the current key id, which only exists at format >= 6.
+    if let Some(current) = cipher_spec_map_id_current(cipher_spec_map) {
+        entries.push((
+            String::from_bytes(INFO_KEY_CIPHER_PASS_CURRENT),
+            json_from_var(Some(&var_new_str_z(current.as_bytes()))),
+        ));
+    }
+
+    entries
+}
+
 /// Save the info object, mirroring `infoSave()` (info.c:419-536).
 ///
 /// `callback` is invoked three times with `section_next` set to `"backrest"`, `"cipher"` and `None`
@@ -605,76 +697,12 @@ pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&st
     if cipher_spec_map_size(cipher_spec_map) != 0 {
         callback(&mut info_save_data, Some("cipher"));
 
-        let cipher_pass_json: std::string::String =
-            if info.format >= crate_format::format::REPOSITORY_FORMAT_6 {
-                // Format >= 6 stores every key by id along with the digest it derives with.
-                let mut json = JsonWrite::new();
-                json.object_begin();
-
-                for key_idx in 0..cipher_spec_map_size(cipher_spec_map) {
-                    let item = cipher_spec_map.get_idx(key_idx);
-
-                    // A key must have a digest to store. Release builds check this too (info.c:475).
-                    assert!(
-                        item.cipher_spec.digest() != 0,
-                        "cipher key must have a digest from format 6"
-                    );
-
-                    json.key_z(item.id.as_bytes()).object_begin();
-                    json.key_z(INFO_KEY_CIPHER_DIGEST)
-                        .write_str(Some(&digest_name(item.cipher_spec.digest())));
-
-                    // A key that derives with SHA-1 is from format 5 and is stored as its text.
-                    // Format 6 keys are stored as base64 and decoded to the bytes they derive with
-                    // (info.c:486-489, upstream 528a84366a15).
-                    let key_value = if item.cipher_spec.digest() == HASH_TYPE_SHA1 {
-                        item.cipher_spec.pass().to_vec()
-                    } else {
-                        crate_types::encode_to_str(EncodingType::Base64, item.cipher_spec.pass())
-                            .bytes()
-                            .to_vec()
-                    };
-                    json.key_z(INFO_KEY_CIPHER_KEY).write_z(Some(&key_value));
-
-                    // Time the key was added, when recorded (upstream 545c05e2e651).
-                    if item.time != 0 {
-                        json.key_z(INFO_KEY_CIPHER_TIME).write_int64(item.time);
-                    }
-
-                    json.object_end();
-                }
-
-                json.object_end();
-                json.result().log_text()
-            } else {
-                // Else store only the key.
-                assert!(
-                    cipher_spec_map_size(cipher_spec_map) == 1,
-                    "only one cipher key can be stored before format 6"
-                );
-                let cipher_spec = info_cipher_spec(info).expect("cipher key must be present");
-                assert!(
-                    cipher_spec.digest() == HASH_TYPE_SHA1,
-                    "cipher key must derive with sha1 before format 6"
-                );
-
-                json_from_var(Some(&var_new_str_z(cipher_spec.pass()))).log_text()
-            };
-
-        info_save_value(
-            &mut info_save_data,
-            "cipher",
-            "cipher-pass",
-            &cipher_pass_json,
-        );
-
-        // Record the current key id, which only exists at format >= 6.
-        if let Some(current) = cipher_spec_map_id_current(cipher_spec_map) {
+        for (key, value) in info_cipher_section_entries(info.format, cipher_spec_map) {
             info_save_value(
                 &mut info_save_data,
                 "cipher",
-                "cipher-pass-current",
-                &json_from_var(Some(&var_new_str_z(current.as_bytes()))).log_text(),
+                &key.log_text(),
+                &value.log_text(),
             );
         }
     }

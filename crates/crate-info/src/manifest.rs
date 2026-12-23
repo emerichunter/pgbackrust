@@ -24,7 +24,9 @@
     clippy::too_many_arguments
 )]
 
+use crate_crypto::cipher_block::{CipherBlockHeader, decrypt_one_shot, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
+use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_format::format::PROJECT_VERSION;
 use crate_storage::posix::PosixStorage;
@@ -344,6 +346,11 @@ pub struct Manifest {
     pub file_mode_default: u32,
     pub file_user_default: Option<String>,
     pub file_group_default: Option<String>,
+    /// Cipher keys for the files this manifest describes, i.e. the backup data. Empty when the
+    /// backup is unencrypted. Mirrors the `Info.cipherSpecMap` of the manifest's info object
+    /// (`infoCipherSpec`, info.c): the data files are encrypted with the key stored under the
+    /// default id (`"0"`).
+    pub cipher_spec_map: crate_format::cipher_spec_map::CipherSpecMap,
 }
 
 // ── new ────────────────────────────────────────────────────────────────────
@@ -394,6 +401,7 @@ impl Manifest {
             file_mode_default: 0o600,
             file_user_default: None,
             file_group_default: None,
+            cipher_spec_map: crate_format::cipher_spec_map::cipher_spec_map_new(),
         }
     }
 
@@ -404,6 +412,58 @@ impl Manifest {
         // this in manifestBackupLabelSet() so every manifest carries the complete backup set.
         self.reference_list.add(label);
     }
+
+    /// Cipher spec for the files this manifest describes (the backup data), or the none spec when
+    /// the backup is unencrypted. Mirrors `manifestCipherSpec()` (manifest.h:246-251), which reads
+    /// the default key from the manifest's info object.
+    ///
+    /// # Errors
+    /// `CryptoError` when the map has keys but none under the default id.
+    pub fn cipher_spec(&self) -> Result<CipherSpec> {
+        crate_info_map_default(&self.cipher_spec_map)
+    }
+
+    /// Set the passphrase the files this manifest describes are encrypted with. `None` clears it,
+    /// which is what the history and restored manifest copies do so they outlive the backup without
+    /// carrying its key. Mirrors `manifestCipherSpecSet()` (manifest.h:253-256, `infoCipherSpecSet`,
+    /// info.c:686-717).
+    pub fn cipher_spec_set(&mut self, cipher_spec: Option<&CipherSpec>) {
+        use crate_format::cipher_spec_map::{
+            CIPHER_SPEC_MAP_ID_DEFAULT, cipher_spec_map_add, cipher_spec_map_new,
+        };
+
+        match cipher_spec {
+            Some(spec) if spec.cipher_type() != crate_crypto::spec::CIPHER_TYPE_NONE => {
+                assert!(
+                    spec.digest() != 0,
+                    "assertion 'cipherSpecDigest(cipherSpec) != 0' failed"
+                );
+
+                let mut map = cipher_spec_map_new();
+                cipher_spec_map_add(&mut map, CIPHER_SPEC_MAP_ID_DEFAULT, spec);
+                self.cipher_spec_map = map;
+            }
+            _ => {
+                self.cipher_spec_map = cipher_spec_map_new();
+            }
+        }
+    }
+}
+
+/// Default key of a manifest cipher map, or the none spec when the map is empty. Mirrors
+/// `infoCipherSpec()` (info.c:557-570) for the manifest's info object.
+fn crate_info_map_default(
+    map: &crate_format::cipher_spec_map::CipherSpecMap,
+) -> Result<CipherSpec> {
+    if map.is_empty() {
+        return Ok(CipherSpec::none());
+    }
+
+    Ok(crate_format::cipher_spec_map::cipher_spec_map_get(
+        map,
+        crate_format::cipher_spec_map::CIPHER_SPEC_MAP_ID_DEFAULT,
+    )?
+    .clone())
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -890,6 +950,30 @@ pub fn manifest_save(manifest: &Manifest) -> String {
         });
     }
 
+    // The `[cipher]` section holds the passphrase the backup data was encrypted with. It is
+    // written by the info engine between the sections that sort before it (`[backup*]`) and those
+    // that sort after (`[db]`, `[metadata]`, `[target:*]`), so it is inserted at the same position
+    // `infoSave()` would write it — keeping the byte order (and checksum) identical to upstream.
+    if !manifest.cipher_spec_map.is_empty() {
+        let entries =
+            super::info::info_cipher_section_entries(manifest.format, &manifest.cipher_spec_map);
+        let position = sections
+            .iter()
+            .position(|sec| {
+                sec.name
+                    .compare(&String::from_bytes(super::info::INFO_SECTION_CIPHER))
+                    > 0
+            })
+            .unwrap_or(sections.len());
+        sections.insert(
+            position,
+            InfoSection {
+                name: String::from_bytes(super::info::INFO_SECTION_CIPHER),
+                entries,
+            },
+        );
+    }
+
     build_info_bytes(&sections, manifest.format, &manifest.data.backrest_version)
 }
 
@@ -1069,6 +1153,42 @@ pub fn manifest_save_to_storage(
     w.set_compression(None);
     w.open()?;
     w.write(bytes.bytes())?;
+    w.close()?;
+    Ok(())
+}
+
+/// Write a manifest encrypted with `cipher_spec`, wrapping [`manifest_save_to_storage`].
+///
+/// A manifest is encrypted with the raw block cipher (the `Salted__` magic) rather than the
+/// repository format header: the format is already known from `backup.info`, so the file only needs
+/// the salt and digest the spec supplies. Mirrors `backupManifestSaveCopy()`
+/// (`complete.c.inc:6-33`), which adds `cipherBlockFilterGroupAdd(cipherBlockHeaderMagic)`.
+///
+/// # Errors
+/// Propagates any storage open/write/close error or a crypto error from the cipher.
+pub fn manifest_save_to_storage_cipher(
+    manifest: &Manifest,
+    storage: &PosixStorage,
+    name: &str,
+    cipher_spec: &CipherSpec,
+) -> Result<()> {
+    let bytes = manifest_save(manifest);
+    let stored = if cipher_spec.cipher_type() == CIPHER_TYPE_NONE {
+        bytes.bytes().to_vec()
+    } else {
+        encrypt_one_shot(
+            cipher_spec.pass(),
+            cipher_spec.digest(),
+            CipherBlockHeader::Magic,
+            bytes.bytes(),
+        )?
+    };
+
+    let opts = write_options_default();
+    let mut w = storage.new_write(name, &opts);
+    w.set_compression(None);
+    w.open()?;
+    w.write(&stored)?;
     w.close()?;
     Ok(())
 }
@@ -1278,6 +1398,14 @@ pub fn manifest_load(bytes: &[u8]) -> Result<Manifest> {
     if let Some(v) = metadata_annotation {
         manifest.data.annotation = Some(var_dup(&v));
     }
+
+    // The `[cipher]` section names the passphrase the backup data files were encrypted with. A
+    // manifest with no cipher section describes an unencrypted backup, so the map stays empty.
+    manifest.cipher_spec_map = super::info::info_cipher_spec_map_from_sections(
+        &sections,
+        format,
+        crate_crypto::spec::CIPHER_TYPE_AES_256_CBC,
+    )?;
 
     Ok(manifest)
 }
@@ -1972,6 +2100,59 @@ HINT: backup.manifest cannot be opened and is required to perform a restore.",
     );
 
     Err(Error::throw(error_type("file-missing"), msg))
+}
+
+/// Load a backup manifest encrypted with `cipher_spec`, trying `file_name` then `.copy`.
+///
+/// Mirrors `manifestLoadFile()` (`serialize.c.inc:1010-1090`): a manifest has no header of its own,
+/// so it is decrypted raw with the spec the caller resolved from `backup.info` and the digest that
+/// spec supplies.
+///
+/// # Errors
+/// A crypto error when the passphrase is wrong, or the same aggregated load error
+/// [`manifest_load_file`] returns when neither file loads.
+pub fn manifest_load_file_cipher(file_name: &str, cipher_spec: &CipherSpec) -> Result<Manifest> {
+    let paths = [file_name.to_string(), format!("{}.copy", file_name)];
+    let mut last_err: Option<Error> = None;
+
+    for path in &paths {
+        let Ok(stored) = std::fs::read(path) else {
+            last_err = Some(Error::throw(
+                error_type("file-open"),
+                format!("unable to open file '{path}' for read"),
+            ));
+            continue;
+        };
+
+        let bytes = if cipher_spec.cipher_type() == CIPHER_TYPE_NONE {
+            stored
+        } else {
+            match decrypt_one_shot(cipher_spec.pass(), cipher_spec.digest(), &stored) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    last_err = Some(error);
+                    continue;
+                }
+            }
+        };
+
+        match manifest_new_load(&bytes) {
+            Ok(manifest) => return Ok(manifest),
+            Err(error) => last_err = Some(error),
+        }
+    }
+
+    let detail = last_err
+        .map(|error| error.message().to_string())
+        .unwrap_or_else(|| "unable to load backup manifest file".to_string());
+
+    Err(Error::throw(
+        error_type("file-missing"),
+        format!(
+            "unable to load backup manifest file '{file_name}' or '{file_name}.copy':\n{detail}\n\
+HINT: backup.manifest cannot be opened and is required to perform a restore."
+        ),
+    ))
 }
 
 /// Validate timestamps in the manifest before a backup. Sets copy start time and compress type.

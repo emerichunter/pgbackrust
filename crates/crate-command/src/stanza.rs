@@ -516,15 +516,20 @@ pub fn stanza_create_repo(
         info_archive_save_to_storage(&archive, &storage, &archive_file, &repo_spec)?;
 
         // If the repo is encrypted, generate a cipher passphrase for encrypting subsequent
-        // manifests (create.c:99-106).
-        let cipher_spec_manifest = cipher_spec_gen(cipher_type, format)?;
+        // manifests (create.c:99-106). Format >= 6 adds a key for each backup set when the full
+        // backup is created, so no shared key is generated here (upstream 00fa22131a3e).
+        let cipher_spec_manifest = if format < REPOSITORY_FORMAT_6 {
+            Some(cipher_spec_gen(cipher_type, format)?)
+        } else {
+            None
+        };
 
         let backup = InfoBackup::new(
             pg_control.version,
             pg_control.system_id,
             pg_control.catalog_version,
             format,
-            Some(&cipher_spec_manifest),
+            cipher_spec_manifest.as_ref(),
         );
         info_backup_save_to_storage(&backup, &storage, &backup_file, &repo_spec)?;
 

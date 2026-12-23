@@ -82,11 +82,13 @@ use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decr
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_instance_of, error_type};
-use crate_info::info::info_cipher_spec_from_map;
-use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_cipher_spec_from_sections};
+use crate_info::info_backup::{
+    InfoBackup, info_backup_cipher_spec_manifest, info_backup_load_file,
+    info_cipher_spec_from_sections,
+};
 use crate_info::manifest::{
     Manifest, ManifestFile, ManifestLink, ManifestTarget, ManifestTargetType, manifest_load,
-    manifest_path_pg, manifest_target_path, manifest_validate,
+    manifest_path_pg, manifest_save, manifest_target_path, manifest_validate,
 };
 use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
@@ -908,10 +910,11 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
             }
         }
 
-        // The info file is opened with the repository cipher pass, but dependent files use the
-        // generated sub-passphrase recorded in `[cipher]` (or the repository pass when unencrypted).
-        let manifest_cipher =
-            info_cipher_spec_from_map(&info.cipher_spec_map).unwrap_or_else(|| cipher.clone());
+        // The info file is opened with the repository cipher pass. The manifest itself is opened
+        // with the manifest key for this backup set: a per-set key at format >= 6 (stored in
+        // backup.info under the full backup label) or the shared key before that. The files inside
+        // the backup use the sub-passphrase recorded in the manifest's own `[cipher]` section.
+        let manifest_cipher = info_backup_cipher_spec_manifest(&info, &label)?;
         selected = Some((repo_idx, repo_path, manifest_cipher, label));
         break;
     }
@@ -1164,6 +1167,10 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
 
     create_manifest_paths(manifest, pg_path)?;
 
+    // Save a restart copy without the file passphrase so a delta restore can rebuild the file list
+    // even if `PG_VERSION` is missing; it is removed once the restore completes (restore.c:185,235).
+    save_restart_manifest(manifest, pg_path)?;
+
     let size_total: u64 = (0..manifest.file_total())
         .map(|idx| manifest.file(idx as u32).size)
         .sum();
@@ -1242,6 +1249,9 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             manifest.file_total()
         ),
     );
+
+    // Remove the restart manifest now that the restore is complete (restore.c:234-235).
+    let _ = std::fs::remove_file(format!("{pg_path}/{BACKUP_MANIFEST_FILE}"));
 
     Ok(())
 }
@@ -1333,6 +1343,30 @@ fn load_manifest(
 HINT: backup.manifest cannot be opened and is required to perform a restore."
         ),
     ))
+}
+
+/// Save a restart copy of the manifest into the data directory without the passphrase for the files
+/// in the backup, mirroring `restore.c:185-187` and the fix in upstream `7320d787e91e`.
+///
+/// A delta restore reads this copy to rebuild the file list when `PG_VERSION` is missing, but the
+/// copy outlives the backup, so it must not carry the passphrase that decrypts the backup data. The
+/// caller keeps the file passphrase in a separate object ([`load_manifest`] returns it) because this
+/// clears the manifest's own spec.
+///
+/// # Errors
+/// `file-write` when the destination cannot be written.
+pub fn save_restart_manifest(manifest: &mut Manifest, pg_path: &str) -> Result<()> {
+    manifest.cipher_spec_set(None);
+
+    let bytes = manifest_save(manifest);
+    let path = format!("{pg_path}/{BACKUP_MANIFEST_FILE}");
+    std::fs::write(&path, bytes.bytes()).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-write"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to write file '{path}'"),
+        )
+    })
 }
 
 /// Validate the restore destination, `restorePathValidate()` (`validate.c.inc`).

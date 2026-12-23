@@ -10,7 +10,10 @@
 
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
 use crate_error::{Error, Result, error_type};
-use crate_format::cipher_spec_map::{CipherSpecMap, cipher_spec_map_new};
+use crate_format::cipher_spec_map::{
+    CIPHER_SPEC_MAP_ID_DEFAULT, CipherSpecMap, cipher_spec_map_find, cipher_spec_map_get,
+    cipher_spec_map_new,
+};
 use crate_types::String;
 use crate_types::json::{JsonRead, JsonWrite};
 use crate_types::key_value::KeyValue;
@@ -243,17 +246,15 @@ impl InfoBackup {
         super::info::info_cipher_spec_map_set(&mut info_obj, Some(cipher_spec_map));
 
         super::info::info_save(&info_obj, &mut |save, section_next| {
-            if section_next.is_none() {
-                for sec in &sections {
-                    if super::info::info_save_section(save, &sec.name.log_text(), None) {
-                        for (key, value) in &sec.entries {
-                            super::info::info_save_value(
-                                save,
-                                &sec.name.log_text(),
-                                &key.log_text(),
-                                &value.log_text(),
-                            );
-                        }
+            for sec in &sections {
+                if super::info::info_save_section(save, &sec.name.log_text(), section_next) {
+                    for (key, value) in &sec.entries {
+                        super::info::info_save_value(
+                            save,
+                            &sec.name.log_text(),
+                            &key.log_text(),
+                            &value.log_text(),
+                        );
                     }
                 }
             }
@@ -689,6 +690,85 @@ pub fn info_backup_pg_set(
 /// Set the format. C equivalent: infoBackupFormatSet
 pub fn info_backup_format_set(info_backup: &mut InfoBackup, format: u32) {
     info_backup.format = format;
+    info_backup.updated = true;
+}
+
+/// Length of a backup label date/time part, `YYYYMMDD-HHMMSS` (`common.h:23`).
+pub const DATE_TIME_LEN: usize = 8 + 1 + 6;
+
+/// Cipher spec for the manifest of a backup. Mirrors `infoBackupCipherSpecManifest()`
+/// (infoBackup.c:412-447, upstream 00fa22131a3e).
+///
+/// A backup set created at format >= 6 has a manifest key of its own, stored under the label of its
+/// full backup (the first [`DATE_TIME_LEN`] + 1 bytes of any label in the set). Earlier backup sets
+/// share the key with no id. Errors when there are keys but neither a key for this set nor a shared
+/// key, so a missing key is never silently replaced by an incorrect one.
+///
+/// # Errors
+/// `CryptoError` `unable to find key for backup set '<label>'` when the map has keys, none for this
+/// set, and no default key.
+pub fn info_backup_cipher_spec_manifest(
+    info_backup: &InfoBackup,
+    backup_label: &str,
+) -> Result<CipherSpec> {
+    let map = &info_backup.cipher_spec_map;
+
+    // Key of the backup set by the label of the full backup (the first DATE_TIME_LEN + 1 bytes).
+    let set_id: &str = backup_label
+        .get(..DATE_TIME_LEN + 1)
+        .unwrap_or(backup_label);
+
+    if let Some(cipher_spec) = cipher_spec_map_find(map, set_id) {
+        return Ok(cipher_spec.clone());
+    }
+
+    // Error when there are keys but no shared key.
+    if !map.is_empty() && cipher_spec_map_find(map, CIPHER_SPEC_MAP_ID_DEFAULT).is_none() {
+        return Err(Error::throw(
+            error_type("crypto"),
+            format!("unable to find key for backup set '{backup_label}'"),
+        ));
+    }
+
+    // Else the shared key, which is the default key or none when there are no keys.
+    if map.is_empty() {
+        return Ok(CipherSpec::none());
+    }
+
+    Ok(cipher_spec_map_get(map, CIPHER_SPEC_MAP_ID_DEFAULT)?.clone())
+}
+
+/// Add the key of a new backup set by the label of its full backup. Mirrors
+/// `infoBackupCipherSpecAdd()` (infoBackup.c:449-473, upstream 00fa22131a3e). The key is added
+/// under the full backup label and becomes the current key.
+///
+/// # Panics
+/// When the format is below 6 (only format >= 6 stores a key per backup set), when the label is not
+/// exactly a full backup label, or when a key for the label already exists.
+pub fn info_backup_cipher_spec_add(
+    info_backup: &mut InfoBackup,
+    backup_label: &str,
+    cipher_spec: &CipherSpec,
+) {
+    assert!(
+        info_backup.format >= crate_format::format::REPOSITORY_FORMAT_6,
+        "assertion 'infoBackupFormat(this) >= REPOSITORY_FORMAT_6' failed"
+    );
+    assert!(
+        backup_label.len() == DATE_TIME_LEN + 1,
+        "assertion 'strSize(backupLabel) == DATE_TIME_LEN + 1' failed"
+    );
+    assert!(
+        cipher_spec.cipher_type() != crate_crypto::spec::CIPHER_TYPE_NONE
+            && cipher_spec.digest() != 0,
+        "assertion 'cipherSpec != NULL' failed"
+    );
+
+    crate_format::cipher_spec_map::cipher_spec_map_add(
+        &mut info_backup.cipher_spec_map,
+        backup_label,
+        cipher_spec,
+    );
     info_backup.updated = true;
 }
 
