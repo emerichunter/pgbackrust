@@ -18,15 +18,16 @@
 //!
 //! # Dependencies
 //!
-//! `crate-error` and `crate-types` only. No external crates (AGENTS.md R8).
+//! `crate-error` and `crate-types`, plus `ssh2` for the [`sftp`] driver (AGENTS.md R8 approved
+//! exception: it is the Rust binding for the same libssh2 upstream links — see [`sftp`]).
 //!
 //! # Design
 //!
 //! The [`Storage`] trait defines the interface every storage driver must implement.
 //! The [`PosixStorage`] struct in [`posix`] is the local-filesystem backend over `std::fs`.
 //! Helpers in [`helper`] provide convenience constructors matching `helper.c`.
-//! The [`sftp`] driver speaks the SFTP v3 protocol over the system `ssh` subprocess (libssh2 is a
-//! C library and is not a dependency); see [`sftp`] for the transport design and deviations.
+//! The [`sftp`] driver is a libssh2 client through the `ssh2` crate, exactly as
+//! `src/storage/sftp/storage.c` is; see [`sftp`] for the transport design and limitations.
 //!
 //! # Known gaps vs upstream
 //!

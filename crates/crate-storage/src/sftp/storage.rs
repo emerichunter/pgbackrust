@@ -10,7 +10,7 @@
 //! Those fallbacks are reproduced here: `sync_dir` is a no-op, and `symlink`/`hardlink`/`chmod`
 //! raise the same "not supported" class of error as upstream's generic layer.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::storage::{
     FileType, InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageInfo, WriteOptions,
@@ -18,9 +18,12 @@ use crate::storage::{
 };
 use crate_error::{Error, error_type};
 
-use super::protocol;
 use super::read::storage_read_sftp_new;
-use super::session::{HostKeyCheckType, HostKeyHashType, SftpParam, SftpSession};
+use super::session::{
+    self, FX_FAILURE, FX_FILE_ALREADY_EXISTS, FX_NO_SUCH_FILE, FX_PERMISSION_DENIED,
+    HostKeyCheckType, HostKeyHashType, LIBSSH2_ERROR_EAGAIN, LIBSSH2_ERROR_TIMEOUT, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG, S_IRWX_MASK, SftpParam, SftpSession,
+};
 use super::write::{SftpWrite, SftpWriteParam, parent_path, storage_write_sftp_new};
 
 /// Parameters for [`storage_sftp_new`], grouping upstream's positional arguments and the
@@ -41,17 +44,15 @@ pub struct SftpNewParam {
     pub key_priv: String,
     /// Host key hash type (upstream `hostKeyHashType`).
     pub host_key_hash_type: HostKeyHashType,
-    /// `ssh` client command (upstream `cmd-ssh`).
-    pub cmd_ssh: String,
     /// Is this storage writable?
     pub write: bool,
     /// Default file mode (0 selects [`MODE_FILE_DEFAULT`]).
     pub mode_file: u32,
     /// Default path mode (0 selects [`MODE_PATH_DEFAULT`]).
     pub mode_path: u32,
-    /// Public key file (upstream `keyPub`; not forwarded to `ssh`).
+    /// Public key file (upstream `keyPub`).
     pub key_pub: Option<String>,
-    /// Private key passphrase (upstream `keyPassphrase`; not forwarded to `ssh`).
+    /// Private key passphrase (upstream `keyPassphrase`).
     pub key_passphrase: Option<String>,
     /// Host key check type.
     pub host_key_check_type: HostKeyCheckType,
@@ -64,7 +65,7 @@ pub struct SftpNewParam {
 /// The SFTP storage driver.
 #[derive(Clone)]
 pub struct SftpStorage {
-    session: Arc<Mutex<SftpSession>>,
+    session: Arc<SftpSession>,
     base_path: String,
     mode_file: u32,
     mode_path: u32,
@@ -83,18 +84,6 @@ impl std::fmt::Debug for SftpStorage {
 }
 
 impl SftpStorage {
-    /// Build a storage over an existing session, for tests that inject a scripted transport.
-    #[cfg(test)]
-    pub(crate) fn from_session(session: SftpSession, base_path: &str, write: bool) -> Self {
-        SftpStorage {
-            session: Arc::new(Mutex::new(session)),
-            base_path: base_path.to_string(),
-            mode_file: MODE_FILE_DEFAULT,
-            mode_path: MODE_PATH_DEFAULT,
-            write,
-        }
-    }
-
     /// Convert a (possibly-relative) path to the absolute remote path.
     pub(crate) fn abs(&self, path: &str) -> String {
         if path.starts_with('/') || self.base_path.is_empty() {
@@ -122,7 +111,7 @@ impl SftpStorage {
     }
 
     fn info_locked(
-        session: &mut SftpSession,
+        session: &SftpSession,
         abs: &str,
         level: InfoLevel,
         follow: bool,
@@ -143,18 +132,28 @@ impl SftpStorage {
             link_destination: None,
         };
 
-        let Some(attrs) = session.stat(abs, follow)? else {
-            return Ok(info);
+        let stat = match session.stat(abs, follow) {
+            Ok(stat) => stat,
+            Err(e) if session::is_sftp_code(&e, FX_NO_SUCH_FILE) => return Ok(info),
+            Err(e) => {
+                return Err(session::eval_ssh2(
+                    "file-open",
+                    &format!("unable to get info for path/file '{abs}'"),
+                    &e,
+                    None,
+                ));
+            }
         };
 
         info.exists = true;
+        let permissions = stat.perm.unwrap_or(0);
 
         if level_ge(level, InfoLevel::Type) {
-            let fmt = attrs.permissions & protocol::S_IFMT;
-            if fmt != protocol::S_IFREG {
-                info.file_type = if fmt == protocol::S_IFDIR {
+            let fmt = permissions & S_IFMT;
+            if fmt != S_IFREG {
+                info.file_type = if fmt == S_IFDIR {
                     FileType::Path
-                } else if fmt == protocol::S_IFLNK {
+                } else if fmt == S_IFLNK {
                     FileType::Link
                 } else {
                     FileType::Special
@@ -163,24 +162,40 @@ impl SftpStorage {
         }
 
         if level_ge(level, InfoLevel::Basic) {
-            if attrs.flags & protocol::ATTR_ACMODTIME != 0 {
-                info.time_modified = i64::from(attrs.mtime);
+            if let Some(mtime) = stat.mtime {
+                info.time_modified = mtime as i64;
             }
-            if info.file_type == FileType::File && attrs.flags & protocol::ATTR_SIZE != 0 {
-                info.size = attrs.size;
+            if info.file_type == FileType::File
+                && let Some(size) = stat.size
+            {
+                info.size = size;
             }
         }
 
         if level_ge(level, InfoLevel::Detail) {
-            if attrs.flags & protocol::ATTR_UIDGID != 0 {
-                info.user_id = attrs.uid;
-                info.group_id = attrs.gid;
+            if let Some(uid) = stat.uid {
+                info.user_id = uid;
             }
-            if attrs.flags & protocol::ATTR_PERMISSIONS != 0 {
-                info.mode = attrs.permissions & protocol::S_IRWX_MASK;
+            if let Some(gid) = stat.gid {
+                info.group_id = gid;
+            }
+            if stat.perm.is_some() {
+                info.mode = permissions & S_IRWX_MASK;
             }
             if info.file_type == FileType::Link {
-                info.link_destination = session.readlink(abs)?;
+                info.link_destination = Some(
+                    session
+                        .readlink(abs)
+                        .map(|target| target.to_string_lossy().into_owned())
+                        .map_err(|e| {
+                            session::eval_ssh2(
+                                "file-read",
+                                &format!("unable to get destination for link '{abs}'"),
+                                &e,
+                                None,
+                            )
+                        })?,
+                );
             }
         }
 
@@ -191,8 +206,7 @@ impl SftpStorage {
 /// Create an SFTP storage (`storageSftpNew`).
 ///
 /// # Errors
-/// If `ssh` cannot be spawned or the SFTP handshake fails. The child is reaped on every path,
-/// including a failed handshake.
+/// If the connection, handshake, host-key check or authentication fails.
 pub fn storage_sftp_new(param: SftpNewParam) -> Result<SftpStorage, Error> {
     assert!(!param.host.is_empty(), "assertion 'host != NULL' failed");
     assert!(param.port != 0, "assertion 'port != 0' failed");
@@ -207,7 +221,6 @@ pub fn storage_sftp_new(param: SftpNewParam) -> Result<SftpStorage, Error> {
         port: param.port,
         user: param.user.clone(),
         timeout_ms: param.timeout_ms,
-        cmd_ssh: param.cmd_ssh.clone(),
         key_priv: param.key_priv.clone(),
         key_pub: param.key_pub.clone(),
         key_passphrase: param.key_passphrase.clone(),
@@ -220,7 +233,7 @@ pub fn storage_sftp_new(param: SftpNewParam) -> Result<SftpStorage, Error> {
     let session = SftpSession::connect(&session_param)?;
 
     Ok(SftpStorage {
-        session: Arc::new(Mutex::new(session)),
+        session: Arc::new(session),
         base_path: param.path,
         mode_file: if param.mode_file == 0 {
             MODE_FILE_DEFAULT
@@ -237,23 +250,24 @@ pub fn storage_sftp_new(param: SftpNewParam) -> Result<SftpStorage, Error> {
 }
 
 /// Create a remote path, recursing into the parent when the parent is missing
-/// (`storageSftpPathCreate`).
+/// (`storageSftpPathCreate`, `storage.c:961`).
 pub(crate) fn sftp_path_create(
-    session: &mut SftpSession,
+    session: &SftpSession,
     path: &str,
     error_on_exists: bool,
     no_parent_create: bool,
     mode: u32,
 ) -> Result<(), Error> {
-    let code = session.mkdir(path, mode)?;
-
-    if code == protocol::FX_OK {
+    let Err(err) = session.mkdir(path, mode) else {
         return Ok(());
-    }
+    };
 
-    if code == protocol::FX_FAILURE || code == protocol::FX_FILE_ALREADY_EXISTS {
-        // The directory may already exist.
-        if session.stat(path, true)?.is_some() && error_on_exists {
+    let sftp_errno = session::sftp_code(&err);
+
+    if sftp_errno == Some(FX_FAILURE) || sftp_errno == Some(FX_FILE_ALREADY_EXISTS) {
+        // libssh2 may return LIBSSH2_FX_FAILURE if the directory already exists.
+        let exists = session.stat(path, true).is_ok();
+        if exists && error_on_exists {
             return Err(Error::throw(
                 error_type("path-create"),
                 format!("sftp error unable to create path '{path}': path already exists"),
@@ -262,18 +276,17 @@ pub(crate) fn sftp_path_create(
         return Ok(());
     }
 
-    if code == protocol::FX_NO_SUCH_FILE && !no_parent_create {
+    if sftp_errno == Some(FX_NO_SUCH_FILE) && !no_parent_create {
         let parent = parent_path(path);
         sftp_path_create(session, &parent, error_on_exists, no_parent_create, mode)?;
         return sftp_path_create(session, path, error_on_exists, no_parent_create, mode);
     }
 
-    Err(Error::throw(
-        error_type("path-create"),
-        format!(
-            "sftp error unable to create path '{path}': sftp error [{code}] {}",
-            protocol::status_text(code)
-        ),
+    Err(session::eval_ssh2(
+        "path-create",
+        &format!("sftp error unable to create path '{path}'"),
+        &err,
+        None,
     ))
 }
 
@@ -336,27 +349,33 @@ impl Storage for SftpStorage {
 
     fn remove_file(&self, path: &str, error_on_missing: bool) -> Result<(), Error> {
         let abs = self.abs(path);
-        let mut session = self.session.lock().expect("sftp session poisoned");
-        let code = session.remove(&abs)?;
-        if code == protocol::FX_OK {
-            return Ok(());
-        }
-        if code == protocol::FX_NO_SUCH_FILE {
-            if error_on_missing {
-                return Err(Error::throw(
-                    error_type("file-missing"),
-                    format!("unable to remove missing file '{path}'"),
-                ));
+        match self.session.unlink(&abs) {
+            Ok(()) => Ok(()),
+            Err(e) if session::is_sftp_code(&e, FX_NO_SUCH_FILE) => {
+                if error_on_missing {
+                    return Err(Error::throw(
+                        error_type("file-missing"),
+                        format!("unable to remove missing file '{path}'"),
+                    ));
+                }
+                Ok(())
             }
-            return Ok(());
+            Err(e) => {
+                let rc = session::session_code(&e);
+                if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
+                    return Err(Error::throw(
+                        error_type("file-remove"),
+                        format!("timeout removing '{path}'"),
+                    ));
+                }
+                Err(session::eval_ssh2(
+                    "file-remove",
+                    &format!("unable to remove file '{path}'"),
+                    &e,
+                    None,
+                ))
+            }
         }
-        Err(Error::throw(
-            error_type("file-remove"),
-            format!(
-                "unable to remove file '{path}': sftp error [{code}] {}",
-                protocol::status_text(code)
-            ),
-        ))
     }
 
     fn exists(&self, path: &str) -> Result<bool, Error> {
@@ -366,24 +385,33 @@ impl Storage for SftpStorage {
 
     fn info(&self, path: &str, level: InfoLevel, follow_link: bool) -> Result<StorageInfo, Error> {
         let abs = self.abs(path);
-        let mut session = self.session.lock().expect("sftp session poisoned");
-        Self::info_locked(&mut session, &abs, level, follow_link)
+        Self::info_locked(&self.session, &abs, level, follow_link)
     }
 
     fn info_list(&self, path: &str, level: InfoLevel) -> Result<Vec<StorageInfo>, Error> {
         let abs = self.abs(path);
-        let mut session = self.session.lock().expect("sftp session poisoned");
 
-        let Some(handle) = session.opendir(&abs)? else {
-            return Err(Error::throw(
-                error_type("path-open"),
-                format!("unable to list file info for missing path '{path}'"),
-            ));
+        let mut dir = match self.session.opendir(&abs) {
+            Ok(dir) => dir,
+            Err(e) if session::is_sftp_code(&e, FX_NO_SUCH_FILE) => {
+                return Err(Error::throw(
+                    error_type("path-open"),
+                    format!("unable to list file info for missing path '{path}'"),
+                ));
+            }
+            Err(e) => {
+                return Err(session::eval_ssh2(
+                    "path-open",
+                    &format!("unable to list file info for path '{path}'"),
+                    &e,
+                    None,
+                ));
+            }
         };
 
         let mut result = Vec::new();
-        let entries = session.readdir(&handle)?;
-        for (name, _attrs) in entries {
+        let entries = self.session.readdir(&mut dir)?;
+        for (name, _stat) in entries {
             if name == "." || name == ".." {
                 continue;
             }
@@ -405,7 +433,7 @@ impl Storage for SftpStorage {
                 });
             } else {
                 let child_abs = format!("{abs}/{name}");
-                let mut child = Self::info_locked(&mut session, &child_abs, level, false)?;
+                let mut child = Self::info_locked(&self.session, &child_abs, level, false)?;
                 child.name = Some(name);
                 if child.exists {
                     result.push(child);
@@ -413,16 +441,14 @@ impl Storage for SftpStorage {
             }
         }
 
-        let close_code = session.close(&handle)?;
-        if close_code != protocol::FX_OK {
-            return Err(Error::throw(
-                error_type("path-close"),
-                format!(
-                    "unable to close path '{path}' after listing: sftp error [{close_code}] {}",
-                    protocol::status_text(close_code)
-                ),
-            ));
-        }
+        dir.close().map_err(|e| {
+            session::eval_ssh2(
+                "path-close",
+                &format!("unable to close path '{path}' after listing"),
+                &e,
+                None,
+            )
+        })?;
 
         Ok(result)
     }
@@ -430,18 +456,15 @@ impl Storage for SftpStorage {
     fn rename_file(&self, source: &str, destination: &str) -> Result<bool, Error> {
         let src = self.abs(source);
         let dst = self.abs(destination);
-        let mut session = self.session.lock().expect("sftp session poisoned");
-        let code = session.rename(&src, &dst, 0)?;
-        if code == protocol::FX_OK {
-            return Ok(true);
-        }
-        Err(Error::throw(
-            error_type("file-move"),
-            format!(
-                "unable to move '{source}' to '{destination}': sftp error [{code}] {}",
-                protocol::status_text(code)
-            ),
-        ))
+        self.session.rename(&src, &dst).map_err(|e| {
+            session::eval_ssh2(
+                "file-move",
+                &format!("unable to move '{source}' to '{destination}'"),
+                &e,
+                None,
+            )
+        })?;
+        Ok(true)
     }
 
     fn copy_file(&self, source: &str, destination: &str) -> Result<bool, Error> {
@@ -459,14 +482,12 @@ impl Storage for SftpStorage {
         no_parent_create: bool,
     ) -> Result<(), Error> {
         let abs = self.abs(path);
-        let mut session = self.session.lock().expect("sftp session poisoned");
-        sftp_path_create(&mut session, &abs, error_on_exists, no_parent_create, mode)
+        sftp_path_create(&self.session, &abs, error_on_exists, no_parent_create, mode)
     }
 
     fn remove_dir(&self, path: &str, recursive: bool) -> Result<bool, Error> {
         let abs = self.abs(path);
-        let mut session = self.session.lock().expect("sftp session poisoned");
-        remove_dir_locked(&mut session, &abs, recursive)
+        remove_dir_locked(&self.session, &abs, recursive)
     }
 
     fn sync_dir(&self, _path: &str) -> Result<(), Error> {
@@ -497,32 +518,29 @@ impl Storage for SftpStorage {
     }
 }
 
-/// Shared recursive directory removal over a locked session.
-fn remove_dir_locked(
-    session: &mut SftpSession,
-    path: &str,
-    recursive: bool,
-) -> Result<bool, Error> {
-    if recursive {
-        if let Some(handle) = session.opendir(path)? {
-            let entries = session.readdir(&handle)?;
-            let _ = session.close(&handle)?;
-            for (name, _attrs) in entries {
-                if name == "." || name == ".." {
-                    continue;
-                }
-                let child = format!("{path}/{name}");
-                let code = session.remove(&child)?;
-                if code != protocol::FX_OK {
-                    if code == protocol::FX_FAILURE || code == protocol::FX_PERMISSION_DENIED {
+/// Recursive directory removal (`storageSftpPathRemove`, `storage.c:1051`).
+fn remove_dir_locked(session: &SftpSession, path: &str, recursive: bool) -> Result<bool, Error> {
+    if recursive && let Ok(mut dir) = session.opendir(path) {
+        let entries = session.readdir(&mut dir)?;
+        let _ = dir.close();
+        for (name, _stat) in entries {
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child = format!("{path}/{name}");
+            match session.unlink(&child) {
+                Ok(()) => {}
+                Err(e) => {
+                    let sftp_errno = session::sftp_code(&e);
+                    if sftp_errno == Some(FX_FAILURE) || sftp_errno == Some(FX_PERMISSION_DENIED) {
+                        // The entry is a directory; recurse (storage.c:1103).
                         remove_dir_locked(session, &child, true)?;
                     } else {
-                        return Err(Error::throw(
-                            error_type("path-remove"),
-                            format!(
-                                "unable to remove file '{child}': sftp error [{code}] {}",
-                                protocol::status_text(code)
-                            ),
+                        return Err(session::eval_ssh2(
+                            "path-remove",
+                            &format!("unable to remove file '{child}'"),
+                            &e,
+                            None,
                         ));
                     }
                 }
@@ -530,20 +548,16 @@ fn remove_dir_locked(
         }
     }
 
-    let code = session.rmdir(path)?;
-    if code == protocol::FX_OK {
-        return Ok(true);
+    match session.rmdir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if session::is_sftp_code(&e, FX_NO_SUCH_FILE) => Ok(false),
+        Err(e) => Err(session::eval_ssh2(
+            "path-remove",
+            &format!("unable to remove path '{path}'"),
+            &e,
+            None,
+        )),
     }
-    if code == protocol::FX_NO_SUCH_FILE {
-        return Ok(false);
-    }
-    Err(Error::throw(
-        error_type("path-remove"),
-        format!(
-            "unable to remove path '{path}': sftp error [{code}] {}",
-            protocol::status_text(code)
-        ),
-    ))
 }
 
 /// The SFTP storage type id (`STORAGE_SFTP_TYPE` = `STRID5("sftp", 0x850d30)`).

@@ -4,13 +4,12 @@
 //!
 //! # Transport
 //!
-//! Upstream implements the driver on libssh2, a C library that cannot be added as a dependency
-//! (AGENTS.md R8). This port drives the system `ssh` client as a subprocess and speaks the SFTP v3
-//! protocol itself; [`session`] owns the subprocess and the handshake, [`protocol`] the wire codec.
-//! `ssh` performs the SSH handshake, key exchange, host-key policy and authentication exactly as
-//! libssh2 does for upstream, so the user-visible connection options (`repo-sftp-host`,
-//! `repo-sftp-host-user`, `repo-sftp-host-port`, `repo-sftp-private-key-file`, the keep-alive and
-//! `-o` set) map one-for-one.
+//! Upstream implements the driver on **libssh2** (`src/storage/sftp/storage.c` calls it 71 times
+//! for the session handshake, host-key/known-hosts checking and the SFTP subsystem) and never
+//! spawns a process. This port uses the `ssh2` crate, the Rust binding for that same libssh2, so
+//! the handshake, the `libssh2_knownhost_*` API and the `libssh2_sftp_*` subsystem are the
+//! reference implementation. [`session`] owns the connection, host-key checking and error
+//! formatting.
 //!
 //! # Module map
 //!
@@ -20,24 +19,16 @@
 //! | [`read`] | `src/storage/sftp/read.c` — `storageReadSftpNew` |
 //! | [`write`] | `src/storage/sftp/write.c` — `storageWriteSftpNew` |
 //! | [`helper`] | `src/storage/sftp/helper.c` — `storageSftpHelper` |
-//! | [`session`] | libssh2 session/transport, reproduced over the `ssh` subprocess |
-//! | [`protocol`] | SFTP v3 wire format |
+//! | [`session`] | libssh2 session/transport, host-key checks and error formatting |
 //!
-//! # Documented deviations
+//! # Documented limitations of the `ssh2` binding
 //!
-//! - The SSH transport is the `ssh` subprocess, not libssh2. Error text therefore omits the
-//!   `libssh2 error [N]` segment and keeps the `sftp error [N] <text>` segment (see [`protocol`]).
-//! - `repo-sftp-private-key-passphrase` is not forwarded (the `ssh` client reads the passphrase
-//!   from its own agent/tty).
-//! - `repo-sftp-public-key-file` is recorded but not forwarded (only libssh2 needs both halves).
-//! - Host-key `fingerprint` checking runs `ssh-keygen` against a temporary known-hosts file rather
-//!   than libssh2's in-process known-host lookup.
-//! - `repo-sftp-known-host` list values are not yet resolved by crate-config (the list accessor is a
-//!   stub), so an empty list falls back to the `ssh` default known-hosts files, as upstream does for
-//!   an empty option.
+//! - `ssh2::File`'s `Read`/`Write` drop the numeric libssh2 code on error, so a read/write failure
+//!   reports the operation message (and the timeout distinction) without the `sftp errno [N]`
+//!   segment upstream prints. Every other call returns `ssh2::Error`, so those errors carry the
+//!   `libssh2 error [N]` and `sftp error [N]` segments exactly.
 
 pub mod helper;
-pub mod protocol;
 pub mod read;
 pub mod session;
 pub mod storage;
@@ -45,7 +36,10 @@ pub mod write;
 
 pub use helper::storage_sftp_helper;
 pub use read::{SftpRead, storage_read_sftp_new};
-pub use session::{HostKeyCheckType, HostKeyHashType, SftpIo, SftpParam, SftpSession};
+pub use session::{
+    HostKeyCheckType, HostKeyHashType, SftpParam, SftpSession, eval_ssh2, hex_encode,
+    known_hosts_files, status_text,
+};
 pub use storage::{STORAGE_SFTP_TYPE, SftpNewParam, SftpStorage, storage_sftp_new};
 pub use write::{SftpWrite, SftpWriteParam, storage_write_sftp_new};
 
@@ -54,304 +48,34 @@ pub(crate) use crate::write::STORAGE_FILE_TEMP_EXT;
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use ssh2::ErrorCode;
 
     use crate::storage::Storage;
 
-    use super::protocol::{
-        ATTR_ACMODTIME, ATTR_PERMISSIONS, ATTR_SIZE, FX_FAILURE, FX_NO_SUCH_FILE, FX_OK, FXP_CLOSE,
-        FXP_HANDLE, FXP_INIT, FXP_OPEN, FXP_READ, FXP_STATUS, FXP_VERSION, Writer,
+    use super::session::{self, FX_NO_SUCH_FILE, LIBSSH2_ERROR_SFTP_PROTOCOL};
+    use super::storage::{SftpNewParam, storage_sftp_new};
+    use super::{
+        HostKeyCheckType, HostKeyHashType, eval_ssh2, hex_encode, known_hosts_files, status_text,
     };
-    use super::session::{SFTP_VERSION, SftpSession};
-    use super::storage::{SftpNewParam, SftpStorage, storage_sftp_new};
-    use super::{HostKeyCheckType, HostKeyHashType};
 
-    /// One recorded request `(type, body)`.
-    type Requests = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
-
-    /// A scripted SFTP server over one end of a socket pair.
-    struct Stub {
-        requests: Requests,
-        join: Option<JoinHandle<()>>,
-    }
-
-    impl Stub {
-        /// Start a server that records every request and answers with `handler`.
-        fn start<F>(server: UnixStream, handler: F) -> Self
-        where
-            F: Fn(u8, &[u8]) -> Vec<u8> + Send + 'static,
-        {
-            let requests: Requests = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&requests);
-            let join = thread::spawn(move || {
-                let mut server = server;
-                loop {
-                    let mut len_buf = [0u8; 4];
-                    if read_full(&mut server, &mut len_buf).is_err() {
-                        break;
-                    }
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    let mut packet = vec![0u8; len];
-                    if read_full(&mut server, &mut packet).is_err() {
-                        break;
-                    }
-                    let typ = packet[0];
-                    let body = packet[1..].to_vec();
-                    recorded.lock().unwrap().push((typ, body.clone()));
-                    let response = handler(typ, &body);
-                    if server.write_all(&response).is_err() {
-                        break;
-                    }
-                }
-            });
-            Stub {
-                requests,
-                join: Some(join),
-            }
+    fn sha1_params(host: &str, port: u32, check: HostKeyCheckType) -> SftpNewParam {
+        SftpNewParam {
+            path: "/repo".to_string(),
+            host: host.to_string(),
+            port,
+            user: "u".to_string(),
+            timeout_ms: 1000,
+            key_priv: "/nonexistent/key".to_string(),
+            host_key_hash_type: HostKeyHashType::Sha1,
+            write: false,
+            mode_file: 0,
+            mode_path: 0,
+            key_pub: None,
+            key_passphrase: None,
+            host_key_check_type: check,
+            host_fingerprint: None,
+            known_hosts: Vec::new(),
         }
-
-        fn requests(&self) -> Vec<(u8, Vec<u8>)> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl Drop for Stub {
-        fn drop(&mut self) {
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
-
-    fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let n = reader.read(&mut buf[filled..])?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "eof",
-                ));
-            }
-            filled += n;
-        }
-        Ok(())
-    }
-
-    /// Wrap a packet payload (type + body) with its length prefix.
-    fn packet(typ: u8, body: Vec<u8>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(5 + body.len());
-        out.extend_from_slice(&((1 + body.len()) as u32).to_be_bytes());
-        out.push(typ);
-        out.extend_from_slice(&body);
-        out
-    }
-
-    fn version_packet(version: u32) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(version);
-        w.u32(0);
-        packet(FXP_VERSION, w.into_vec())
-    }
-
-    fn status_packet(id: u32, code: u32) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(id);
-        w.u32(code);
-        w.string(b"");
-        w.string(b"");
-        packet(FXP_STATUS, w.into_vec())
-    }
-
-    fn handle_packet(id: u32, handle: &[u8]) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(id);
-        w.string(handle);
-        packet(FXP_HANDLE, w.into_vec())
-    }
-
-    fn data_packet(id: u32, data: &[u8]) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(id);
-        w.string(data);
-        packet(super::protocol::FXP_DATA, w.into_vec())
-    }
-
-    /// Request id is the first 4 body bytes for every packet except INIT.
-    fn request_id(body: &[u8]) -> u32 {
-        u32::from_be_bytes([body[0], body[1], body[2], body[3]])
-    }
-
-    fn connect_client(client: UnixStream) -> SftpSession {
-        SftpSession::from_io(Box::new(client)).expect("handshake")
-    }
-
-    #[test]
-    fn handshake_sends_init_and_reads_version() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let stub = Stub::start(server, |_typ, _body| version_packet(3));
-
-        let session = connect_client(client);
-        assert_eq!(session.version(), 3);
-
-        let requests = stub.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].0, FXP_INIT);
-        // INIT body is the version, and the packet on the wire is length=5, type=1, version=3.
-        assert_eq!(requests[0].1, SFTP_VERSION.to_be_bytes().to_vec());
-    }
-
-    #[test]
-    fn version_below_three_is_rejected() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let _stub = Stub::start(server, |_typ, _body| version_packet(2));
-
-        let err = SftpSession::from_io(Box::new(client)).unwrap_err();
-        assert_eq!(err.name(), "service");
-        assert_eq!(
-            err.message(),
-            "sftp protocol version [2] is not supported (version 3 or greater required)"
-        );
-    }
-
-    #[test]
-    fn open_read_round_trip_sends_init_open_read_close() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let stub = Stub::start(server, |typ, body| match typ {
-            FXP_INIT => version_packet(3),
-            FXP_OPEN => handle_packet(request_id(body), b"h1"),
-            FXP_READ => data_packet(request_id(body), b"hello"),
-            FXP_CLOSE => status_packet(request_id(body), FX_OK),
-            other => panic!("unexpected request type {other}"),
-        });
-
-        let session = connect_client(client);
-        let storage = SftpStorage::from_session(session, "/repo", true);
-        let bytes = storage.open_read("f", 0, None).unwrap();
-        assert_eq!(bytes, b"hello");
-
-        let requests = stub.requests();
-        assert_eq!(
-            requests.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-            vec![FXP_INIT, FXP_OPEN, FXP_READ, FXP_CLOSE]
-        );
-
-        // OPEN body: string name, u32 flags, attrs. "f" resolved against /repo.
-        let open_body = &requests[1].1;
-        let mut r = super::protocol::Reader::new(&open_body[4..]);
-        assert_eq!(r.string().unwrap(), b"/repo/f".to_vec());
-        assert_eq!(r.u32().unwrap(), super::protocol::FXF_READ);
-        let attrs = super::protocol::Attrs::read(&mut r).unwrap();
-        assert_eq!(attrs.flags, 0);
-    }
-
-    #[test]
-    fn missing_file_open_read_reports_missing() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let stub = Stub::start(server, |typ, body| match typ {
-            FXP_INIT => version_packet(3),
-            FXP_OPEN => status_packet(request_id(body), FX_NO_SUCH_FILE),
-            other => panic!("unexpected request type {other}"),
-        });
-
-        let session = connect_client(client);
-        let storage = SftpStorage::from_session(session, "/repo", true);
-        let err = storage.open_read("missing", 0, None).unwrap_err();
-        assert_eq!(err.name(), "file-missing");
-        assert_eq!(
-            err.message(),
-            "unable to open missing file 'missing' for read"
-        );
-
-        // Only INIT and OPEN were sent; the reader never sees data.
-        assert_eq!(
-            stub.requests().iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-            vec![FXP_INIT, FXP_OPEN]
-        );
-    }
-
-    #[test]
-    fn write_attributes_and_refused_close() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let stub = Stub::start(server, |typ, body| match typ {
-            FXP_INIT => version_packet(3),
-            FXP_OPEN => handle_packet(request_id(body), b"w1"),
-            super::protocol::FXP_WRITE => status_packet(request_id(body), FX_OK),
-            super::protocol::FXP_EXTENDED => status_packet(request_id(body), FX_OK),
-            FXP_CLOSE => status_packet(request_id(body), FX_FAILURE),
-            other => panic!("unexpected request type {other}"),
-        });
-
-        let session = connect_client(client);
-        let storage = SftpStorage::from_session(session, "/repo", true);
-        let opts = crate::storage::write_options_default();
-        // Atomic write would add a rename; disable it so the script stays simple.
-        let opts = crate::storage::WriteOptions {
-            atomic: false,
-            ..opts
-        };
-        let err = storage.write_file("w", b"data", &opts).unwrap_err();
-        assert_eq!(err.name(), "file-close");
-        assert!(err.message().contains("unable to close file"));
-
-        // The OPEN request carries the file mode as permissions (default 0640).
-        let requests = stub.requests();
-        let open_body = &requests[1].1;
-        let mut r = super::protocol::Reader::new(&open_body[4..]);
-        assert_eq!(r.string().unwrap(), b"/repo/w".to_vec());
-        assert_eq!(
-            r.u32().unwrap(),
-            super::protocol::FXF_CREAT | super::protocol::FXF_WRITE | super::protocol::FXF_TRUNC
-        );
-        let attrs = super::protocol::Attrs::read(&mut r).unwrap();
-        assert_eq!(attrs.flags, ATTR_PERMISSIONS);
-        assert_eq!(attrs.permissions, 0o640);
-    }
-
-    #[test]
-    fn read_does_not_deliver_past_eof() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let reads = Arc::new(Mutex::new(0u32));
-        let reads_clone = Arc::clone(&reads);
-        let stub = Stub::start(server, move |typ, body| match typ {
-            FXP_INIT => version_packet(3),
-            FXP_OPEN => handle_packet(request_id(body), b"h1"),
-            FXP_READ => {
-                let mut n = reads_clone.lock().unwrap();
-                *n += 1;
-                if *n == 1 {
-                    data_packet(request_id(body), b"abc")
-                } else {
-                    // A real server would never be asked again after a short read; return EOF.
-                    status_packet(request_id(body), super::protocol::FX_EOF)
-                }
-            }
-            FXP_CLOSE => status_packet(request_id(body), FX_OK),
-            other => panic!("unexpected request type {other}"),
-        });
-
-        let session = connect_client(client);
-        let storage = SftpStorage::from_session(session, "/repo", true);
-        let bytes = storage.open_read("f", 0, None).unwrap();
-        assert_eq!(bytes, b"abc");
-
-        // The short data read marks EOF, so only one READ request is sent.
-        let read_count = stub
-            .requests()
-            .iter()
-            .filter(|(t, _)| *t == FXP_READ)
-            .count();
-        assert_eq!(read_count, 1);
-    }
-
-    /// All the flags/attr constants are exercised so the codec tests cannot silently rot.
-    #[test]
-    fn attr_flags_are_stable() {
-        assert_eq!(ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME, 0x0000_000D);
     }
 
     /// `STORAGE_SFTP_TYPE` must agree with the `STRID5` encoder, like upstream's macro.
@@ -364,86 +88,209 @@ mod tests {
         );
     }
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("pgbr-sftp-test-{}-{name}", nanos))
-    }
-
     #[test]
-    fn ssh_spawn_failure_is_reported() {
-        let err = storage_sftp_new(SftpNewParam {
-            path: "/repo".to_string(),
-            host: "localhost".to_string(),
-            port: 22,
-            user: "u".to_string(),
-            timeout_ms: 1000,
-            key_priv: "/key".to_string(),
-            host_key_hash_type: HostKeyHashType::Sha1,
-            cmd_ssh: "/nonexistent/pgbr-ssh-xyz".to_string(),
-            write: false,
-            mode_file: 0,
-            mode_path: 0,
-            key_pub: None,
-            key_passphrase: None,
-            host_key_check_type: HostKeyCheckType::Strict,
-            host_fingerprint: None,
-            known_hosts: Vec::new(),
-        })
-        .unwrap_err();
-        assert_eq!(err.name(), "service");
-        assert!(err.message().starts_with("unable to execute ssh"));
-    }
-
-    #[test]
-    fn child_is_reaped_after_failed_handshake() {
-        let pid_file = temp_path("pid");
-        let script = temp_path("ssh.sh");
-
-        let script_body = format!(
-            "#!/bin/sh\necho $$ > {}\nprintf '\\000\\000\\000\\005\\002\\000\\000\\000\\002'\nsleep 30\n",
-            pid_file.display()
+    fn host_key_hash_type_parse_accepts_allow_list() {
+        assert_eq!(HostKeyHashType::parse("md5").unwrap(), HostKeyHashType::Md5);
+        assert_eq!(
+            HostKeyHashType::parse("sha1").unwrap(),
+            HostKeyHashType::Sha1
         );
-        std::fs::write(&script, script_body).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
+        assert_eq!(
+            HostKeyHashType::parse("sha256").unwrap(),
+            HostKeyHashType::Sha256
+        );
+        assert_eq!(HostKeyHashType::Sha1.as_str(), "sha1");
+
+        let err = HostKeyHashType::parse("sha512").unwrap_err();
+        assert_eq!(err.name(), "option-invalid-value");
+        assert_eq!(
+            err.message(),
+            "'sha512' is not allowed for 'repo-sftp-host-key-hash-type' option\n\
+             HINT: allowed values are 'md5', 'sha1', 'sha256'"
+        );
+    }
+
+    #[test]
+    fn host_key_check_type_parse_accepts_allow_list() {
+        assert_eq!(
+            HostKeyCheckType::parse("accept-new").unwrap(),
+            HostKeyCheckType::AcceptNew
+        );
+        assert_eq!(
+            HostKeyCheckType::parse("fingerprint").unwrap(),
+            HostKeyCheckType::Fingerprint
+        );
+        assert_eq!(
+            HostKeyCheckType::parse("none").unwrap(),
+            HostKeyCheckType::None
+        );
+        assert_eq!(
+            HostKeyCheckType::parse("strict").unwrap(),
+            HostKeyCheckType::Strict
+        );
+        assert_eq!(HostKeyCheckType::Strict.as_str(), "strict");
+
+        let err = HostKeyCheckType::parse("yes").unwrap_err();
+        assert_eq!(err.name(), "option-invalid-value");
+        assert_eq!(
+            err.message(),
+            "'yes' is not allowed for 'repo-sftp-host-key-check-type' option\n\
+             HINT: allowed values are 'accept-new', 'fingerprint', 'none', 'strict'"
+        );
+    }
+
+    /// `libssh2SftpErrorMsg()` (`storage.c:115-255`).
+    #[test]
+    fn status_text_matches_libssh2() {
+        assert_eq!(status_text(1), "eof");
+        assert_eq!(status_text(2), "no such file");
+        assert_eq!(status_text(4), "failure");
+        assert_eq!(status_text(11), "file already exists");
+        assert_eq!(status_text(21), "link loop");
+        assert_eq!(status_text(999), "unknown error");
+    }
+
+    /// `encodeToStr(encodingHex, ...)` (`storage.c:1367`).
+    #[test]
+    fn hex_encode_matches_known_digest() {
+        // SHA-1 of "abc"; the encoding is lower-case, two hex digits per byte.
+        let digest = [
+            0xa9u8, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+            0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+        ];
+        assert_eq!(
+            hex_encode(&digest),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    /// The `storageSftpEvalLibSsh2Error()` byte layout for an sftp protocol error
+    /// (`storage.c:464-469`): message, `libssh2 error [-31]`, then `sftp error [2] no such file`.
+    #[test]
+    fn eval_ssh2_sftp_protocol_message() {
+        let err = ssh2::Error::new(ErrorCode::SFTP(FX_NO_SUCH_FILE), "no such file");
+        assert_eq!(session::split_code(&err), (LIBSSH2_ERROR_SFTP_PROTOCOL, 2));
+
+        let error = eval_ssh2("file-open", "unable to open file 'x' for read", &err, None);
+        assert_eq!(error.name(), "file-open");
+        assert_eq!(
+            error.message(),
+            "unable to open file 'x' for read: libssh2 error [-31]: sftp error [2] no such file"
+        );
+    }
+
+    /// A generic libssh2 error has no sftp segment, and the optional hint is appended with a
+    /// newline (`storage.c:466-469`).
+    #[test]
+    fn eval_ssh2_session_error_message() {
+        let err = ssh2::Error::new(ErrorCode::Session(-18), "authentication failed");
+        let error = eval_ssh2(
+            "service",
+            "public key authentication failed",
+            &err,
+            Some("HINT: check authorization log on the SFTP server"),
+        );
+        assert_eq!(error.name(), "service");
+        assert_eq!(
+            error.message(),
+            "public key authentication failed: libssh2 error [-18]\n\
+             HINT: check authorization log on the SFTP server"
+        );
+    }
+
+    #[test]
+    fn known_hosts_default_list_has_system_files() {
+        let files = known_hosts_files(&[]);
+        assert!(files.iter().any(|f| f == "/etc/ssh/ssh_known_hosts"));
+        assert!(files.iter().any(|f| f == "/etc/ssh/ssh_known_hosts2"));
+    }
+
+    #[test]
+    fn known_hosts_configured_list_is_trimmed() {
+        let files = known_hosts_files(&["  /tmp/known_hosts  ".to_string()]);
+        assert_eq!(files, vec!["/tmp/known_hosts".to_string()]);
+    }
+
+    /// Only a leading `~/` is expanded (`storageSftpExpandTildePath`, `storage.c:683`); other paths
+    /// pass through unchanged.
+    #[test]
+    fn expand_tilde_only_affects_leading_tilde() {
+        assert_eq!(session::expand_tilde("/abs/path"), "/abs/path");
+        assert_eq!(session::expand_tilde("~not-home"), "~not-home");
+        assert_eq!(session::expand_tilde("a~/b"), "a~/b");
+
+        if let Some(home) = session::user_home() {
+            assert_eq!(
+                session::expand_tilde("~/.ssh/known_hosts"),
+                format!("{home}/.ssh/known_hosts")
+            );
         }
+    }
 
-        let err = storage_sftp_new(SftpNewParam {
-            path: "/repo".to_string(),
-            host: "localhost".to_string(),
-            port: 22,
-            user: "u".to_string(),
-            timeout_ms: 1000,
-            key_priv: "/key".to_string(),
-            host_key_hash_type: HostKeyHashType::Sha1,
-            cmd_ssh: script.to_string_lossy().into_owned(),
-            write: false,
-            mode_file: 0,
-            mode_path: 0,
-            key_pub: None,
-            key_passphrase: None,
-            host_key_check_type: HostKeyCheckType::Strict,
-            host_fingerprint: None,
-            known_hosts: Vec::new(),
-        })
-        .unwrap_err();
-        assert_eq!(err.name(), "service");
+    /// `split_code()` recovers the values upstream passes to `storageSftpEvalLibSsh2Error()`: a
+    /// session error keeps its errno with no sftp code, an sftp error implies `LIBSSH2_ERROR_SFTP_PROTOCOL`.
+    #[test]
+    fn split_code_recovers_errno_and_sftp_code() {
+        let session_err = ssh2::Error::new(ErrorCode::Session(-16), "no more files");
+        assert_eq!(session::split_code(&session_err), (-16, 0));
+        assert_eq!(session::session_code(&session_err), -16);
+        assert_eq!(session::sftp_code(&session_err), None);
 
-        let pid_text = std::fs::read_to_string(&pid_file).expect("child wrote pid");
-        let pid: i32 = pid_text.trim().parse().expect("pid");
-        // The child was killed and reaped, so /proc/<pid> no longer exists.
-        assert!(
-            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            "child {pid} survived a failed handshake"
+        let sftp_err = ssh2::Error::new(ErrorCode::SFTP(11), "file already exists");
+        assert_eq!(
+            session::split_code(&sftp_err),
+            (LIBSSH2_ERROR_SFTP_PROTOCOL, 11)
         );
+        assert_eq!(
+            session::session_code(&sftp_err),
+            LIBSSH2_ERROR_SFTP_PROTOCOL
+        );
+        assert_eq!(session::sftp_code(&sftp_err), Some(11));
+        assert!(session::is_sftp_code(&sftp_err, 11));
+        assert!(!session::is_sftp_code(&sftp_err, FX_NO_SUCH_FILE));
+    }
 
-        let _ = std::fs::remove_file(&script);
-        let _ = std::fs::remove_file(&pid_file);
+    /// A refused TCP connect is reported as a service error before any SSH exchange; there is no
+    /// subprocess involved.
+    #[test]
+    fn connect_refused_is_reported() {
+        let err =
+            storage_sftp_new(sha1_params("127.0.0.1", 1, HostKeyCheckType::None)).unwrap_err();
+        assert_eq!(err.name(), "service");
+        assert!(
+            err.message().starts_with("unable to connect to sftp host"),
+            "unexpected message: {}",
+            err.message()
+        );
+    }
+
+    /// End-to-end check against a real sshd, enabled only when `PGBR_SFTP_E2E_HOST` is set.
+    ///
+    /// The test reports the skip explicitly; it never returns silently, and it is not `#[ignore]`.
+    #[test]
+    fn sftp_e2e_against_real_sshd() {
+        let Ok(host) = std::env::var("PGBR_SFTP_E2E_HOST") else {
+            eprintln!(
+                "skipping sftp_e2e_against_real_sshd: set PGBR_SFTP_E2E_HOST (and PGBR_SFTP_E2E_USER, \
+                 PGBR_SFTP_E2E_KEY) to run against a real sshd"
+            );
+            return;
+        };
+        let user = std::env::var("PGBR_SFTP_E2E_USER").unwrap_or_else(|_| "pgbackrest".to_string());
+        let key = std::env::var("PGBR_SFTP_E2E_KEY").unwrap_or_default();
+        let port = std::env::var("PGBR_SFTP_E2E_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(22);
+
+        let param = SftpNewParam {
+            key_priv: key,
+            user,
+            host_key_check_type: HostKeyCheckType::AcceptNew,
+            ..sha1_params(&host, port, HostKeyCheckType::AcceptNew)
+        };
+        let storage = storage_sftp_new(param).expect("connect to real sshd");
+        // The repo path need not exist; the session just has to be usable.
+        let _ = storage.base_path();
     }
 }

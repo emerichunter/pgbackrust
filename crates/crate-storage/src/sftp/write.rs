@@ -1,17 +1,19 @@
 //! SFTP file write.
 //!
 //! Parity: `src/storage/sftp/write.c` (`StorageWriteSftp`, `storageWriteSftpNew`).
+//!
+//! Open flags, the missing-path creation retry, the atomic temp-file rename and the refusal to
+//! rename over an existing file all mirror upstream. As in [`super::read`], the `ssh2` crate's
+//! `Write` implementation drops the libssh2 code on error, so a write failure reports libssh2's
+//! message rather than the `sftp errno [N]` segment (`write.c:155`).
 
-use std::sync::{Arc, Mutex};
+use std::io::Write;
+use std::sync::Arc;
 
 use crate_error::{Error, error_type};
 
-use super::protocol;
-use super::session::{self, OpenResult, SftpSession};
+use super::session::{self, SftpSession};
 use super::storage::sftp_path_create;
-
-/// Maximum bytes sent per `SSH_FXP_WRITE`.
-const WRITE_CHUNK: usize = 32 * 1024;
 
 /// Parameters for [`storage_write_sftp_new`], grouping upstream's argument list.
 #[derive(Clone, Debug)]
@@ -32,7 +34,7 @@ pub struct SftpWriteParam {
 ///
 /// Mirrors upstream `StorageWriteSftp`. `name_tmp` is the temporary name used for atomic writes.
 pub struct SftpWrite {
-    session: Arc<Mutex<SftpSession>>,
+    session: Arc<SftpSession>,
     name: String,
     name_tmp: String,
     path: String,
@@ -41,8 +43,7 @@ pub struct SftpWrite {
     create_path: bool,
     sync_file: bool,
     atomic: bool,
-    handle: Option<Vec<u8>>,
-    current: u64,
+    handle: Option<ssh2::File>,
 }
 
 impl std::fmt::Debug for SftpWrite {
@@ -61,151 +62,187 @@ impl SftpWrite {
     /// Creates the parent path when the server reports the file's directory is missing, then
     /// retries the open, matching upstream.
     pub fn open(&mut self) -> Result<(), Error> {
-        let flags = protocol::FXF_CREAT | protocol::FXF_WRITE | protocol::FXF_TRUNC;
-        let mut session = self.session.lock().expect("sftp session poisoned");
+        let mut result = self.session.open_write(&self.name_tmp, self.mode_file);
 
-        let mut result = session.open(&self.name_tmp, flags, Some(self.mode_file))?;
-
-        if let OpenResult::Status { code, .. } = &result {
-            if *code == protocol::FX_NO_SUCH_FILE {
-                if self.create_path {
-                    sftp_path_create(&mut session, &self.path, false, false, self.mode_path)?;
-                }
-                result = session.open(&self.name_tmp, flags, Some(self.mode_file))?;
+        if let Err(e) = &result {
+            if session::is_sftp_code(e, session::FX_NO_SUCH_FILE) && self.create_path {
+                sftp_path_create(&self.session, &self.path, false, false, self.mode_path)?;
+                result = self.session.open_write(&self.name_tmp, self.mode_file);
             }
         }
 
-        match result {
-            OpenResult::Handle(handle) => {
-                self.handle = Some(handle);
-                self.current = 0;
-                Ok(())
-            }
-            OpenResult::Status { code, .. } if code == protocol::FX_NO_SUCH_FILE => {
-                Err(Error::throw(
+        let file = result.map_err(|e| {
+            let rc = session::session_code(&e);
+            if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("file-open"),
+                    format!("timeout while opening file '{}'", self.name),
+                )
+            } else if session::is_sftp_code(&e, session::FX_NO_SUCH_FILE) {
+                Error::throw(
                     error_type("file-missing"),
                     format!(
                         "unable to open file '{}' for write in missing path",
                         self.name
                     ),
-                ))
+                )
+            } else {
+                session::eval_ssh2(
+                    "file-open",
+                    &format!("unable to open file '{}' for write", self.name),
+                    &e,
+                    None,
+                )
             }
-            OpenResult::Status { code, message } => Err(session::status_error(
-                "file-open",
-                &format!("unable to open file '{}' for write", self.name),
-                code,
-                &message,
-            )),
-        }
+        })?;
+
+        self.handle = Some(file);
+        Ok(())
     }
 
-    /// Write `data` (`storageWriteSftp`), chunking to the protocol's maximum.
+    /// Write `data` (`storageWriteSftp`).
     pub fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        let handle = self.handle.clone().ok_or_else(|| {
+        let file = self.handle.as_mut().ok_or_else(|| {
             Error::throw(error_type("assert"), "write called on unopened sftp file")
         })?;
 
-        let mut session = self.session.lock().expect("sftp session poisoned");
         let mut offset = 0;
         while offset < data.len() {
-            let end = (offset + WRITE_CHUNK).min(data.len());
-            let chunk = &data[offset..end];
-            let code = session.write(&handle, self.current, chunk)?;
-            if code != protocol::FX_OK {
-                return Err(session::status_error(
-                    "file-write",
-                    &format!("unable to write '{}'", self.name_tmp),
-                    code,
-                    "",
-                ));
+            match file.write(&data[offset..]) {
+                Ok(0) => {
+                    return Err(Error::throw(
+                        error_type("file-write"),
+                        format!("unable to write '{}': short write", self.name_tmp),
+                    ));
+                }
+                Ok(n) => offset += n,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                    {
+                        return Err(Error::throw(
+                            error_type("file-write"),
+                            format!("timeout writing '{}'", self.name_tmp),
+                        ));
+                    }
+                    return Err(Error::throw(
+                        error_type("file-write"),
+                        format!("unable to write '{}': {e}", self.name_tmp),
+                    ));
+                }
             }
-            self.current += chunk.len() as u64;
-            offset = end;
         }
         Ok(())
     }
 
     /// Unlink an existing file (`storageWriteSftpUnlinkExisting`).
-    fn unlink_existing(&self, session: &mut SftpSession) -> Result<(), Error> {
-        let code = session.remove(&self.name)?;
-        if code != protocol::FX_OK {
-            return Err(session::status_error(
-                "file-remove",
-                &format!("unable to remove existing '{}'", self.name),
-                code,
-                "",
-            ));
-        }
-        Ok(())
+    fn unlink_existing(&self) -> Result<(), Error> {
+        self.session.unlink(&self.name).map_err(|e| {
+            let rc = session::session_code(&e);
+            if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("file-write"),
+                    format!("timeout unlinking '{}'", self.name),
+                )
+            } else {
+                session::eval_ssh2(
+                    "file-remove",
+                    &format!("unable to remove existing '{}'", self.name),
+                    &e,
+                    None,
+                )
+            }
+        })
     }
 
     /// Rename the temp file into place (`storageWriteSftpRename`).
-    fn rename_into_place(&self, session: &mut SftpSession) -> Result<(), Error> {
-        let code = session.rename(
-            &self.name_tmp,
-            &self.name,
-            protocol::RENAME_OVERWRITE | protocol::RENAME_ATOMIC | protocol::RENAME_NATIVE,
-        )?;
-        if code != protocol::FX_OK {
-            return Err(session::status_error(
-                "file-remove",
-                &format!("unable to move '{}' to '{}'", self.name_tmp, self.name),
-                code,
-                "",
-            ));
-        }
-        Ok(())
+    fn rename_into_place(&self) -> Result<(), Error> {
+        self.session
+            .rename(&self.name_tmp, &self.name)
+            .map_err(|e| {
+                let rc = session::session_code(&e);
+                if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                    Error::throw(
+                        error_type("file-write"),
+                        format!("timeout moving '{}' to '{}'", self.name_tmp, self.name),
+                    )
+                } else {
+                    session::eval_ssh2(
+                        "file-remove",
+                        &format!("unable to move '{}' to '{}'", self.name_tmp, self.name),
+                        &e,
+                        None,
+                    )
+                }
+            })
     }
 
     /// Close the file (`storageWriteSftpClose`): fsync when requested, close the handle, and for an
     /// atomic write rename the temp file into place.
     pub fn close(&mut self) -> Result<(), Error> {
-        let Some(handle) = self.handle.take() else {
+        let Some(mut file) = self.handle.take() else {
             return Ok(());
         };
 
-        let mut session = self.session.lock().expect("sftp session poisoned");
-
         if self.sync_file {
-            let code = session.fsync(&handle)?;
-            if code != protocol::FX_OK {
-                return Err(session::status_error(
-                    "file-sync",
-                    &format!("unable to sync file '{}' after write", self.name_tmp),
-                    code,
-                    "",
-                ));
-            }
+            file.fsync().map_err(|e| {
+                let rc = session::session_code(&e);
+                if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                    Error::throw(
+                        error_type("file-sync"),
+                        format!("timeout syncing file '{}'", self.name_tmp),
+                    )
+                } else {
+                    session::eval_ssh2(
+                        "file-sync",
+                        &format!("unable to sync file '{}' after write", self.name_tmp),
+                        &e,
+                        None,
+                    )
+                }
+            })?;
         }
 
-        let close_code = session.close(&handle)?;
-        if close_code != protocol::FX_OK {
-            return Err(session::status_error(
-                "file-close",
-                &format!("unable to close file '{}' after write", self.name_tmp),
-                close_code,
-                "",
-            ));
-        }
+        file.close().map_err(|e| {
+            let rc = session::session_code(&e);
+            if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("file-close"),
+                    format!("timeout closing file '{}'", self.name_tmp),
+                )
+            } else {
+                session::eval_ssh2(
+                    "file-close",
+                    &format!("unable to close file '{}' after write", self.name_tmp),
+                    &e,
+                    None,
+                )
+            }
+        })?;
 
         if self.atomic {
-            let code = session.rename(
-                &self.name_tmp,
-                &self.name,
-                protocol::RENAME_OVERWRITE | protocol::RENAME_ATOMIC | protocol::RENAME_NATIVE,
-            )?;
-            if code != protocol::FX_OK {
-                // Some servers refuse to rename over an existing file. Remove it and retry, as
-                // upstream does.
-                if code == protocol::FX_FAILURE || code == protocol::FX_FILE_ALREADY_EXISTS {
-                    self.unlink_existing(&mut session)?;
-                    self.rename_into_place(&mut session)?;
+            if let Err(e) = self.session.rename(&self.name_tmp, &self.name) {
+                let rc = session::session_code(&e);
+                if rc == session::LIBSSH2_ERROR_EAGAIN || rc == session::LIBSSH2_ERROR_TIMEOUT {
+                    return Err(Error::throw(
+                        error_type("file-close"),
+                        format!("timeout renaming file '{}'", self.name_tmp),
+                    ));
+                }
+
+                let sftp_err = session::sftp_code(&e);
+                // Some servers refuse to rename over an existing file (write.c:313).
+                if sftp_err == Some(session::FX_FAILURE)
+                    || sftp_err == Some(session::FX_FILE_ALREADY_EXISTS)
+                {
+                    self.unlink_existing()?;
+                    self.rename_into_place()?;
                 } else {
-                    return Err(session::status_error(
+                    return Err(session::eval_ssh2(
                         "file-close",
                         &format!("unable to move '{}' to '{}'", self.name_tmp, self.name),
-                        code,
-                        "",
+                        &e,
+                        None,
                     ));
                 }
             }
@@ -221,7 +258,7 @@ impl SftpWrite {
 /// If `mode_file` or `mode_path` is zero, matching upstream's `ASSERT`.
 #[must_use]
 pub fn storage_write_sftp_new(
-    session: Arc<Mutex<SftpSession>>,
+    session: Arc<SftpSession>,
     name: &str,
     param: &SftpWriteParam,
 ) -> SftpWrite {
@@ -243,7 +280,6 @@ pub fn storage_write_sftp_new(
         sync_file: param.sync_file,
         atomic: param.atomic,
         handle: None,
-        current: 0,
     }
 }
 

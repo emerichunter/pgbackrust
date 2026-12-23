@@ -1,61 +1,79 @@
-//! SFTP session over an `ssh` subprocess.
+//! SFTP transport over libssh2.
 //!
-//! # Why a subprocess
+//! Parity: the session setup in `src/storage/sftp/storage.c` (`storageSftpOpen`, host-key
+//! verification, authentication, the SFTP subsystem) and the error formatting in
+//! `storageSftpEvalLibSsh2Error()`.
 //!
-//! Upstream implements the SFTP driver (`src/storage/sftp/storage.c`) on top of **libssh2**, a C
-//! library. PgBackRust cannot add libssh2 (AGENTS.md R8: no unapproved dependency) and cannot
-//! borrow C code (clean-room rule), so the port owns the SSH transport by driving the system `ssh`
-//! client as a subprocess and speaking the SFTP v3 protocol over its stdin/stdout. This is the
-//! design the round documents: `ssh` handles the SSH handshake, key exchange, host-key policy and
-//! authentication exactly as libssh2 does for upstream, and this module owns the SFTP layer.
+//! Upstream is a libssh2 client: it opens a socket, hands the file descriptor to
+//! `libssh2_session_handshake()`, verifies the host key through `libssh2_knownhost_*` (or compares
+//! the `libssh2_hostkey_hash()` digest), authenticates with `libssh2_userauth_publickey_fromfile()`
+//! and drives the subsystem with `libssh2_sftp_*`. It never spawns a process. This module uses the
+//! `ssh2` crate, the Rust binding for that same libssh2, so the handshake, the known-hosts and the
+//! SFTP subsystem are the reference implementation rather than a reimplementation.
 //!
-//! # Option construction
+//! # Blocking mode
 //!
-//! The `-o` set is upstream's `protocolRemoteParamSsh()` (`src/protocol/helper.c:610-624`, the
-//! `LogLevel=error`/`Compression=no`/`PasswordAuthentication=no` trio) extended with the
-//! SFTP-specific options the driver's parameters imply (`-i` identity file, `-p` port,
-//! `ConnectTimeout`, `ServerAlive*` keep-alive and the host-key options). The subsystem request is
-//! `-s sftp`.
+//! Upstream sets the session non-blocking (`libssh2_session_set_blocking(session, 0)`) and waits on
+//! the socket itself with `fdReady()` whenever libssh2 returns `LIBSSH2_ERROR_EAGAIN`
+//! (`storageSftpWaitFd`). The `ssh2` crate does not expose the block-direction wait, so this port
+//! leaves libssh2 in blocking mode and sets `libssh2_session_set_timeout()` to the configured
+//! timeout; libssh2 then performs the same poll internally and returns `LIBSSH2_ERROR_TIMEOUT` (or
+//! `EAGAIN`) where upstream's own wait would have timed out. The error text is unchanged.
 //!
-//! # Documented deviations
+//! # Limitations of the `ssh2` binding
 //!
-//! - Upstream error text carries `libssh2 error [-31]` alongside `sftp error [N]`. This port has no
-//!   libssh2 errno, so only the `sftp error [N] <text>` segment is produced (see
-//!   [`super::protocol::eval_error`]).
-//! - `repo-sftp-private-key-passphrase` is not forwarded: the `ssh` client reads the passphrase
-//!   from its own agent/tty, so there is no CLI option to pass it through.
-//! - Host-key `fingerprint` verification runs `ssh-keygen` against a temporary known-hosts file
-//!   populated by the connection, rather than libssh2's in-process `libssh2_knownhost_checkp()`.
+//! - `ssh2::File`'s `Read`/`Write` implementations convert the libssh2 error into an
+//!   `std::io::Error` and drop the numeric code, so a read/write failure cannot report the
+//!   `sftp errno [N]` segment upstream prints (`read.c:156`, `write.c:155`). The operation message
+//!   and the timeout distinction are still reproduced. Every other call returns `ssh2::Error`,
+//!   whose `ErrorCode` gives back the `libssh2 error [N]` / `sftp error [N]` segments exactly.
+//! - `host_key_hash()` returns `Option` without the session errno, so the
+//!   `libssh2 hostkey hash failed` message cannot include the trailing `libssh2 errno [N]` segment
+//!   (`storage.c:1360`). This only occurs when libssh2 cannot compute the hash at all.
 
-use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
 
 use crate_error::{Error, error_type};
+use ssh2::{
+    CheckResult, ErrorCode, HashType, HostKeyType, KnownHostFileKind, KnownHostKeyFormat, Session,
+    Sftp,
+};
 
-use super::protocol::{self, Attrs, Reader, Response, Writer};
+/// `PROJECT_NAME` (`src/version.h:10`), used in the generated known-hosts comment.
+pub const PROJECT_NAME: &str = "pgBackRest";
 
-/// SFTP protocol version this client speaks (`LIBSSH2_SFTP_VERSION`).
-pub const SFTP_VERSION: u32 = 3;
+/// `LIBSSH2_ERROR_EAGAIN` (`libssh2.h`).
+pub const LIBSSH2_ERROR_EAGAIN: i32 = -37;
+/// `LIBSSH2_ERROR_TIMEOUT` (`libssh2.h`).
+pub const LIBSSH2_ERROR_TIMEOUT: i32 = -9;
+/// `LIBSSH2_ERROR_SFTP_PROTOCOL` (`libssh2.h`).
+pub const LIBSSH2_ERROR_SFTP_PROTOCOL: i32 = -31;
+/// `LIBSSH2_ERROR_FILE` (`libssh2.h`), returned at the end of a directory listing.
+pub const LIBSSH2_ERROR_FILE: i32 = -16;
 
-/// Transport-level IO for a session: raw bytes in and out.
-///
-/// Object-safe so a session can hold an `ssh` subprocess or an in-process test pipe without
-/// generics leaking into the storage types.
-pub trait SftpIo: Send {
-    /// Read up to `buf.len()` bytes. `Ok(0)` is end of stream.
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
-    /// Write all bytes.
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
-}
+/// `LIBSSH2_FX_NO_SUCH_FILE`.
+pub const FX_NO_SUCH_FILE: i32 = 2;
+/// `LIBSSH2_FX_FAILURE`.
+pub const FX_FAILURE: i32 = 4;
+/// `LIBSSH2_FX_BAD_MESSAGE`.
+pub const FX_BAD_MESSAGE: i32 = 5;
+/// `LIBSSH2_FX_PERMISSION_DENIED`.
+pub const FX_PERMISSION_DENIED: i32 = 3;
+/// `LIBSSH2_FX_FILE_ALREADY_EXISTS`.
+pub const FX_FILE_ALREADY_EXISTS: i32 = 11;
 
-impl<T: Read + Write + Send> SftpIo for T {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        Read::read(self, buf)
-    }
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        Write::write_all(self, buf)
-    }
-}
+/// `LIBSSH2_SFTP_S_IFMT`.
+pub const S_IFMT: u32 = 0o170000;
+/// `LIBSSH2_SFTP_S_IFREG`.
+pub const S_IFREG: u32 = 0o100000;
+/// `LIBSSH2_SFTP_S_IFDIR`.
+pub const S_IFDIR: u32 = 0o040000;
+/// `LIBSSH2_SFTP_S_IFLNK`.
+pub const S_IFLNK: u32 = 0o120000;
+/// `LIBSSH2_SFTP_S_IRWXU | G | O`.
+pub const S_IRWX_MASK: u32 = 0o777;
 
 /// Host key check type (`repo-sftp-host-key-check-type`, `storage.h:31-35`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,21 +90,36 @@ pub enum HostKeyCheckType {
 
 impl HostKeyCheckType {
     /// Parse the `repo-sftp-host-key-check-type` value.
+    ///
+    /// The accepted values mirror the option's allow list; the error text matches upstream's
+    /// allow-list rejection (`src/config/parse.c:2773`).
     pub fn parse(value: &str) -> Result<Self, Error> {
         match value {
             "accept-new" => Ok(HostKeyCheckType::AcceptNew),
             "fingerprint" => Ok(HostKeyCheckType::Fingerprint),
             "none" => Ok(HostKeyCheckType::None),
             "strict" => Ok(HostKeyCheckType::Strict),
-            other => Err(Error::throw(
-                error_type("option-invalid-value"),
-                format!("invalid repo-sftp-host-key-check-type '{other}'"),
+            other => Err(invalid_allow_list(
+                "repo-sftp-host-key-check-type",
+                other,
+                "'accept-new', 'fingerprint', 'none', 'strict'",
             )),
+        }
+    }
+
+    /// The option's StringId spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostKeyCheckType::AcceptNew => "accept-new",
+            HostKeyCheckType::Fingerprint => "fingerprint",
+            HostKeyCheckType::None => "none",
+            HostKeyCheckType::Strict => "strict",
         }
     }
 }
 
-/// Host key hash type (`repo-sftp-host-key-hash-type`, `storage.c:335-360`).
+/// Host key hash type (`repo-sftp-host-key-hash-type`, `storage.c:1324-1350`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostKeyHashType {
     /// `md5`.
@@ -104,14 +137,15 @@ impl HostKeyHashType {
             "md5" => Ok(HostKeyHashType::Md5),
             "sha1" => Ok(HostKeyHashType::Sha1),
             "sha256" => Ok(HostKeyHashType::Sha256),
-            other => Err(Error::throw(
-                error_type("option-invalid-value"),
-                format!("invalid repo-sftp-host-key-hash-type '{other}'"),
+            other => Err(invalid_allow_list(
+                "repo-sftp-host-key-hash-type",
+                other,
+                "'md5', 'sha1', 'sha256'",
             )),
         }
     }
 
-    /// The `ssh-keygen -E` / `ssh -o FingerprintHash=` spelling.
+    /// The option's StringId spelling (`repo-sftp-host-key-hash-type`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -120,9 +154,31 @@ impl HostKeyHashType {
             HostKeyHashType::Sha256 => "sha256",
         }
     }
+
+    /// The libssh2 digest selected by this hash type (`LIBSSH2_HOSTKEY_HASH_*`).
+    #[must_use]
+    pub fn ssh2_hash(self) -> HashType {
+        match self {
+            HostKeyHashType::Md5 => HashType::Md5,
+            HostKeyHashType::Sha1 => HashType::Sha1,
+            HostKeyHashType::Sha256 => HashType::Sha256,
+        }
+    }
 }
 
-/// Connection parameters for a session.
+/// Build the `"'%s' is not allowed for '%s' option\nHINT: allowed values %s"` error
+/// (`src/config/parse.c:2773`).
+fn invalid_allow_list(option: &str, value: &str, allowed: &str) -> Error {
+    Error::throw(
+        error_type("option-invalid-value"),
+        format!(
+            "'{value}' is not allowed for '{option}' option\nHINT: allowed values are {allowed}"
+        ),
+    )
+}
+
+/// Connection parameters for a session, grouping `storageSftpNew`'s arguments and the retained
+/// connection parameters (`storage.c:36-52`).
 #[derive(Clone, Debug)]
 pub struct SftpParam {
     /// Host to connect to.
@@ -131,15 +187,13 @@ pub struct SftpParam {
     pub port: u32,
     /// User to authenticate as.
     pub user: String,
-    /// Connection timeout in milliseconds.
+    /// Connection timeout in milliseconds (`io-timeout`).
     pub timeout_ms: u64,
-    /// `ssh` client command (upstream `cmd-ssh`, default `ssh`).
-    pub cmd_ssh: String,
     /// Private key file path.
     pub key_priv: String,
-    /// Public key file path (unused by the `ssh` transport; recorded for parity).
+    /// Public key file path (`None` to let libssh2 derive it from the private key).
     pub key_pub: Option<String>,
-    /// Private key passphrase (not forwarded; see module docs).
+    /// Private key passphrase.
     pub key_passphrase: Option<String>,
     /// Host key hash type.
     pub host_key_hash_type: HostKeyHashType,
@@ -151,657 +205,599 @@ pub struct SftpParam {
     pub known_hosts: Vec<String>,
 }
 
-/// An `ssh` subprocess speaking SFTP on stdin/stdout. Reaps the child when dropped.
-struct SshTransport {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-}
-
-impl Read for SshTransport {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stdout.read(buf)
-    }
-}
-
-impl Write for SshTransport {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stdin.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stdin.flush()
-    }
-}
-
-impl Drop for SshTransport {
-    fn drop(&mut self) {
-        // Close the channel and reap on every path, including a failed handshake. kill() is
-        // harmless if the child already exited; wait() reaps the zombie either way.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// An SFTP v3 session: protocol version, request ids and the underlying transport.
+/// An open SFTP session over libssh2.
+///
+/// Holds only the `ssh2::Sftp` handle: it owns the session (and the socket) through an internal
+/// reference count, so the socket stays open for the lifetime of the SFTP subsystem.
 pub struct SftpSession {
-    io: Box<dyn SftpIo>,
-    version: u32,
-    next_id: u32,
+    sftp: Sftp,
 }
 
 impl std::fmt::Debug for SftpSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SftpSession")
-            .field("version", &self.version)
-            .finish_non_exhaustive()
+        f.debug_struct("SftpSession").finish_non_exhaustive()
     }
 }
 
 impl SftpSession {
-    /// Wrap an already-established transport and run the SFTP handshake.
-    ///
-    /// On any handshake error the transport is dropped, which reaps the `ssh` child.
-    pub fn from_io(io: Box<dyn SftpIo>) -> Result<Self, Error> {
-        let mut session = SftpSession {
-            io,
-            version: 0,
-            next_id: 0,
-        };
-        session.handshake()?;
-        Ok(session)
-    }
-
-    /// Connect to `param` by spawning `ssh` and run the handshake.
+    /// Connect to `param`: TCP connect, `libssh2_session_handshake`, host-key verification,
+    /// public-key authentication, then `libssh2_sftp_init` (`storageSftpOpen`, `storage.c:1276`).
     ///
     /// # Errors
-    /// If `ssh` cannot be spawned, or the handshake fails; in every case the child is reaped.
+    /// On a connect/handshake/authentication/subsystem failure, with upstream's error text.
     pub fn connect(param: &SftpParam) -> Result<Self, Error> {
-        let (mut command, fingerprint_file) = ssh_command(param);
-
-        let mut child = command.spawn().map_err(|e| {
-            Error::throw_sys(
-                error_type("service"),
-                e.raw_os_error().unwrap_or(0),
-                format!("unable to execute ssh [{}]", param.cmd_ssh),
-            )
+        let session = open_session(param)?;
+        check_host_key(&session, param)?;
+        authenticate(&session, param)?;
+        let sftp = session.sftp().map_err(|e| {
+            let rc = session_code(&e);
+            if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("service"),
+                    "timeout during init of libssh2_sftp session",
+                )
+            } else {
+                eval_ssh2("service", "unable to init libssh2_sftp session", &e, None)
+            }
         })?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::throw(error_type("service"), "unable to open ssh stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::throw(error_type("service"), "unable to open ssh stdout"))?;
-
-        let transport = SshTransport {
-            child,
-            stdin,
-            stdout,
-        };
-
-        let session = SftpSession::from_io(Box::new(transport))?;
-
-        // With hostKeyCheckType=fingerprint the connection has now written the server key into the
-        // temporary known-hosts file; verify it against the configured fingerprint.
-        if param.host_key_check_type == HostKeyCheckType::Fingerprint {
-            if let Some(file) = fingerprint_file {
-                let result = verify_fingerprint(&file, param);
-                let _ = std::fs::remove_file(&file);
-                result?;
-            }
-        }
-
-        Ok(session)
+        Ok(SftpSession { sftp })
     }
 
-    /// The negotiated protocol version.
-    #[must_use]
-    pub fn version(&self) -> u32 {
-        self.version
+    /// Open a file for reading (`LIBSSH2_FXF_READ`, `read.c:54`).
+    pub fn open_read(&self, path: &str) -> Result<ssh2::File, ssh2::Error> {
+        self.sftp.open_mode(
+            Path::new(path),
+            ssh2::OpenFlags::READ,
+            0,
+            ssh2::OpenType::File,
+        )
     }
 
-    /// Run the protocol version exchange: send `SSH_FXP_INIT` and read `SSH_FXP_VERSION`, requiring
-    /// the server's version to be 3 or later.
-    fn handshake(&mut self) -> Result<(), Error> {
-        let mut writer = Writer::new();
-        writer.u32(SFTP_VERSION);
-        self.write_packet(protocol::FXP_INIT, &writer.into_vec())?;
-
-        let (typ, body) = self.read_packet()?;
-        if typ != protocol::FXP_VERSION {
-            return Err(Error::throw(
-                error_type("service"),
-                format!("expected sftp version packet but received type [{typ}]"),
-            ));
-        }
-
-        let mut reader = Reader::new(&body);
-        let version = reader.u32()?;
-
-        if version < 3 {
-            return Err(Error::throw(
-                error_type("service"),
-                format!(
-                    "sftp protocol version [{version}] is not supported (version 3 or greater required)"
-                ),
-            ));
-        }
-
-        self.version = version;
-        Ok(())
+    /// Open a file for writing with upstream's flags (`LIBSSH2_FXF_CREAT | WRITE | TRUNC`,
+    /// `write.c:47`) and the file mode as `ATTR_PERMISSIONS`.
+    pub fn open_write(&self, path: &str, mode: u32) -> Result<ssh2::File, ssh2::Error> {
+        self.sftp.open_mode(
+            Path::new(path),
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE,
+            mode as i32,
+            ssh2::OpenType::File,
+        )
     }
 
-    /// Send a request and read the single response with the matching id.
-    fn request(&mut self, typ: u8, body: &[u8]) -> Result<Response, Error> {
-        self.next_id += 1;
-        let id = self.next_id;
-
-        let mut writer = Writer::new();
-        writer.u32(id);
-        writer.raw(body);
-        self.write_packet(typ, &writer.into_vec())?;
-
-        let (rtyp, rbody) = self.read_packet()?;
-        let mut reader = Reader::new(&rbody);
-        let response_id = reader.u32()?;
-        if response_id != id {
-            return Err(Error::throw(
-                error_type("format"),
-                format!("sftp response id [{response_id}] does not match request id [{id}]"),
-            ));
-        }
-
-        decode_response(rtyp, &mut reader)
+    /// `libssh2_sftp_mkdir_ex` (`storage.c:986`).
+    pub fn mkdir(&self, path: &str, mode: u32) -> Result<(), ssh2::Error> {
+        self.sftp.mkdir(Path::new(path), mode as i32)
     }
 
-    /// Write one packet: `u32 length` (type + body), `u8 type`, body.
-    fn write_packet(&mut self, typ: u8, body: &[u8]) -> Result<(), Error> {
-        let mut packet = Vec::with_capacity(5 + body.len());
-        packet.extend_from_slice(&((1 + body.len()) as u32).to_be_bytes());
-        packet.push(typ);
-        packet.extend_from_slice(body);
-
-        self.io.write_all(&packet).map_err(|e| {
-            Error::throw_sys(
-                error_type("service"),
-                e.raw_os_error().unwrap_or(0),
-                "unable to write to sftp session",
-            )
-        })
+    /// `libssh2_sftp_rmdir_ex` (`storage.c:1128`).
+    pub fn rmdir(&self, path: &str) -> Result<(), ssh2::Error> {
+        self.sftp.rmdir(Path::new(path))
     }
 
-    /// Read one packet, returning its type and body.
-    fn read_packet(&mut self) -> Result<(u8, Vec<u8>), Error> {
-        let mut length_buf = [0u8; 4];
-        self.read_exact(&mut length_buf)?;
-        let length = u32::from_be_bytes(length_buf) as usize;
-        if length == 0 || length > 16 * 1024 * 1024 {
-            return Err(Error::throw(
-                error_type("format"),
-                format!("invalid sftp packet length [{length}]"),
-            ));
-        }
-
-        let mut packet = vec![0u8; length];
-        self.read_exact(&mut packet)?;
-
-        let typ = packet[0];
-        Ok((typ, packet[1..].to_vec()))
+    /// `libssh2_sftp_unlink_ex` (`storage.c:886`, `write.c:179`).
+    pub fn unlink(&self, path: &str) -> Result<(), ssh2::Error> {
+        self.sftp.unlink(Path::new(path))
     }
 
-    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            match self.io.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    return Err(Error::throw(
-                        error_type("service"),
-                        "sftp session closed unexpectedly",
-                    ));
-                }
-                Ok(n) => filled += n,
-                Err(e) => {
-                    return Err(Error::throw_sys(
-                        error_type("service"),
-                        e.raw_os_error().unwrap_or(0),
-                        "unable to read from sftp session",
-                    ));
-                }
-            }
-        }
-        Ok(())
+    /// `libssh2_sftp_rename_ex` with `OVERWRITE | ATOMIC | NATIVE` (`write.c:215`).
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), ssh2::Error> {
+        self.sftp.rename(Path::new(from), Path::new(to), None)
     }
 
-    /// `SSH_FXP_OPEN`. Returns the handle, or the server status for a non-handle reply.
-    pub fn open(
-        &mut self,
-        path: &str,
-        pflags: u32,
-        mode: Option<u32>,
-    ) -> Result<OpenResult, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        writer.u32(pflags);
-        let attrs = match mode {
-            Some(mode) => Attrs {
-                flags: protocol::ATTR_PERMISSIONS,
-                permissions: mode,
-                ..Attrs::default()
-            },
-            None => Attrs::default(),
-        };
-        attrs.write(&mut writer);
-
-        match self.request(protocol::FXP_OPEN, &writer.into_vec())? {
-            Response::Handle(handle) => Ok(OpenResult::Handle(handle)),
-            Response::Status { code, message } => Ok(OpenResult::Status { code, message }),
-            other => Err(unexpected("open", &other)),
-        }
-    }
-
-    /// `SSH_FXP_READ`.
-    pub fn read(&mut self, handle: &[u8], offset: u64, len: u32) -> Result<ReadResult, Error> {
-        let mut writer = Writer::new();
-        writer.string(handle);
-        writer.u64(offset);
-        writer.u32(len);
-
-        match self.request(protocol::FXP_READ, &writer.into_vec())? {
-            Response::Data(data) => Ok(ReadResult::Data(data)),
-            Response::Status { code, message } if code == protocol::FX_EOF => {
-                let _ = message;
-                Ok(ReadResult::Eof)
-            }
-            Response::Status { code, message } => Ok(ReadResult::Status { code, message }),
-            other => Err(unexpected("read", &other)),
-        }
-    }
-
-    /// `SSH_FXP_WRITE`.
-    pub fn write(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(handle);
-        writer.u64(offset);
-        writer.string(data);
-
-        match self.request(protocol::FXP_WRITE, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("write", &other)),
-        }
-    }
-
-    /// `SSH_FXP_CLOSE`.
-    pub fn close(&mut self, handle: &[u8]) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(handle);
-        match self.request(protocol::FXP_CLOSE, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("close", &other)),
-        }
-    }
-
-    /// `SSH_FXP_EXTENDED` `fsync@openssh.com`.
-    pub fn fsync(&mut self, handle: &[u8]) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(b"fsync@openssh.com");
-        writer.string(handle);
-        match self.request(protocol::FXP_EXTENDED, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            Response::Extended => Ok(protocol::FX_OK),
-            other => Err(unexpected("fsync", &other)),
-        }
-    }
-
-    /// `SSH_FXP_STAT` / `SSH_FXP_LSTAT`.
-    pub fn stat(&mut self, path: &str, follow: bool) -> Result<Option<Attrs>, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        let typ = if follow {
-            protocol::FXP_STAT
+    /// `libssh2_sftp_stat_ex` with `STAT`/`LSTAT` (`storage.c:547`).
+    pub fn stat(&self, path: &str, follow: bool) -> Result<ssh2::FileStat, ssh2::Error> {
+        if follow {
+            self.sftp.stat(Path::new(path))
         } else {
-            protocol::FXP_LSTAT
-        };
-        match self.request(typ, &writer.into_vec())? {
-            Response::Attrs(attrs) => Ok(Some(attrs)),
-            Response::Status { code, .. } if code == protocol::FX_NO_SUCH_FILE => Ok(None),
-            Response::Status { code, message } => Err(status_error(
-                "file-open",
-                &format!("unable to get info for path/file '{path}'"),
-                code,
-                &message,
-            )),
-            other => Err(unexpected("stat", &other)),
+            self.sftp.lstat(Path::new(path))
         }
     }
 
-    /// `SSH_FXP_OPENDIR`.
-    pub fn opendir(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        match self.request(protocol::FXP_OPENDIR, &writer.into_vec())? {
-            Response::Handle(handle) => Ok(Some(handle)),
-            Response::Status { code, .. } if code == protocol::FX_NO_SUCH_FILE => Ok(None),
-            Response::Status { code, message } => Err(status_error(
-                "path-open",
-                &format!("unable to list file info for path '{path}'"),
-                code,
-                &message,
-            )),
-            other => Err(unexpected("opendir", &other)),
-        }
+    /// `libssh2_sftp_symlink_ex(..., LIBSSH2_SFTP_READLINK)` (`storage.c:611`).
+    pub fn readlink(&self, path: &str) -> Result<std::path::PathBuf, ssh2::Error> {
+        self.sftp.readlink(Path::new(path))
     }
 
-    /// `SSH_FXP_READDIR`, read to the terminating `SSH_FX_EOF`.
-    pub fn readdir(&mut self, handle: &[u8]) -> Result<Vec<(String, Attrs)>, Error> {
+    /// `libssh2_sftp_open_ex(..., LIBSSH2_SFTP_OPENDIR)` (`storage.c:764`).
+    pub fn opendir(&self, path: &str) -> Result<ssh2::File, ssh2::Error> {
+        self.sftp.opendir(Path::new(path))
+    }
+
+    /// `libssh2_sftp_readdir_ex` to the terminating `LIBSSH2_ERROR_FILE` (`storage.c:803`).
+    pub fn readdir(&self, dir: &mut ssh2::File) -> Result<Vec<(String, ssh2::FileStat)>, Error> {
         let mut result = Vec::new();
         loop {
-            let mut writer = Writer::new();
-            writer.string(handle);
-            match self.request(protocol::FXP_READDIR, &writer.into_vec())? {
-                Response::Name(entries) => result.extend(entries),
-                Response::Status { code, .. } if code == protocol::FX_EOF => break,
-                Response::Status { code, message } => {
-                    return Err(status_error(
-                        "path-open",
-                        "unable to list file info",
-                        code,
-                        &message,
-                    ));
+            match dir.readdir() {
+                Ok((name, stat)) => {
+                    result.push((name.to_string_lossy().into_owned(), stat));
                 }
-                other => return Err(unexpected("readdir", &other)),
+                Err(e) if session_code(&e) == LIBSSH2_ERROR_FILE => break,
+                Err(e) => {
+                    return Err(eval_ssh2("path-open", "unable to list file info", &e, None));
+                }
             }
         }
         Ok(result)
     }
-
-    /// `SSH_FXP_MKDIR`.
-    pub fn mkdir(&mut self, path: &str, mode: u32) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        Attrs {
-            flags: protocol::ATTR_PERMISSIONS,
-            permissions: mode,
-            ..Attrs::default()
-        }
-        .write(&mut writer);
-        match self.request(protocol::FXP_MKDIR, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("mkdir", &other)),
-        }
-    }
-
-    /// `SSH_FXP_RMDIR`.
-    pub fn rmdir(&mut self, path: &str) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        match self.request(protocol::FXP_RMDIR, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("rmdir", &other)),
-        }
-    }
-
-    /// `SSH_FXP_REMOVE`.
-    pub fn remove(&mut self, path: &str) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        match self.request(protocol::FXP_REMOVE, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("remove", &other)),
-        }
-    }
-
-    /// `SSH_FXP_RENAME`.
-    pub fn rename(&mut self, old: &str, new: &str, flags: u32) -> Result<u32, Error> {
-        let mut writer = Writer::new();
-        writer.string(old.as_bytes());
-        writer.string(new.as_bytes());
-        writer.u32(flags);
-        match self.request(protocol::FXP_RENAME, &writer.into_vec())? {
-            Response::Status { code, .. } => Ok(code),
-            other => Err(unexpected("rename", &other)),
-        }
-    }
-
-    /// `SSH_FXP_READLINK`. Returns the link target, or `None` when the link is missing.
-    pub fn readlink(&mut self, path: &str) -> Result<Option<String>, Error> {
-        let mut writer = Writer::new();
-        writer.string(path.as_bytes());
-        match self.request(protocol::FXP_READLINK, &writer.into_vec())? {
-            Response::Name(entries) => Ok(entries.into_iter().next().map(|(name, _attrs)| name)),
-            Response::Status { code, .. } if code == protocol::FX_NO_SUCH_FILE => Ok(None),
-            Response::Status { code, message } => Err(status_error(
-                "file-read",
-                &format!("unable to get destination for link '{path}'"),
-                code,
-                &message,
-            )),
-            other => Err(unexpected("readlink", &other)),
-        }
-    }
 }
 
-/// Result of [`SftpSession::open`].
-#[derive(Clone, Debug)]
-pub enum OpenResult {
-    /// The server returned a handle.
-    Handle(Vec<u8>),
-    /// The server returned a status other than OK.
-    Status {
-        /// Status code.
-        code: u32,
-        /// Server message.
-        message: String,
-    },
-}
-
-/// Result of [`SftpSession::read`].
-#[derive(Clone, Debug)]
-pub enum ReadResult {
-    /// Data was read.
-    Data(Vec<u8>),
-    /// End of file.
-    Eof,
-    /// The server returned a non-EOF status.
-    Status {
-        /// Status code.
-        code: u32,
-        /// Server message.
-        message: String,
-    },
-}
-
-/// Build the error upstream produces for an sftp status (`storageSftpEvalLibSsh2Error`).
+/// Is `err` an SFTP protocol error with code `code`?
 #[must_use]
-pub fn status_error(
-    error_type_name: &str,
-    message: &str,
-    code: u32,
-    _server_message: &str,
-) -> Error {
-    protocol::eval_error(error_type_name, message, code)
+pub fn is_sftp_code(err: &ssh2::Error, code: i32) -> bool {
+    matches!(err.code(), ErrorCode::SFTP(fx) if fx == code)
 }
 
-fn unexpected(op: &str, _response: &Response) -> Error {
-    Error::throw(
-        error_type("format"),
-        format!("unexpected sftp response for {op}"),
-    )
+/// Is `err` a libssh2 session error with code `code`?
+#[must_use]
+pub fn is_session_code(err: &ssh2::Error, code: i32) -> bool {
+    matches!(err.code(), ErrorCode::Session(rc) if rc == code)
 }
 
-fn decode_response(typ: u8, reader: &mut Reader<'_>) -> Result<Response, Error> {
-    match typ {
-        protocol::FXP_STATUS => {
-            let code = reader.u32()?;
-            let message = String::from_utf8_lossy(&reader.string()?).into_owned();
-            let _lang = reader.string()?;
-            Ok(Response::Status { code, message })
-        }
-        protocol::FXP_HANDLE => Ok(Response::Handle(reader.string()?)),
-        protocol::FXP_DATA => Ok(Response::Data(reader.string()?)),
-        protocol::FXP_ATTRS => Ok(Response::Attrs(Attrs::read(reader)?)),
-        protocol::FXP_NAME => {
-            let count = reader.u32()?;
-            let mut entries = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                let filename = String::from_utf8_lossy(&reader.string()?).into_owned();
-                let _longname = reader.string()?;
-                let attrs = Attrs::read(reader)?;
-                entries.push((filename, attrs));
+/// Open the socket and run the libssh2 handshake (`storage.c:1290-1322`).
+fn open_session(param: &SftpParam) -> Result<Session, Error> {
+    let timeout = Duration::from_millis(param.timeout_ms.max(1));
+    let addrs = resolve(&param.host, param.port)?;
+
+    let mut last_err: Option<std::io::Error> = None;
+    let mut tcp: Option<TcpStream> = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
             }
-            Ok(Response::Name(entries))
-        }
-        protocol::FXP_EXTENDED_REPLY => Ok(Response::Extended),
-        other => Err(Error::throw(
-            error_type("format"),
-            format!("unsupported sftp packet type [{other}]"),
-        )),
-    }
-}
-
-/// Build the `ssh` command and (for fingerprint mode) the temporary known-hosts path.
-fn ssh_command(param: &SftpParam) -> (Command, Option<String>) {
-    let mut command = Command::new(&param.cmd_ssh);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    // Fixed parameters upstream uses for the ssh remote protocol (protocolRemoteParamSsh).
-    command.arg("-o").arg("LogLevel=error");
-    command.arg("-o").arg("Compression=no");
-    command.arg("-o").arg("PasswordAuthentication=no");
-
-    // Connection timeout (upstream TimeMSec, ssh expects seconds).
-    let timeout_sec = (param.timeout_ms / 1000).max(1);
-    command
-        .arg("-o")
-        .arg(format!("ConnectTimeout={timeout_sec}"));
-
-    // Keep-alive options so a long idle session survives NAT/firewalls.
-    command
-        .arg("-o")
-        .arg(format!("ServerAliveInterval={timeout_sec}"));
-    command.arg("-o").arg("ServerAliveCountMax=3");
-
-    // Host key policy.
-    let mut fingerprint_file = None;
-    match param.host_key_check_type {
-        HostKeyCheckType::None => {
-            command.arg("-o").arg("StrictHostKeyChecking=no");
-        }
-        HostKeyCheckType::AcceptNew => {
-            command.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        }
-        HostKeyCheckType::Strict => {
-            command.arg("-o").arg("StrictHostKeyChecking=yes");
-        }
-        HostKeyCheckType::Fingerprint => {
-            // Accept the key into a temporary known-hosts file and verify the fingerprint after the
-            // connection is established (see `verify_fingerprint`).
-            let file = temp_known_hosts_path();
-            command.arg("-o").arg("StrictHostKeyChecking=no");
-            command.arg("-o").arg(format!("UserKnownHostsFile={file}"));
-            command.arg("-o").arg(format!(
-                "FingerprintHash={}",
-                param.host_key_hash_type.as_str()
-            ));
-            fingerprint_file = Some(file);
+            Err(e) => last_err = Some(e),
         }
     }
-
-    // Explicit known-hosts files when configured (upstream storageSftpKnownHostsFilesList).
-    if !param.known_hosts.is_empty() && param.host_key_check_type != HostKeyCheckType::Fingerprint {
-        let files: Vec<String> = param.known_hosts.iter().map(|f| expand_tilde(f)).collect();
-        command
-            .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", files.join(" ")));
-    }
-
-    command.arg("-i").arg(&param.key_priv);
-    command.arg("-p").arg(param.port.to_string());
-    command.arg("-s");
-    command
-        .arg(format!("{}@{}", param.user, param.host))
-        .arg("sftp");
-
-    (command, fingerprint_file)
-}
-
-/// Expand a leading `~/` to the user's home directory (upstream `storageSftpKnownHostsFilesList`).
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = home.to_string_lossy();
-            return format!("{}/{rest}", home.trim_end_matches('/'));
-        }
-    }
-    path.to_string()
-}
-
-fn temp_known_hosts_path() -> String {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    dir.join(format!("pgbackrust-sftp-kh-{pid}-{nanos}"))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Compare the host key ssh recorded with the configured fingerprint.
-fn verify_fingerprint(file: &str, param: &SftpParam) -> Result<(), Error> {
-    let configured = param.host_fingerprint.as_deref().ok_or_else(|| {
+    let tcp = tcp.ok_or_else(|| {
+        let detail = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no addresses resolved".to_string());
         Error::throw(
-            error_type("option-invalid-value"),
-            "repo-sftp-host-fingerprint must be set when repo-sftp-host-key-check-type=fingerprint",
+            error_type("service"),
+            format!(
+                "unable to connect to sftp host '{}:{}': {detail}",
+                param.host, param.port
+            ),
         )
     })?;
 
-    let output = Command::new("ssh-keygen")
-        .arg("-l")
-        .arg("-E")
-        .arg(param.host_key_hash_type.as_str())
-        .arg("-f")
-        .arg(file)
-        .output()
-        .map_err(|e| {
-            Error::throw_sys(
-                error_type("service"),
-                e.raw_os_error().unwrap_or(0),
-                "unable to execute ssh-keygen",
-            )
-        })?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
 
-    if !output.status.success() {
-        return Err(Error::throw(
+    let mut session = Session::new().map_err(|e| {
+        Error::throw(
             error_type("service"),
-            "unable to determine server host key fingerprint",
-        ));
+            format!("unable to init libssh2 session: {}", e.message()),
+        )
+    })?;
+
+    session.set_tcp_stream(tcp);
+    session.set_blocking(true);
+    session.set_timeout(u32::try_from(param.timeout_ms).unwrap_or(u32::MAX));
+
+    session.handshake().map_err(|e| {
+        let rc = session_code(&e);
+        if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
+            Error::throw(
+                error_type("service"),
+                format!("timeout during libssh2 handshake [{rc}]"),
+            )
+        } else {
+            Error::throw(
+                error_type("service"),
+                format!("libssh2 handshake failed [{rc}]: {}", e.message()),
+            )
+        }
+    })?;
+
+    Ok(session)
+}
+
+/// Resolve `host:port` to socket addresses (`getaddrinfo` in `sckClientNew`).
+fn resolve(host: &str, port: u32) -> Result<Vec<SocketAddr>, Error> {
+    let port = u16::try_from(port).unwrap_or(0);
+    (host, port)
+        .to_socket_addrs()
+        .map(|iter| iter.collect())
+        .map_err(|e| {
+            Error::throw(
+                error_type("service"),
+                format!("unable to resolve sftp host '{host}': {e}"),
+            )
+        })
+}
+
+/// Verify the host key (`storage.c:1324-1485`).
+fn check_host_key(session: &Session, param: &SftpParam) -> Result<(), Error> {
+    match param.host_key_check_type {
+        HostKeyCheckType::None => Ok(()),
+        HostKeyCheckType::Fingerprint => check_fingerprint(session, param),
+        HostKeyCheckType::Strict | HostKeyCheckType::AcceptNew => check_known_hosts(session, param),
     }
+}
 
-    // ssh-keygen prints: "2048 SHA256:xxxx host (RSA)". Extract the middle field.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let actual = text
-        .split_whitespace()
-        .find(|field| field.contains(':') || param.host_key_hash_type == HostKeyHashType::Md5)
-        .unwrap_or("");
+/// Compare `libssh2_hostkey_hash()` against `repo-sftp-host-fingerprint` (`storage.c:1352-1375`).
+fn check_fingerprint(session: &Session, param: &SftpParam) -> Result<(), Error> {
+    let digest = session
+        .host_key_hash(param.host_key_hash_type.ssh2_hash())
+        .ok_or_else(|| Error::throw(error_type("service"), "libssh2 hostkey hash failed"))?;
+    let fingerprint = hex_encode(digest);
 
-    if !fingerprint_eq(actual, configured) {
+    // `repo-sftp-host-fingerprint` is required when the check type is `fingerprint`
+    // (`src/config/load.c:369`); the driver never sees it unset through the normal path.
+    let configured = param.host_fingerprint.as_deref().ok_or_else(|| {
+        Error::throw(
+            error_type("option-required"),
+            "backup command requires option: repo-sftp-host-fingerprint",
+        )
+    })?;
+
+    if fingerprint != configured {
         return Err(Error::throw(
             error_type("service"),
             format!(
-                "host [{}] and configured fingerprint (repo-sftp-host-fingerprint) [{}] do not match",
-                actual, configured
+                "host [{fingerprint}] and configured fingerprint (repo-sftp-host-fingerprint) [{configured}] do not match"
             ),
         ));
     }
     Ok(())
 }
 
-fn fingerprint_eq(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
+/// Check the host key against the known-hosts files (`storage.c:1376-1485`).
+fn check_known_hosts(session: &Session, param: &SftpParam) -> Result<(), Error> {
+    let mut known_hosts = session.known_hosts().map_err(|e| {
+        Error::throw(
+            error_type("service"),
+            format!(
+                "failure during libssh2_knownhost_init: libssh2 errno [{}] {}",
+                session_code(&e),
+                e.message()
+            ),
+        )
+    })?;
+
+    for file in known_hosts_files(&param.known_hosts) {
+        // read_file returns the number of hosts loaded, 0 for an empty file, or a negative error.
+        // Upstream logs the per-file result and continues; failures are not fatal here.
+        let _ = known_hosts.read_file(Path::new(&file), KnownHostFileKind::OpenSSH);
+    }
+
+    let (host_key, host_key_type) = session.host_key().ok_or_else(|| {
+        Error::throw(
+            error_type("service"),
+            "libssh2_session_hostkey failed to get hostkey",
+        )
+    })?;
+    let host = param.host.clone();
+
+    match known_hosts.check_port(&host, u16::try_from(param.port).unwrap_or(0), host_key) {
+        CheckResult::Match => Ok(()),
+        failure => {
+            let rc = failure_code(failure);
+            match param.host_key_check_type {
+                HostKeyCheckType::Strict => Err(Error::throw(
+                    error_type("service"),
+                    format!(
+                        "known hosts failure: '{host}' {} [{rc}]: check type [{}]",
+                        failure_message(failure),
+                        param.host_key_check_type.as_str()
+                    ),
+                )),
+                HostKeyCheckType::AcceptNew => match failure {
+                    CheckResult::Mismatch | CheckResult::Failure => Err(Error::throw(
+                        error_type("service"),
+                        format!(
+                            "known hosts failure: '{host}': {} [{rc}]: check type [{}]",
+                            failure_message(failure),
+                            param.host_key_check_type.as_str()
+                        ),
+                    )),
+                    _ => update_known_hosts_file(session, host_key_type, &host, host_key),
+                },
+                // `check_host_key` only calls this for strict/accept-new.
+                HostKeyCheckType::None | HostKeyCheckType::Fingerprint => Ok(()),
+            }
+        }
+    }
+}
+
+/// The raw `libssh2_knownhost_checkp()` return code (`storage.c:220-248`).
+fn failure_code(result: CheckResult) -> i32 {
+    result as i32
+}
+
+/// `storageSftpKnownHostCheckpFailureMsg()` (`storage.c:219-248`).
+fn failure_message(result: CheckResult) -> &'static str {
+    match result {
+        CheckResult::Failure => "LIBSSH2_KNOWNHOST_CHECK_FAILURE",
+        CheckResult::NotFound => "not found in known hosts files: LIBSSH2_KNOWNHOST_CHECK_NOTFOUND",
+        CheckResult::Mismatch => "mismatch in known hosts files: LIBSSH2_KNOWNHOST_CHECK_MISMATCH",
+        CheckResult::Match => "LIBSSH2_KNOWNHOST_CHECK_MATCH",
+    }
+}
+
+/// Add a new host key to the user's known-hosts file (`storageSftpUpdateKnownHostsFile`,
+/// `storage.c:275-372`).
+fn update_known_hosts_file(
+    session: &Session,
+    host_key_type: HostKeyType,
+    host: &str,
+    host_key: &[u8],
+) -> Result<(), Error> {
+    // Unsupported key types are reported but not written (storage.c:352).
+    if matches!(host_key_type, HostKeyType::Unknown) {
+        return Ok(());
+    }
+
+    let home = user_home().ok_or_else(|| {
+        Error::throw(
+            error_type("service"),
+            "unable to determine user home directory for known_hosts update",
+        )
+    })?;
+    let path = Path::new(&home).join(".ssh").join("known_hosts");
+
+    let mut known_hosts = session.known_hosts().map_err(|e| {
+        Error::throw(
+            error_type("service"),
+            format!(
+                "libssh2_knownhost_init failed for '{}' for update: libssh2 errno [{}] {}",
+                path.display(),
+                session_code(&e),
+                e.message()
+            ),
+        )
+    })?;
+
+    if known_hosts
+        .read_file(&path, KnownHostFileKind::OpenSSH)
+        .is_err()
+    {
+        // Missing known_hosts file: create an empty one (mode 0600) under ~/.ssh (mode 0700),
+        // then load it again (storage.c:314-323).
+        ensure_known_hosts_file(&path)?;
+        let _ = known_hosts.read_file(&path, KnownHostFileKind::OpenSSH);
+    }
+
+    let comment = format!("Generated from {PROJECT_NAME}");
+    let format = KnownHostKeyFormat::from(host_key_type);
+    known_hosts
+        .add(host, host_key, &comment, format)
+        .map_err(|e| {
+            Error::throw(
+                error_type("service"),
+                format!(
+                    "failed to add '{host}' to known_hosts internal list: {}",
+                    e.message()
+                ),
+            )
+        })?;
+
+    known_hosts
+        .write_file(&path, KnownHostFileKind::OpenSSH)
+        .map_err(|e| {
+            Error::throw(
+                error_type("service"),
+                format!(
+                    "unable to write '{}' for update: {}",
+                    path.display(),
+                    e.message()
+                ),
+            )
+        })
+}
+
+/// Create `~/.ssh` (0700) and an empty `known_hosts` (0600) if they are missing.
+fn ensure_known_hosts_file(path: &Path) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            Error::throw_sys(
+                error_type("service"),
+                e.raw_os_error().unwrap_or(0),
+                format!("unable to create '{}'", parent.display()),
+            )
+        })?;
+    }
+    if !path.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| {
+                Error::throw_sys(
+                    error_type("service"),
+                    e.raw_os_error().unwrap_or(0),
+                    format!("unable to create '{}'", path.display()),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Build the known-hosts file list (`storageSftpKnownHostsFilesList`, `storage.c:639-680`).
+#[must_use]
+pub fn known_hosts_files(known_hosts: &[String]) -> Vec<String> {
+    if known_hosts.is_empty() {
+        let mut result = Vec::new();
+        if let Some(home) = user_home() {
+            result.push(format!("{home}/.ssh/known_hosts"));
+            result.push(format!("{home}/.ssh/known_hosts2"));
+        }
+        result.push("/etc/ssh/ssh_known_hosts".to_string());
+        result.push("/etc/ssh/ssh_known_hosts2".to_string());
+        result
+    } else {
+        known_hosts
+            .iter()
+            .map(|entry| expand_tilde(entry.trim()))
+            .collect()
+    }
+}
+
+/// Expand a leading `~/` to the user's home directory (`storageSftpExpandTildePath`,
+/// `storage.c:683-700`).
+#[must_use]
+pub fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = user_home() {
+            return format!("{home}/{rest}");
+        }
+    }
+    path.to_string()
+}
+
+/// The current user's home directory (`userHome()`, `src/common/user.c:187`).
+#[must_use]
+pub fn user_home() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty())
+}
+
+/// Authenticate with `libssh2_userauth_publickey_fromfile()` (`storage.c:1487-1515`).
+fn authenticate(session: &Session, param: &SftpParam) -> Result<(), Error> {
+    let key_priv = expand_tilde(&param.key_priv);
+    let key_pub = param.key_pub.as_deref().map(expand_tilde);
+
+    session
+        .userauth_pubkey_file(
+            &param.user,
+            key_pub.as_deref().map(Path::new),
+            Path::new(&key_priv),
+            param.key_passphrase.as_deref(),
+        )
+        .map_err(|e| {
+            let rc = session_code(&e);
+            if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("service"),
+                    "timeout during public key authentication",
+                )
+            } else {
+                eval_ssh2(
+                    "service",
+                    "public key authentication failed",
+                    &e,
+                    Some(
+                        "HINT: libssh2 compiled against non-openssl libraries requires --repo-sftp-private-key-file and\
+                         --repo-sftp-public-key-file to be provided\n\
+                         HINT: libssh2 versions before 1.9.0 expect a PEM format keypair, try ssh-keygen -m PEM -t rsa -P \"\" to\
+                         generate the keypair\n\
+                         HINT: check authorization log on the SFTP server",
+                    ),
+                )
+            }
+        })
+}
+
+/// `storageSftpEvalLibSsh2Error()` (`storage.c:449-472`): build
+/// `"{message}: libssh2 error [{rc}]: sftp error [{fx}] {text}\n{hint}"` from an `ssh2::Error`.
+#[must_use]
+pub fn eval_ssh2(
+    error_type_name: &str,
+    message: &str,
+    err: &ssh2::Error,
+    hint: Option<&str>,
+) -> Error {
+    let (ssh2_errno, sftp_errno) = split_code(err);
+
+    let mut text = String::new();
+    if !message.is_empty() {
+        text.push_str(message);
+        if ssh2_errno != 0 {
+            text.push_str(": ");
+        }
+    }
+    if ssh2_errno != 0 {
+        text.push_str(&format!("libssh2 error [{ssh2_errno}]"));
+    }
+    if ssh2_errno == LIBSSH2_ERROR_SFTP_PROTOCOL {
+        text.push_str(&format!(
+            ": sftp error [{sftp_errno}] {}",
+            status_text(sftp_errno)
+        ));
+    }
+    if let Some(hint) = hint {
+        text.push('\n');
+        text.push_str(hint);
+    }
+
+    Error::throw(error_type(error_type_name), text)
+}
+
+/// Split an `ssh2::Error` into `(libssh2 errno, sftp errno)`, the values upstream passes to
+/// `storageSftpEvalLibSsh2Error()`.
+#[must_use]
+pub fn split_code(err: &ssh2::Error) -> (i32, u32) {
+    match err.code() {
+        // `ssh2` converts `LIBSSH2_ERROR_SFTP_PROTOCOL` into the sftp code; upstream sees the
+        // protocol errno with the sftp code alongside it.
+        ErrorCode::SFTP(fx) => (LIBSSH2_ERROR_SFTP_PROTOCOL, i32_to_u32(fx)),
+        ErrorCode::Session(rc) => (rc, 0),
+    }
+}
+
+fn i32_to_u32(value: i32) -> u32 {
+    u32::try_from(value).unwrap_or(0)
+}
+
+/// The libssh2 session errno for an error.
+#[must_use]
+pub fn session_code(err: &ssh2::Error) -> i32 {
+    match err.code() {
+        ErrorCode::Session(rc) => rc,
+        ErrorCode::SFTP(_) => LIBSSH2_ERROR_SFTP_PROTOCOL,
+    }
+}
+
+/// The sftp protocol code an error carries, if any.
+#[must_use]
+pub fn sftp_code(err: &ssh2::Error) -> Option<i32> {
+    match err.code() {
+        ErrorCode::SFTP(fx) => Some(fx),
+        ErrorCode::Session(_) => None,
+    }
+}
+
+/// Human-readable text for an SFTP status code (`libssh2SftpErrorMsg`, `storage.c:115-255`).
+#[must_use]
+pub fn status_text(error: u32) -> &'static str {
+    match error {
+        1 => "eof",
+        2 => "no such file",
+        3 => "permission denied",
+        4 => "failure",
+        5 => "bad message",
+        6 => "no connection",
+        7 => "connection lost",
+        8 => "operation unsupported",
+        9 => "invalid handle",
+        10 => "no such path",
+        11 => "file already exists",
+        12 => "write protect",
+        13 => "no media",
+        14 => "no space on filesystem",
+        15 => "quota exceeded",
+        16 => "unknown principal",
+        17 => "lock conflict",
+        18 => "directory not empty",
+        19 => "not a directory",
+        20 => "invalid filename",
+        21 => "link loop",
+        _ => "unknown error",
+    }
+}
+
+/// Lower-case hex encoding, matching upstream's `encodeToStr(encodingHex, ...)`.
+#[must_use]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }

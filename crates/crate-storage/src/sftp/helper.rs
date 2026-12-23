@@ -6,7 +6,7 @@
 use crate_config::ConfigOption;
 use crate_config::config::{
     cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null, cfg_option_idx_uint,
-    cfg_option_str, cfg_option_uint64,
+    cfg_option_uint64,
 };
 use crate_error::Error;
 use crate_types::string_id::str_id_to_bytes;
@@ -60,7 +60,6 @@ pub fn storage_sftp_helper(
         timeout_ms: cfg_option_uint64(ConfigOption::IoTimeout),
         key_priv: cfg_option_idx_str(ConfigOption::RepoSftpPrivateKeyFile, repo_idx),
         host_key_hash_type: hash_type,
-        cmd_ssh: cfg_option_str(ConfigOption::CmdSsh),
         write,
         mode_file: 0,
         mode_path: 0,
@@ -172,7 +171,7 @@ mod tests {
         set(
             ConfigOption::RepoSftpHostPort,
             ConfigOptionDataType::Integer,
-            CfgValue::Int(22),
+            CfgValue::Int(1),
             &mut cfg,
         );
         set(
@@ -205,12 +204,6 @@ mod tests {
             str_id(b"strict"),
             &mut cfg,
         );
-        set(
-            ConfigOption::CmdSsh,
-            ConfigOptionDataType::String,
-            CfgValue::Str("/nonexistent/pgbr-ssh-xyz".to_string()),
-            &mut cfg,
-        );
 
         // Nullable options the helper reads; valid but unset.
         mark_valid(
@@ -236,7 +229,12 @@ mod tests {
     fn helper_resolves_config_and_attempts_connection() {
         cfg_init(test_config());
         let err = storage_sftp_helper(0, false, None).unwrap_err();
+        // Port 1 is closed, so the TCP connect fails before any SSH exchange.
         assert_eq!(err.name(), "service");
-        assert!(err.message().starts_with("unable to execute ssh"));
+        assert!(
+            err.message().starts_with("unable to connect to sftp host"),
+            "unexpected message: {}",
+            err.message()
+        );
     }
 }

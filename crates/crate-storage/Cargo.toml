@@ -20,6 +20,14 @@ crate-pack = { workspace = true }
 # `storageRemoteFeatureProtocol` resolves the remote storage from the `remote-type`/`repo-path`/
 # `pg-path` options, exactly as `src/storage/helper.c` does; `helper.c` is part of this crate.
 crate-config = { path = "../crate-config" }
+# SFTP transport (approved dependency exception, AGENTS.md section 3/R8): upstream's
+# `src/storage/sftp/storage.c` is a libssh2 client and never spawns a process -- it calls
+# libssh2 71 times for the session handshake, host-key/known-hosts checking and the SFTP
+# subsystem. The `ssh2` crate is the Rust binding for that same libssh2, so the handshake,
+# the `libssh2_knownhost_*` API and the `libssh2_sftp_*` subsystem stay the reference
+# implementation rather than a reimplementation that could drift. `vendored-openssl` lets
+# libssh2 use the same OpenSSL crate-io already links for TLS. Confined to `src/sftp/`.
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 
 [dev-dependencies]
 crate-io = { workspace = true }
