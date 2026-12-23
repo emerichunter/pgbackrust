@@ -21,20 +21,35 @@
 //! directory. `--no-link-all` removes every non-tablespace link that was not remapped, restoring
 //! its contents in place (`remap.c.inc`).
 //!
+//! `--db-include`/`--db-exclude` select databases out of a full backup. The manifest's
+//! `[db:history]` entries and the `PG_VERSION` files under `base/` and each tablespace directory
+//! name the databases in the backup; a named one that matches nothing is an error. The files of a
+//! database that is not selected are written as sparse, zeroed files to their recorded length so
+//! PostgreSQL can still run recovery, while their `PG_VERSION` is restored normally
+//! (`select.c.inc`, `restoreFileZeroed`). A skipped file is never read from the repository and is
+//! not checksummed.
+//!
+//! With `--delta` or `--force` the destination is allowed to be a populated data directory, and
+//! the entries that are not in the manifest are removed before anything is restored: files and
+//! links first, then the now-empty directories, reporting each removal, while a manifest link, a
+//! tablespace directory and a file outside a manifest target are never touched (`clean.c.inc`
+//! steps 1-2).
+//!
 //! Out of scope: PostgreSQL has no `--data-only` restore option in this checkout, so no such
-//! switch is honoured; removing files that are not in the manifest (`clean.c.inc`) and the client
-//! half of the parallel restore protocol (`restoreJobCallback`/`restoreJobResult` and the bundle
-//! multi-read in `process.c.inc`) remain for later slices. The per-worker handler itself
-//! (`restoreFileProtocol`, `protocol.c`) is ported.
+//! switch is honoured, and the client half of the parallel restore protocol
+//! (`restoreJobCallback`/`restoreJobResult` and the bundle multi-read in `process.c.inc`) remains
+//! for later slices. The per-worker handler itself (`restoreFileProtocol`, `protocol.c`) is ported.
 //!
 //! # Parity
 //! - `cmdRestore` — select a backup set, load and validate the manifest, build paths/links,
 //!   materialise files, write recovery settings (`src/command/restore/restore.c`).
-//! - `restoreBackupSet` — `select.c.inc`.
+//! - `restoreBackupSet` / `restoreSelectiveExpression` — `select.c.inc`.
 //! - `restorePathValidate` / `restoreManifestValidate` — `validate.c.inc`.
 //! - `restoreManifestMap` — `remap.c.inc`: data directory, tablespace and link remapping.
-//! - `restoreFile` — `file.c.inc`: the delta decision (preserve/truncate/copy), decompress,
-//!   decrypt, verify SHA-1, restore mode/time.
+//! - `restoreCleanBuild` (steps 1-2) — `clean.c.inc`: destination check and removal of files,
+//!   links and paths that are not in the manifest.
+//! - `restoreFile` — `file.c.inc`: the delta decision (preserve/truncate/copy), the selective
+//!   zeroing, decompress, decrypt, verify SHA-1, restore mode/time.
 //! - `restoreFileProtocol` — `protocol.c`: unpack a `restore-file` job, restore each file, pack
 //!   the `(manifest file, result, block-incremental delta size)` triples.
 //! - `blockChecksumNew` / `blockChecksumNewPack` — `blockChecksum.c` (via `block_checksum`).
@@ -78,9 +93,15 @@ use crate_io::compress::CompressType;
 use crate_log::{log_detail, log_info, log_warn};
 use crate_pack::{IdParam, PackRead, ReadParam, WriteParam};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
+use crate_postgres::db::{pg_db_is_system, pg_db_is_system_id};
+use crate_postgres::version::pg_tablespace_id;
 use crate_protocol::{ProtocolServerResult, protocol_server_result_data};
+use crate_system::reg_exp::{reg_exp_match, reg_exp_new};
 use crate_types::Buffer;
 use crate_types::String as PgString;
+use crate_types::convert::cvt_z_to_uint;
+use crate_types::list::SortOrder;
+use crate_types::string_list::StringList;
 
 use crate::block_checksum::block_checksum_new;
 use crate::block_delta::{block_delta_new, block_delta_next};
@@ -198,6 +219,304 @@ fn hash_option(opt: ConfigOption) -> Vec<(String, String)> {
     raw.split_once('=')
         .map(|(key, value)| vec![(key.to_string(), value.to_string())])
         .unwrap_or_default()
+}
+
+/// Databases named for a selective restore, from `--db-include` / `--db-exclude`.
+///
+/// Mirrors `cfgOptionLst(cfgOptDbInclude)` / `cfgOptionLst(cfgOptDbExclude)`. An empty list is the
+/// option not set, which is how `cfgOptionTest()` gates the whole feature (`select.c.inc:236`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreSelect {
+    /// `--db-include`: the databases to restore; every other database's files are zeroed.
+    pub db_include: Vec<String>,
+    /// `--db-exclude`: the databases to zero; every other database is restored.
+    pub db_exclude: Vec<String>,
+}
+
+impl RestoreSelect {
+    /// No selection — every database is restored, the pre-selective behaviour.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// An explicit selection, for callers that do not read the process configuration.
+    #[must_use]
+    pub fn new(db_include: Vec<String>, db_exclude: Vec<String>) -> Self {
+        Self {
+            db_include,
+            db_exclude,
+        }
+    }
+
+    /// Read the two list options from the loaded configuration.
+    ///
+    /// The config parser stores a list option as its first value only, so a repeated option is a
+    /// config-layer limitation, not a selection one; [`RestoreSelect::new`] carries the full lists.
+    #[must_use]
+    pub fn from_config() -> Self {
+        Self {
+            db_include: list_option(ConfigOption::DbInclude),
+            db_exclude: list_option(ConfigOption::DbExclude),
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.db_include.is_empty() && self.db_exclude.is_empty()
+    }
+}
+
+/// Read a list option's value the way the config layer exposes it.
+fn list_option(opt: ConfigOption) -> Vec<String> {
+    if !cfg_option_test(opt) {
+        return Vec::new();
+    }
+    let display = cfg_option_display(opt);
+    if display.is_empty() || display == "null" {
+        return Vec::new();
+    }
+    vec![display]
+}
+
+/// The expression that identifies the manifest files to zero for a selective restore.
+///
+/// `restoreSelectiveExpression()` (`select.c.inc:232-415`) returns the PostgreSQL regular
+/// expression upstream matches with `regExpMatch()`; the vectors in `restoreTest.c` compare that
+/// exact text. The match is reproduced here as the set of anchored prefixes the expression is built
+/// from — an alternation of `(^<prefix>)` groups — so the project's regular-expression engine needs
+/// no alternation or grouping for this one call site. Matching a prefix is matching the group.
+#[derive(Clone, Debug, Default)]
+pub struct SelectiveExpression {
+    /// The upstream expression text, `None` when nothing is filtered.
+    expression: Option<String>,
+    /// `prefixes[i]` is the path prefix of alternative `i` of the expression.
+    prefixes: Vec<String>,
+}
+
+impl SelectiveExpression {
+    /// The expression text exactly as upstream builds it, or `None` when every database is restored.
+    #[must_use]
+    pub fn expression(&self) -> Option<&str> {
+        self.expression.as_deref()
+    }
+
+    /// Is this manifest file zeroed? This is `restoreFileZeroed()` (`process.c.inc:150-159`): the
+    /// name matches the expression but is not a `PG_VERSION` file, which must always be restored so
+    /// PostgreSQL can start with the partial database set.
+    #[must_use]
+    pub fn zeroes(&self, manifest_name: &str) -> bool {
+        let matched = self
+            .prefixes
+            .iter()
+            .any(|prefix| manifest_name.starts_with(prefix.as_str()));
+        matched && !manifest_name.ends_with(&format!("/{PG_VERSION}"))
+    }
+}
+
+/// Generate the expression that zeros the files of the databases not selected for restore,
+/// `restoreSelectiveExpression()` (`select.c.inc:232-415`).
+///
+/// The manifest's `[db:history]` entries and the `PG_VERSION` files under `base/` and each
+/// tablespace directory name the databases in the backup. An include list removes databases from
+/// the zero set; an exclude-only selection zeros exactly the excluded databases; and with an
+/// include list the system databases stay unless they are explicitly excluded. The result is empty
+/// when every database is restored.
+///
+/// # Errors
+/// `format` when the backup contains no databases at all; `db-missing` when a named database
+/// matches nothing in the backup; `db-invalid` for a system database in the include list or a
+/// database named in both lists.
+pub fn restore_selective_expression(
+    manifest: &Manifest,
+    select: &RestoreSelect,
+) -> Result<SelectiveExpression> {
+    if select.empty() {
+        return Ok(SelectiveExpression::default());
+    }
+
+    let tablespace_id =
+        pg_tablespace_id(manifest.data.pg_version, manifest.data.pg_catalog_version);
+
+    // `^pg_data/base/[0-9]+/PG_VERSION` and the tablespace equivalent (`select.c.inc:245-249`).
+    let base_exp = reg_exp_new(&PgString::from_bytes(
+        format!("^pg_data/base/[0-9]+/{PG_VERSION}").as_bytes(),
+    ));
+    let tablespace_exp = reg_exp_new(&PgString::from_bytes(
+        format!("^pg_tblspc/[0-9]+/{tablespace_id}/[0-9]+/{PG_VERSION}").as_bytes(),
+    ));
+
+    // Standard system databases, even when a user has recreated them (`select.c.inc:260-275`).
+    let mut system_db_id_list = StringList::new();
+    let mut db_list = StringList::new();
+
+    for db_idx in 0..manifest.db_total() {
+        let db = manifest.db(db_idx as u32);
+        if pg_db_is_system(&db.name.log_text()) || pg_db_is_system_id(db.id) {
+            let id = PgString::from_bytes(db.id.to_string().as_bytes());
+            system_db_id_list.add(&id);
+            db_list.add(&id);
+        }
+    }
+
+    for file_idx in 0..manifest.file_total() {
+        let file_name = &manifest.file(file_idx as u32).name;
+        if reg_exp_match(&base_exp, file_name) || reg_exp_match(&tablespace_exp, file_name) {
+            // The database id is the directory component: `base/<id>/PG_VERSION` or
+            // `pg_tblspc/<target>/<version>/<id>/PG_VERSION` (`select.c.inc:282-291`).
+            let db_id = file_name.path().base();
+            // A system database created after the backup began is only in the file list.
+            if pg_db_is_system_id(cvt_z_to_uint(db_id.bytes())) {
+                system_db_id_list.add_if_missing(&db_id);
+            }
+            db_list.add_if_missing(&db_id);
+        }
+    }
+
+    db_list.sort(SortOrder::Asc);
+
+    if db_list.is_empty() {
+        return Err(Error::throw(
+            error_type("format"),
+            "no databases found for selective restore\nHINT: is this a valid cluster?",
+        ));
+    }
+
+    let _ = log_detail(
+        "command/restore",
+        "restoreSelectiveExpression",
+        &format!(
+            "databases found for selective restore ({})",
+            db_list.join(b", ").log_text()
+        ),
+    );
+
+    // Ids of the databases to exclude (`select.c.inc:292-312`).
+    let mut exclude_db_id_list = StringList::new();
+    for exclude_db in &select.db_exclude {
+        let exclude = PgString::from_bytes(exclude_db.as_bytes());
+        let exclude = if db_list.exists(&exclude) {
+            exclude
+        } else {
+            let id = resolve_db_id(manifest, &db_list, &exclude, "exclude")?;
+            PgString::from_bytes(id.to_string().as_bytes())
+        };
+        exclude_db_id_list.add(&exclude);
+    }
+
+    // Remove the included databases from the list to zero (`select.c.inc:341-380`).
+    let mut include_list = StringList::new();
+    for include_db in &select.db_include {
+        let include = PgString::from_bytes(include_db.as_bytes());
+        let include = if db_list.exists(&include) {
+            include
+        } else {
+            let id = resolve_db_id(manifest, &db_list, &include, "include")?;
+            PgString::from_bytes(id.to_string().as_bytes())
+        };
+
+        if system_db_id_list.exists(&include) {
+            return Err(Error::throw(
+                error_type("db-invalid"),
+                "system databases (template0, postgres, etc.) are included by default",
+            ));
+        }
+        if exclude_db_id_list.exists(&include) {
+            return Err(Error::throw(
+                error_type("db-invalid"),
+                format!(
+                    "database to include '{}' is in the exclude list",
+                    include.log_text()
+                ),
+            ));
+        }
+
+        include_list.add(&include);
+        db_list.remove(&include);
+    }
+
+    // With no include list, zero exactly the excluded databases. With an include list, keep the
+    // system databases that are not themselves excluded (`select.c.inc:382-395`).
+    if include_list.is_empty() {
+        db_list = exclude_db_id_list.dup();
+    } else {
+        system_db_id_list.sort(SortOrder::Asc);
+        exclude_db_id_list.sort(SortOrder::Asc);
+        let system_kept = system_db_id_list.merge_anti(&exclude_db_id_list);
+        db_list = db_list.merge_anti(&system_kept);
+    }
+
+    if db_list.is_empty() {
+        let _ = log_info(
+            "command/restore",
+            "restoreSelectiveExpression",
+            "nothing to filter - all user databases have been selected",
+        );
+        return Ok(SelectiveExpression::default());
+    }
+
+    let _ = log_detail(
+        "command/restore",
+        "restoreSelectiveExpression",
+        &format!(
+            "databases excluded (zeroed) from selective restore ({})",
+            db_list.join(b", ").log_text()
+        ),
+    );
+
+    // Build the expression from the databases to zero (`select.c.inc:397-413`).
+    let mut expression = String::new();
+    let mut prefixes = Vec::new();
+    for db_idx in 0..db_list.size() {
+        let db = db_list.get(db_idx).dup();
+
+        if !expression.is_empty() {
+            expression.push('|');
+        }
+        let base_prefix = format!("pg_data/base/{}/", db.log_text());
+        expression.push_str(&format!("(^{base_prefix})"));
+        prefixes.push(base_prefix);
+
+        for target_idx in 0..manifest.target_total() {
+            let target = manifest.target(target_idx as u32);
+            if target.tablespace_id != 0 {
+                let prefix = format!(
+                    "{}/{}/{}/",
+                    target.name.log_text(),
+                    tablespace_id,
+                    db.log_text()
+                );
+                expression.push_str(&format!("|(^{prefix})"));
+                prefixes.push(prefix);
+            }
+        }
+    }
+
+    Ok(SelectiveExpression {
+        expression: Some(expression),
+        prefixes,
+    })
+}
+
+/// Resolve a database named by `--db-include`/`--db-exclude` to the id present in the backup, the
+/// `manifestDbFindDefault()` block of `restoreSelectiveExpression()` (`select.c.inc:300-310`,
+/// `:345-355`). A name that matches no manifest database, or whose id is not among the databases
+/// found in the backup, is a `db-missing` error.
+fn resolve_db_id(
+    manifest: &Manifest,
+    db_list: &StringList,
+    value: &PgString,
+    which: &str,
+) -> Result<u32> {
+    manifest
+        .db_find(value)
+        .map(|db| db.id)
+        .filter(|id| db_list.exists(&PgString::from_bytes(id.to_string().as_bytes())))
+        .ok_or_else(|| {
+            Error::throw(
+                error_type("db-missing"),
+                format!("database to {which} '{}' does not exist", value.log_text()),
+            )
+        })
 }
 
 /// Remap the manifest before a restore, `restoreManifestMap()` (`remap.c.inc`).
@@ -626,15 +945,17 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
         &format!("{repo_name}: restore backup set {label}"),
     );
 
-    restore_from_repo_with_delta_and_map(
-        &repo_path,
-        &stanza,
-        &label,
-        &pg_path,
-        &cipher,
-        RestoreDelta::from_config(),
-        &ManifestMap::from_config(),
-    )?;
+    restore_from_repo_with_options(&RestoreOptions {
+        repo_path: &repo_path,
+        stanza: &stanza,
+        backup_label: &label,
+        pg_path: &pg_path,
+        cipher: &cipher,
+        delta: RestoreDelta::from_config(),
+        map: &ManifestMap::from_config(),
+        select: &RestoreSelect::from_config(),
+        force: cfg_option_bool(ConfigOption::Force),
+    })?;
 
     // Write recovery configuration (postgresql.auto.conf / recovery.signal / standby.signal)
     write_recovery_config(&pg_path, &stanza, &repo_path, repo_idx, &cipher)?;
@@ -717,11 +1038,38 @@ pub fn restore_from_repo_with_delta(
     )
 }
 
+/// The full input to a restore of one backup set.
+///
+/// The per-file and cleanup steps read this context, so the call site reads as what it carries
+/// rather than as a nine-argument list (`cmdRestore`, `restore.c`). `cmd_restore` fills it from the
+/// loaded configuration; the `restore_from_repo*` wrappers supply the documented defaults and
+/// delegate here.
+#[derive(Clone, Copy)]
+pub struct RestoreOptions<'a> {
+    /// Repository root holding `backup/<stanza>/<label>/`.
+    pub repo_path: &'a str,
+    /// Stanza name.
+    pub stanza: &'a str,
+    /// Backup label to restore.
+    pub backup_label: &'a str,
+    /// Destination data directory; the manifest's `pg_data` target is remapped to it.
+    pub pg_path: &'a str,
+    /// Cipher spec used to open the manifest.
+    pub cipher: &'a CipherSpec,
+    /// The `--delta` / `--delta --force` switches.
+    pub delta: RestoreDelta,
+    /// `--tablespace-map` / `--link-map` remapping.
+    pub map: &'a ManifestMap,
+    /// `--db-include` / `--db-exclude` selection.
+    pub select: &'a RestoreSelect,
+    /// `--force`, which enables the cleanup of destination entries absent from the manifest.
+    pub force: bool,
+}
+
 /// Restore one explicit backup set with explicit delta and tablespace/link mappings.
 ///
-/// The manifest is remapped with [`restore_manifest_map`] before any path is created, so a
-/// tablespace file lands under its mapped directory and a mapped link is created as a link. The
-/// delta decision then runs on the remapped destination.
+/// This delegates to [`restore_from_repo_with_options`] with no database selection and `--force`
+/// off, which is the pre-selective, pre-cleanup behaviour.
 ///
 /// # Errors
 /// Path validation, manifest load/validation/remapping, repository reads,
@@ -735,8 +1083,43 @@ pub fn restore_from_repo_with_delta_and_map(
     delta: RestoreDelta,
     map: &ManifestMap,
 ) -> Result<()> {
+    restore_from_repo_with_options(&RestoreOptions {
+        repo_path,
+        stanza,
+        backup_label,
+        pg_path,
+        cipher,
+        delta,
+        map,
+        select: &RestoreSelect::none(),
+        force: false,
+    })
+}
+
+/// Restore one explicit backup set carrying every restore input.
+///
+/// The manifest is remapped with [`restore_manifest_map`] before any path is created, then the
+/// selective-restore expression is generated and the destination is checked and cleaned
+/// (`clean.c.inc` steps 1-2). The delta decision then runs on the remapped destination.
+///
+/// # Errors
+/// Path validation, manifest load/validation/remapping, selective-restore validation, the cleanup
+/// path checks, repository reads, decompression/decryption and checksum verification failures.
+pub fn restore_from_repo_with_options(options: &RestoreOptions<'_>) -> Result<()> {
+    let RestoreOptions {
+        repo_path,
+        stanza,
+        backup_label,
+        pg_path,
+        cipher,
+        delta,
+        map,
+        select,
+        force,
+    } = *options;
+
     // Path validation can disable delta/force when `pg_path` does not look like a data directory.
-    let delta = validate_restore_path(pg_path, delta)?;
+    let (delta, force) = validate_restore_path(pg_path, delta, force)?;
     let mut manifest = load_manifest(repo_path, stanza, backup_label, cipher)?;
     let data_cipher = manifest.1.unwrap_or_else(|| cipher.clone());
     let manifest = &mut manifest.0;
@@ -771,6 +1154,12 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
     // Map the manifest before anything is created on disk, `restoreManifestMap()`.
     restore_manifest_map(manifest, &PgString::from_bytes(pg_path.as_bytes()), map)?;
 
+    // Generate the selective-restore expression, `restoreSelectiveExpression()`.
+    let selective = restore_selective_expression(manifest, select)?;
+
+    // Check and clean the destination before anything is created, `restoreCleanBuild()` steps 1-2.
+    restore_clean_build(manifest, delta.delta || force)?;
+
     let compress = compress_type(manifest.data.backup_option_compress_type);
 
     create_manifest_paths(manifest, pg_path)?;
@@ -804,6 +1193,8 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
                 compress,
                 cipher: &data_cipher,
                 manifest,
+                select: &selective,
+                force,
                 invalidate_pg_control: false,
             },
             file,
@@ -825,6 +1216,8 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
                 compress,
                 cipher: &data_cipher,
                 manifest,
+                select: &selective,
+                force,
                 invalidate_pg_control: invalidate,
             },
             file,
@@ -944,11 +1337,15 @@ HINT: backup.manifest cannot be opened and is required to perform a restore."
 
 /// Validate the restore destination, `restorePathValidate()` (`validate.c.inc`).
 ///
-/// Returns the delta setting that should actually be used. Mirroring upstream, when `--delta` or
-/// `--force` is set but `pg_path` contains neither `PG_VERSION` nor `backup.manifest`, the
-/// destination cannot be confirmed as a data directory: the destructive flags are disabled, a
-/// warning is logged, and a non-empty directory then fails as it always did.
-fn validate_restore_path(pg_path: &str, delta: RestoreDelta) -> Result<RestoreDelta> {
+/// Returns the delta setting and `--force` flag that should actually be used. Mirroring upstream,
+/// when `--delta` or `--force` is set but `pg_path` contains neither `PG_VERSION` nor
+/// `backup.manifest`, the destination cannot be confirmed as a data directory: the destructive
+/// flags are disabled, a warning is logged, and a non-empty directory then fails as it always did.
+fn validate_restore_path(
+    pg_path: &str,
+    delta: RestoreDelta,
+    force: bool,
+) -> Result<(RestoreDelta, bool)> {
     let path = Path::new(pg_path);
 
     if path.join("postmaster.pid").exists() {
@@ -964,7 +1361,8 @@ HINT: remove 'postmaster.pid' only if PostgreSQL is not running."
 
     // A delta/force restore is destructive, so the destination must look like a data directory.
     let mut delta = delta;
-    if (delta.delta || delta.delta_force)
+    let mut force = force;
+    if (delta.delta || delta.delta_force || force)
         && !path.join(PG_VERSION).exists()
         && !path.join(BACKUP_MANIFEST_FILE).exists()
     {
@@ -980,6 +1378,7 @@ destination directories the restore will be aborted."
 
         // Disable delta and force so the restore fails if the directories are not empty.
         delta = RestoreDelta::disabled();
+        force = false;
     }
 
     if path.exists() {
@@ -995,7 +1394,7 @@ HINT: try using --delta if this is what you intended."
 
         // A delta restore is allowed to overwrite a populated directory; otherwise it must be
         // empty (apart from a restart manifest from a prior incomplete restore).
-        if !(delta.delta || delta.delta_force) {
+        if !(delta.delta || delta.delta_force || force) {
             let entries = std::fs::read_dir(path).map_err(|error| {
                 Error::throw_sys(
                     error_type("path-open"),
@@ -1019,7 +1418,360 @@ HINT: try using --delta if this is what you intended."
         }
     }
 
-    Ok(delta)
+    Ok((delta, force))
+}
+
+// ──── clean.c.inc: check and clean the destination ─────────────────────
+
+/// The per-target fields `restoreCleanBuild()` keeps between its two steps
+/// (`clean.c.inc:RestoreCleanCallbackData`).
+struct CleanTarget {
+    /// Manifest name to find files/paths/links under; a tablespace appends its version directory.
+    name: String,
+    /// Absolute destination path; a tablespace appends its version directory.
+    path: String,
+    /// The file part of a file link, `None` for a path target.
+    file: Option<String>,
+    /// Is this the data directory, the only target whose `backup.manifest` is ignored?
+    base: bool,
+    /// Did the target path exist before the restore?
+    exists: bool,
+}
+
+/// Check and clean the destination before anything is created, `restoreCleanBuild()` steps 1-2
+/// (`clean.c.inc:263-470`).
+///
+/// Step 1 checks that each target path exists, is writable and, when `delta` is off, is empty (or,
+/// for a file link, that the file is missing). Step 2 removes the files, links and paths that are
+/// not in the manifest from every target that exists, in the upstream order — files first, then
+/// directories — reporting each removal. A path is only ever removed inside a manifest target, so
+/// a link, a tablespace directory or a file outside the restore target is never touched.
+fn restore_clean_build(manifest: &mut Manifest, delta: bool) -> Result<()> {
+    let tablespace_id =
+        pg_tablespace_id(manifest.data.pg_version, manifest.data.pg_catalog_version);
+
+    // Step 1: build the per-target data and check each path (`clean.c.inc:319-360`).
+    let mut targets: Vec<CleanTarget> = Vec::with_capacity(manifest.target_total());
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        let mut name = target.name.log_text();
+        let mut path = manifest_target_path(manifest, target).log_text();
+
+        // A tablespace target cleans its version/catalog directory (`clean.c.inc:340-347`).
+        if target.type_ == ManifestTargetType::Link && target.tablespace_id != 0 {
+            name = format!("{name}/{tablespace_id}");
+            path = format!("{path}/{tablespace_id}");
+        }
+
+        targets.push(CleanTarget {
+            base: name == "pg_data",
+            file: target.file.as_ref().map(PgString::log_text),
+            name,
+            path,
+            exists: false,
+        });
+    }
+
+    let mut path_checked: Vec<String> = Vec::new();
+    for target in &mut targets {
+        if !path_checked.iter().any(|checked| checked == &target.path) {
+            let _ = log_detail(
+                "command/restore",
+                "restoreCleanBuild",
+                &format!("check '{}' exists", target.path),
+            );
+            path_checked.push(target.path.clone());
+        }
+
+        // `followLink = true`: a target path that is itself a symlink is inspected as its target.
+        let Ok(metadata) = std::fs::metadata(&target.path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+
+        // The current user must be able to write to the directory (`clean.c.inc:365-374`).
+        if metadata.permissions().mode() & 0o700 != 0o700 {
+            return Err(Error::throw(
+                error_type("path-open"),
+                format!(
+                    "unable to restore to path '{}' without rwx permissions",
+                    target.path
+                ),
+            ));
+        }
+
+        // Without delta the directories must be empty, or a file link's file must be missing.
+        if !delta {
+            if let Some(file_name) = &target.file {
+                let file = format!("{}/{}", target.path, file_name);
+                if std::fs::symlink_metadata(&file).is_ok() {
+                    return Err(Error::throw(
+                        error_type("file-exists"),
+                        format!(
+                            "unable to restore file '{file}' because it already exists\n\
+HINT: try using --delta if this is what you intended."
+                        ),
+                    ));
+                }
+            } else {
+                clean_check_empty(target, &target.path)?;
+            }
+        }
+
+        target.exists = true;
+    }
+
+    // Skip `tablespace_map` so PostgreSQL does not rewrite the links in `pg_tblspc`
+    // (`clean.c.inc:370-375`).
+    let tablespace_map = PgString::from_bytes(TABLESPACE_MAP.as_bytes());
+    if manifest.file_exists(&tablespace_map) {
+        let _ = log_detail(
+            "command/restore",
+            "restoreCleanBuild",
+            "skip 'tablespace_map' -- tablespace links will be created based on mappings",
+        );
+        manifest.file_remove(&tablespace_map);
+    }
+
+    // Step 2: the data directory of the pg_data target, so `pg_control` can be removed.
+    let pg_data_path = targets
+        .iter()
+        .find(|target| target.base)
+        .map(|target| target.path.clone())
+        .unwrap_or_default();
+
+    // Remove `pg_control` so the cluster cannot start if the restore does not complete
+    // (`clean.c.inc:394-401`).
+    let pg_control_path = format!("{pg_data_path}/global/pg_control");
+    if std::fs::symlink_metadata(&pg_control_path).is_ok() {
+        let _ = log_detail(
+            "command/restore",
+            "restoreCleanBuild",
+            "remove 'global/pg_control' so cluster will not start if restore does not complete",
+        );
+        std::fs::remove_file(&pg_control_path).map_err(|error| {
+            Error::throw_sys(
+                error_type("file-remove"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to remove file '{pg_control_path}'"),
+            )
+        })?;
+    }
+
+    // Clean each target that exists; a missing target is created later by the path step.
+    for target in &targets {
+        if !target.exists || target.file.is_some() {
+            continue;
+        }
+
+        // Only log when doing a delta restore because otherwise the targets should be empty.
+        if delta {
+            let _ = log_info(
+                "command/restore",
+                "restoreCleanBuild",
+                &format!("remove invalid files/links/paths from '{}'", target.path),
+            );
+        }
+
+        // Check the target directory ownership and mode (`clean.c.inc:416-426`).
+        if let Some(path) = manifest.path_find(&PgString::from_bytes(target.name.as_bytes()))
+            && let Ok(metadata) = std::fs::metadata(&target.path)
+        {
+            restore_clean_mode(&target.path, path.mode, metadata.permissions().mode())?;
+        }
+
+        restore_clean_recurse(manifest, &target.name, target.base, &target.path, delta)?;
+    }
+
+    Ok(())
+}
+
+/// Throw the upstream `PathNotEmptyError` when a target that must be empty holds any entry, with
+/// the data directory's `backup.manifest` ignored (`clean.c.inc:290-302`).
+fn clean_check_empty(target: &CleanTarget, dir: &str) -> Result<()> {
+    for (name, _path, file_type) in read_dir_sorted(dir)? {
+        if target.base && file_type.is_file() && name == BACKUP_MANIFEST_FILE {
+            continue;
+        }
+        return Err(Error::throw(
+            error_type("path-not-empty"),
+            format!(
+                "unable to restore to path '{dir}' because it contains files\n\
+HINT: try using --delta if this is what you intended."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Recurse a target directory and remove the entries that are not in the manifest,
+/// `restoreCleanBuildRecurse()` (`clean.c.inc:280-463`).
+///
+/// `prefix` is the manifest name of `dir`; a child's name is `prefix/<name>`. Files are removed
+/// before directories because the directory is scanned and a file removal cannot hide a later
+/// directory entry. A directory is only removed when it is also absent from the manifest, and it
+/// is recursed into only when the manifest has a matching path and no link.
+fn restore_clean_recurse(
+    manifest: &Manifest,
+    prefix: &str,
+    base: bool,
+    dir: &str,
+    delta: bool,
+) -> Result<()> {
+    for (name, path, file_type) in read_dir_sorted(dir)? {
+        // The data directory ignores `backup.manifest` while cleaning (`clean.c.inc:290-295`).
+        if base && file_type.is_file() && name == BACKUP_MANIFEST_FILE {
+            continue;
+        }
+
+        // Without delta any entry is an error: the directory was expected to be empty.
+        if !delta {
+            return Err(Error::throw(
+                error_type("path-not-empty"),
+                format!(
+                    "unable to restore to path '{dir}' because it contains files\n\
+HINT: try using --delta if this is what you intended."
+                ),
+            ));
+        }
+
+        let manifest_name = format!("{prefix}/{name}");
+        let manifest_key = PgString::from_bytes(manifest_name.as_bytes());
+        let link = manifest.link_find(&manifest_key);
+
+        if file_type.is_symlink() {
+            match link {
+                Some(link) => {
+                    let destination = std::fs::read_link(&path)
+                        .map(|dest| dest.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if destination != link.destination.log_text() {
+                        let _ = log_detail(
+                            "command/restore",
+                            "restoreCleanBuildRecurse",
+                            &format!("remove link '{path}' because destination changed"),
+                        );
+                        remove_clean_entry(&path)?;
+                    }
+                }
+                None => {
+                    let _ = log_detail(
+                        "command/restore",
+                        "restoreCleanBuildRecurse",
+                        &format!("remove invalid link '{path}'"),
+                    );
+                    remove_clean_entry(&path)?;
+                }
+            }
+        } else if file_type.is_dir() {
+            if let Some(path_entry) = manifest.path_find(&manifest_key)
+                && link.is_none()
+            {
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    restore_clean_mode(&path, path_entry.mode, metadata.permissions().mode())?;
+                }
+                restore_clean_recurse(manifest, &manifest_name, false, &path, delta)?;
+            } else {
+                let _ = log_detail(
+                    "command/restore",
+                    "restoreCleanBuildRecurse",
+                    &format!("remove invalid path '{path}'"),
+                );
+                std::fs::remove_dir_all(&path).map_err(|error| {
+                    Error::throw_sys(
+                        error_type("path-remove"),
+                        error.raw_os_error().unwrap_or(0),
+                        format!("unable to remove path '{path}'"),
+                    )
+                })?;
+            }
+        } else if file_type.is_file() {
+            if manifest.file_exists(&manifest_key) && link.is_none() {
+                if let Some(file) = manifest.file_find(&manifest_key)
+                    && let Ok(metadata) = std::fs::metadata(&path)
+                {
+                    restore_clean_mode(&path, file.mode, metadata.permissions().mode())?;
+                }
+            } else {
+                let _ = log_detail(
+                    "command/restore",
+                    "restoreCleanBuildRecurse",
+                    &format!("remove invalid file '{path}'"),
+                );
+                remove_clean_entry(&path)?;
+            }
+        } else {
+            // Special file types cannot exist in the manifest, so they are always removed.
+            let _ = log_detail(
+                "command/restore",
+                "restoreCleanBuildRecurse",
+                &format!("remove special file '{path}'"),
+            );
+            remove_clean_entry(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Update a file or path's mode to the manifest value, `restoreCleanMode()` (`clean.c.inc:140-160`).
+fn restore_clean_mode(pg_path: &str, manifest_mode: u32, actual_mode: u32) -> Result<()> {
+    if manifest_mode != actual_mode & 0o777 {
+        let _ = log_detail(
+            "command/restore",
+            "restoreCleanMode",
+            &format!("update mode for '{pg_path}' to {manifest_mode:04o}"),
+        );
+        set_mode(pg_path, manifest_mode)?;
+    }
+    Ok(())
+}
+
+/// Remove one file or link, as `storageRemoveP(..., .errorOnMissing = true)` does.
+fn remove_clean_entry(path: &str) -> Result<()> {
+    std::fs::remove_file(path).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-remove"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to remove file '{path}'"),
+        )
+    })
+}
+
+/// Read a directory, sorted ascending by name like `storageNewItrP(..., .sortOrder = sortOrderAsc)`.
+fn read_dir_sorted(dir: &str) -> Result<Vec<(String, String, std::fs::FileType)>> {
+    let iter = std::fs::read_dir(dir).map_err(|error| {
+        Error::throw_sys(
+            error_type("path-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open path '{dir}'"),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in iter {
+        let entry = entry.map_err(|error| {
+            Error::throw_sys(
+                error_type("path-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to read path '{dir}'"),
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{dir}/{name}");
+        let file_type = entry.file_type().map_err(|error| {
+            Error::throw_sys(
+                error_type("path-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to get file type for '{path}'"),
+            )
+        })?;
+        entries.push((name, path, file_type));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
 }
 
 fn create_manifest_paths(manifest: &Manifest, pg_path: &str) -> Result<()> {
@@ -1203,6 +1955,8 @@ fn compress_type(compress: crate_info::manifest::CompressType) -> CompressType {
 struct RestoreFileOutcome {
     /// The destination already matched; nothing was written.
     preserved: bool,
+    /// The file belongs to a database excluded from a selective restore, so it was sparse-zeroed.
+    zeroed: bool,
     /// Bytes rewritten by a block-incremental delta (0 for a whole-file copy).
     block_incr_delta_size: u64,
 }
@@ -1451,7 +2205,7 @@ fn hash_existing(
 /// Log one restored file at detail level, the `LOG_DETAIL_PID` line from `process.c.inc`.
 ///
 /// A differential compares these lines for write counts, so a preserved file is marked with
-/// `- exists and matches ...` exactly like upstream.
+/// `- exists and matches ...` and a selective-restore file with `zeroed`, exactly like upstream.
 fn log_restore_file(
     file: &ManifestFile,
     pg_path: &str,
@@ -1462,7 +2216,11 @@ fn log_restore_file(
     let relative = manifest_path_pg(&file.name).log_text();
     let destination = format!("{pg_path}/{relative}");
 
-    let mut log = format!("restore file {destination}");
+    let mut log = String::from("restore");
+    if outcome.zeroed {
+        log.push_str(" zeroed");
+    }
+    log.push_str(&format!(" file {destination}"));
 
     if outcome.preserved {
         log.push_str(" - exists and matches backup");
@@ -1494,8 +2252,10 @@ fn log_restore_file(
         crate::archive::size_format(file.size)
     ));
 
+    // A zeroed file was not read from the repository, so there is no checksum to report.
     if file.size != 0
         && !outcome.preserved
+        && !outcome.zeroed
         && let Some(checksum) = file.checksum_sha1.as_ref()
     {
         log.push_str(&format!(" checksum {}", encode_hex(checksum)));
@@ -1544,6 +2304,10 @@ struct RestoreFileContext<'a> {
     compress: CompressType,
     cipher: &'a CipherSpec,
     manifest: &'a Manifest,
+    /// The selective-restore expression; a matching file is zeroed rather than copied.
+    select: &'a SelectiveExpression,
+    /// `--force`: an existing manifest file is overwritten in place instead of created exclusively.
+    force: bool,
     invalidate_pg_control: bool,
 }
 
@@ -1561,6 +2325,8 @@ fn restore_file(
         compress,
         cipher,
         manifest,
+        select,
+        force,
         invalidate_pg_control,
     } = *ctx;
     let relative = manifest_path_pg(&file.name).log_text();
@@ -1571,6 +2337,17 @@ fn restore_file(
         ));
     }
     let destination = format!("{pg_path}/{relative}");
+
+    // A file of a database excluded from a selective restore is sparse-zeroed to its recorded
+    // length and never read from the repository (`restoreFileZeroed`, `process.c.inc:150-159`).
+    if select.zeroes(&file.name.log_text()) {
+        create_zero_file(&destination, file, true)?;
+        return Ok(RestoreFileOutcome {
+            preserved: false,
+            zeroed: true,
+            block_incr_delta_size: 0,
+        });
+    }
 
     // pg_control must always be rewritten so its checkpoint can be invalidated (upstream restores
     // it to a temp path that a delta never matches, so it is never preserved either).
@@ -1586,13 +2363,14 @@ fn restore_file(
             FileDelta::Preserve => {
                 return Ok(RestoreFileOutcome {
                     preserved: true,
+                    zeroed: false,
                     block_incr_delta_size: 0,
                 });
             }
             FileDelta::Copy {
                 overwrite,
                 block_checksum,
-            } => (overwrite, block_checksum),
+            } => (overwrite || force, block_checksum),
         }
     };
 
@@ -1854,6 +2632,7 @@ fn restore_file_block_incr(
 
     Ok(RestoreFileOutcome {
         preserved: false,
+        zeroed: false,
         block_incr_delta_size,
     })
 }
