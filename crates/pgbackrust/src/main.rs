@@ -132,6 +132,14 @@ fn dispatch_command(command: ConfigCommand) -> Result<i32> {
             crate_command::stanza::cmd_stanza_create()?;
             Ok(0)
         }
+        ConfigCommand::StanzaDelete => {
+            crate_command::stanza::cmd_stanza_delete()?;
+            Ok(0)
+        }
+        ConfigCommand::StanzaUpgrade => {
+            crate_command::stanza::cmd_stanza_upgrade()?;
+            Ok(0)
+        }
         ConfigCommand::Start => {
             crate_command::control::cmd_start()?;
             Ok(0)

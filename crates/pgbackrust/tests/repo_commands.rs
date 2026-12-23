@@ -381,13 +381,13 @@ fn shared_dispatcher_reports_error_code() {
             conf_str,
             "--stanza=test",
             "--allow-root",
-            "stanza-delete",
+            "stanza-rekey",
         ],
     );
     assert_eq!(unsupported.status.code(), Some(48));
     assert_eq!(
         String::from_utf8_lossy(&unsupported.stderr),
-        "ERROR: [048]: invalid command 'stanza-delete'\n"
+        "ERROR: [048]: invalid command 'stanza-rekey'\n"
     );
 
     // A command added this round reports its own error through the same handler.

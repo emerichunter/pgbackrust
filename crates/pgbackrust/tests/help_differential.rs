@@ -57,6 +57,13 @@ fn help_matches_oracle_byte_for_byte() {
     };
 
     // The global help and a representative command with many options and one with few.
+    //
+    // The last three cases set an option that has a default of its own: the command help must show
+    // both the current and the default value, which is the blind spot the round-52 invocation (no
+    // option set) could not see. The option may appear before or after the documented command. A
+    // *global* help invocation cannot set such an option on the command line — only `--help` and
+    // `--version` are accepted for the `help` command and neither renders a value — so the command
+    // help case carries the regression coverage; the global help is still compared above.
     for args in [
         &["help"][..],
         &["help", "backup"][..],
@@ -66,6 +73,9 @@ fn help_matches_oracle_byte_for_byte() {
         &["help", "backup", "buffer-size"][..],
         &["help", "backup", "repo-retention-archive"][..],
         &["help", "archive-push", "repo1-s3-host"][..],
+        &["help", "backup", "--log-level-console=off"][..],
+        &["--log-level-console=off", "help", "backup"][..],
+        &["help", "backup", "--process-max=3"][..],
         &["version"][..],
         &["version", "--output=num"][..],
     ] {
@@ -131,6 +141,11 @@ fn help_matches_committed_fixtures() {
         ("help-backup.txt", &["help", "backup"][..]),
         ("help-repo-ls.txt", &["help", "repo-ls"][..]),
         ("help-backup-force.txt", &["help", "backup", "force"][..]),
+        // An option set on the command line with a default of its own: both attributes render.
+        (
+            "help-backup-loglevel-console.txt",
+            &["help", "backup", "--log-level-console=off"][..],
+        ),
     ];
 
     for (file, args) in cases {

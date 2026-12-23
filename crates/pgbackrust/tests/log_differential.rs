@@ -617,7 +617,157 @@ fn error_codes_survive_formatter_for_three_classes() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// The `start`/`stop` stop-file lifecycle, compared step by step against the oracle.
+/// The `stanza-delete`/`stanza-upgrade` sequence, compared step by step against the oracle.
+///
+/// Each binary runs the whole sequence in its own root: an upgrade on an empty repository (a
+/// `file-missing` failure), a stanza create, an already-up-to-date upgrade, a delete with no stop
+/// file (a `file-missing` failure), a `stop` that creates the stop file, and a `--force` delete
+/// that succeeds. Every step's console and log file are compared normalized, so the messages, the
+/// stop-file requirement and the removal all have to match.
+#[test]
+fn stanza_delete_and_upgrade_sequence_matches_oracle() {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+    if !pg_control_exists() {
+        eprintln!("skipping: no pg_control in PGBR_PGDATA");
+        return;
+    }
+
+    let pg = pgdata();
+    let run_sequence = |bin: &str, root: &Path| -> Vec<Run> {
+        let repo = root.join("repo");
+        let log = root.join("log");
+        let lock = root.join("lock");
+        let conf = root.join("pgbackrest.conf");
+
+        reset_dir(&repo);
+        reset_dir(&log);
+        reset_dir(&lock);
+        std::fs::write(
+            &conf,
+            format!(
+                "[global]\nrepo1-path={}\nlog-path={}\nlock-path={}\n\
+                 log-level-console=info\nlog-level-file=info\nlog-level-stderr=off\n\n\
+                 [{STANZA}]\npg1-path={pg}\n",
+                repo.display(),
+                log.display(),
+                lock.display(),
+            ),
+        )
+        .expect("write config");
+
+        let base = || -> Vec<String> {
+            vec![
+                format!("--config={}", conf.display()),
+                format!("--stanza={STANZA}"),
+                "--allow-root".to_string(),
+            ]
+        };
+
+        let mut runs = Vec::new();
+
+        // upgrade on an empty repository: file-missing failure.
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("--no-online".to_string());
+                args.push("stanza-upgrade".to_string());
+                args
+            },
+            &log,
+        ));
+
+        // create the stanza (offline).
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("--no-online".to_string());
+                args.push("stanza-create".to_string());
+                args
+            },
+            &log,
+        ));
+
+        // upgrade, already up to date.
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("--no-online".to_string());
+                args.push("stanza-upgrade".to_string());
+                args
+            },
+            &log,
+        ));
+
+        // delete with no stop file: file-missing failure.
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("stanza-delete".to_string());
+                args
+            },
+            &log,
+        ));
+
+        // stop creates the stop file.
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("stop".to_string());
+                args
+            },
+            &log,
+        ));
+
+        // force delete succeeds.
+        reset_dir(&log);
+        runs.push(run_bin_raw(
+            bin,
+            &{
+                let mut args = base();
+                args.push("--force".to_string());
+                args.push("stanza-delete".to_string());
+                args
+            },
+            &log,
+        ));
+
+        runs
+    };
+
+    let root = temp_root("stanza-du-seq");
+    let theirs = run_sequence(oracle().expect("oracle"), &root);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("recreate root");
+    let ours = run_sequence(pgbackrust(), &root);
+
+    let labels = [
+        "upgrade empty (failure)",
+        "stanza-create",
+        "upgrade already up to date",
+        "delete no stop file (failure)",
+        "stop",
+        "delete --force",
+    ];
+    for (idx, (theirs, ours)) in theirs.iter().zip(ours.iter()).enumerate() {
+        assert_same(labels[idx], theirs, ours);
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 ///
 /// `stop` creates `<stanza>.stop`; a second `stop` warns that it already exists; `start` removes
 /// it; a second `start` warns that it does not exist. Each binary runs the whole sequence in its

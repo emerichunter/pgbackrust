@@ -2,7 +2,11 @@
 //!
 //! # Parity
 //! - `cmdStanzaCreate` — create an empty stanza (`create.c`).
+//! - `cmdStanzaDelete` — delete a stanza from one repository (`delete.c`).
+//! - `cmdStanzaUpgrade` — bring a stanza's info files forward to the current database and the
+//!   requested repository format (`upgrade.c`).
 //! - `cipherSpecGen` — generate a sub passphrase for a new stanza (`common.c`).
+//! - `cipherRotateTime` — the time for a new archive key (`common.c`).
 //! - `cipherPassGenerated` — the format-6 "looks generated" passphrase check (`create.c`).
 //! - `pgValidate` — validate and return the database information; the online branch discovers the
 //!   primary through `dbGet`, reads its `pg_control`, and checks the configured path/version and
@@ -13,18 +17,26 @@
 //! `backup/<stanza>` and `archive/<stanza>`.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_group_idx_total, cfg_option_group_name,
-    cfg_option_idx_str, cfg_option_idx_uint, cfg_option_str,
+    ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_display,
+    cfg_option_group_idx_default, cfg_option_group_idx_total, cfg_option_group_name,
+    cfg_option_idx_source, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_test,
+    cfg_option_idx_uint, cfg_option_str,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::common::crypto_random_bytes;
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_format::format::{REPOSITORY_FORMAT_6, REPOSITORY_FORMAT_MIN, repo_format_digest};
-use crate_info::info_archive::{InfoArchive, info_archive_load_file, info_archive_save_to_storage};
-use crate_info::info_backup::{InfoBackup, info_backup_load_file, info_backup_save_to_storage};
+use crate_info::info_archive::{
+    InfoArchive, info_archive_cipher_rotate, info_archive_load_file, info_archive_save_file,
+    info_archive_save_to_storage,
+};
+use crate_info::info_backup::{
+    InfoBackup, info_backup_load_file, info_backup_save_file, info_backup_save_to_storage,
+};
 use crate_info::info_pg::pg_version_to_str;
 use crate_log::log_info;
 use crate_log::log_warn;
@@ -35,7 +47,10 @@ use crate_storage::storage::{
 };
 use crate_types::{EncodingType, decode_to_bin, encode_to_str};
 
-use crate::check::common::{DbConfig, check_db_config};
+use crate::check::common::{
+    DbConfig, check_db_config, check_stanza_info as check_stanza_info_common,
+    load_stanza_info_pair, repo_cipher,
+};
 
 const ARCHIVE_PATH: &str = "archive";
 const BACKUP_PATH: &str = "backup";
@@ -182,6 +197,370 @@ pub fn pg_validate() -> Result<PgControl> {
         let pg_path = cfg_option_str(ConfigOption::PgPath);
         pg_control_from_path(&pg_path)
     }
+}
+
+// ── stanza-delete (delete.c) ──────────────────────────────────────────────────────────────────────
+
+/// `PG_FILE_POSTMTRPID` (`postgres/interface.h:30`).
+const PG_FILE_POSTMTRPID: &str = "postmaster.pid";
+/// `PG_NAME` (`postgres/version.h:12`).
+const PG_NAME: &str = "PostgreSQL";
+
+/// Delete the selected stanza from its repository (`cmdStanzaDelete()`, delete.c:23-91).
+///
+/// Lists the stanza's `archive/` and `backup/` directories. When either holds anything the stop
+/// file is required — and that check applies **even with `--force`** — and, unless `--force`, a
+/// `postmaster.pid` in the PostgreSQL path aborts the delete. The info files (and their `.copy`)
+/// are removed only for the directories that were non-empty, then the stanza paths are removed
+/// recursively, then the stop file is removed. An empty or already-absent stanza is not an error.
+///
+/// The C code distinguishes a driver that reports a missing directory as `null` (the POSIX driver,
+/// `storageListP(..., .nullOnMissing = true)`) from one that reports an empty list: a `null` list
+/// still attempts the recursive removal, while an empty list also does. Both cases are reproduced
+/// here by [`list_dir_null_on_missing`].
+///
+/// # Errors
+/// `file-missing` when a non-empty stanza has no stop file, and `pg-running` when PostgreSQL
+/// appears to be running and `--force` was not given.
+pub fn cmd_stanza_delete() -> Result<()> {
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let repo_idx = cfg_option_group_idx_default(ConfigOptionGroup::Repo);
+    let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
+
+    let archive_dir = format!("{repo_path}/{ARCHIVE_PATH}/{stanza}");
+    let backup_dir = format!("{repo_path}/{BACKUP_PATH}/{stanza}");
+
+    // storageListP(storageRepo(), STORAGE_REPO_ARCHIVE_STR/BACKUP_STR, .nullOnMissing = true):
+    // `null` means the directory does not exist at all.
+    let archive_list = list_dir_null_on_missing(&archive_dir)?;
+    let backup_list = list_dir_null_on_missing(&backup_dir)?;
+
+    if archive_list.is_some() || backup_list.is_some() {
+        let archive_not_empty = archive_list.as_ref().is_some_and(|list| !list.is_empty());
+        let backup_not_empty = backup_list.as_ref().is_some_and(|list| !list.is_empty());
+
+        // If something exists in either directory, then remove.
+        if archive_not_empty || backup_not_empty {
+            // If the stop file does not exist, then error. This check is required even when
+            // --force is issued.
+            let stop_file = crate::control::lock_stop_file_name(Some(&stanza));
+            if !std::path::Path::new(&stop_file).exists() {
+                return Err(Error::throw(
+                    error_type("file-missing"),
+                    format!(
+                        "stop file does not exist for stanza '{}'\n\
+                         HINT: has the pgbackrest stop command been run on this server for this stanza?",
+                        cfg_option_display(ConfigOption::Stanza)
+                    ),
+                ));
+            }
+
+            // If a force has not been issued and Postgres is running, then error.
+            let postmaster_pid =
+                Path::new(&cfg_option_str(ConfigOption::PgPath)).join(PG_FILE_POSTMTRPID);
+            if !cfg_option_bool(ConfigOption::Force) && postmaster_pid.exists() {
+                let repo_name = cfg_option_group_name(ConfigOptionGroup::Repo, repo_idx);
+                let stanza_display = cfg_option_display(ConfigOption::Stanza);
+                return Err(Error::throw(
+                    error_type("pg-running"),
+                    format!(
+                        "{PG_FILE_POSTMTRPID} exists - looks like {PG_NAME} is running. \
+                         To delete stanza '{stanza_display}' on {repo_name}, shut down {PG_NAME} for \
+                         stanza '{stanza_display}' and try again, or use --force."
+                    ),
+                ));
+            }
+
+            // Delete the archive info files.
+            if archive_not_empty {
+                remove_file_ignore_missing(&format!("{archive_dir}/archive.info"));
+                remove_file_ignore_missing(&format!("{archive_dir}/archive.info.copy"));
+            }
+
+            // Delete the backup info files.
+            if backup_not_empty {
+                remove_file_ignore_missing(&format!("{backup_dir}/backup.info"));
+                remove_file_ignore_missing(&format!("{backup_dir}/backup.info.copy"));
+            }
+        }
+
+        // Recursively remove the entire stanza repo if it exists.
+        if archive_list.is_some() {
+            remove_dir_ignore_missing(&archive_dir);
+        }
+        if backup_list.is_some() {
+            remove_dir_ignore_missing(&backup_dir);
+        }
+
+        // Remove the stop file. This does not error if the stop file does not exist. If the stanza
+        // directories existed but nothing was in them, then no pgbackrest commands can be in
+        // progress without the info files so a stop is technically not necessary.
+        remove_file_ignore_missing(&crate::control::lock_stop_file_name(Some(&stanza)));
+    }
+
+    Ok(())
+}
+
+/// List a directory, returning `None` when it does not exist (`storageListP(..., .nullOnMissing)`).
+///
+/// # Errors
+/// `path-open` when the directory exists but cannot be listed.
+fn list_dir_null_on_missing(path: &str) -> Result<Option<Vec<String>>> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            let mut names = Vec::new();
+            for entry in entries.flatten() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            Ok(Some(names))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::throw_sys(
+            error_type("path-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to list file info for path '{path}'"),
+        )),
+    }
+}
+
+/// `storageRemoveP(..., .errorOnMissing = false)`.
+fn remove_file_ignore_missing(path: &str) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// `storagePathRemoveP(..., .recurse = true, .errorOnMissing = false)`.
+fn remove_dir_ignore_missing(path: &str) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+// ── stanza-upgrade (upgrade.c) ────────────────────────────────────────────────────────────────────
+
+/// The time for a new archive key, mirroring `cipherRotateTime()` (common.c:62-81).
+///
+/// The current time, or the start time of the newest backup when that is later. The newest backup
+/// is the last entry in the info file, which is what `infoBackupData(infoBackupDataTotal - 1)`
+/// reads.
+pub fn cipher_rotate_time(info_backup: &InfoBackup) -> i64 {
+    let mut result = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+
+    if info_backup.backup_data_total() > 0 {
+        let backup_start = info_backup
+            .backup_data(info_backup.backup_data_total() as u32 - 1)
+            .backup_timestamp_start;
+        if backup_start > result {
+            result = backup_start;
+        }
+    }
+
+    result
+}
+
+/// Bring the stanza forward to the current database and the requested repository format
+/// (`cmdStanzaUpgrade()`, upgrade.c:33-156).
+///
+/// For each configured repository: verifies no stop is in effect, loads the info files through the
+/// info helper (an error if either is missing), and updates each info file's PostgreSQL
+/// version/system-id (and the backup info's catalog version) only when the control file differs.
+/// The format to write is the higher of the two info files unless `--repo-format` was requested;
+/// a requested format below the current one is a downgrade error. When the format changes, an
+/// interrupted upgrade's mismatch is warned about, the migration is logged against the lower
+/// format, both files are set together, and at format 6 the existing key is kept as id 0 while a
+/// new WAL key is added by rotation. Only the files that changed are saved; a second run is a
+/// no-op.
+///
+/// # Errors
+/// `stop` when a stop file exists, `format` on a format downgrade, and the `file-missing`/
+/// `file-invalid`/crypto errors the info readers raise.
+pub fn cmd_stanza_upgrade() -> Result<()> {
+    // Verify that a stop was not issued before proceeding.
+    crate::control::lock_stop_test()?;
+
+    // Get the version and system information - validating it if the database is online.
+    let pg_control = pg_validate()?;
+
+    // For each repository configured, upgrade the stanza.
+    let repo_total = cfg_option_group_idx_total(ConfigOptionGroup::Repo);
+    for repo_idx in 0..repo_total {
+        let stanza = cfg_option_str(ConfigOption::Stanza);
+        let repo_name = cfg_option_group_name(ConfigOptionGroup::Repo, repo_idx);
+
+        let _ = log_info(
+            "command/stanza/upgrade",
+            "cmdStanzaUpgrade",
+            &format!("stanza-upgrade for stanza '{stanza}' on {repo_name}"),
+        );
+
+        let mut info_archive_upgrade = false;
+        let mut info_backup_upgrade = false;
+
+        // Load the info files (errors if missing).
+        let (mut info_archive, mut info_backup) = load_stanza_info_pair(repo_idx)?;
+
+        let archive_info = info_archive.current_data().clone();
+        let backup_info = info_backup.current_pg_data().clone();
+
+        // Determine the format to write. An upgrade interrupted between the two info file saves
+        // leaves them at different formats and the higher of the two is the only target that does
+        // not downgrade a file, so it is written to both even when no format was requested. A
+        // format that is not already in the repository must still be requested, since the option
+        // default would otherwise downgrade a repository that has already been upgraded.
+        let format_archive = info_archive.format;
+        let format_backup = info_backup.format;
+        let mut format = format_archive.max(format_backup);
+
+        if cfg_option_idx_source(ConfigOption::RepoFormat, repo_idx) != ConfigSource::Default {
+            let format_request = cfg_option_idx_uint(ConfigOption::RepoFormat, repo_idx);
+
+            // Error when the format would be downgraded. Backups and archives written at a newer
+            // format would no longer be gated by the info files, so an older version could read the
+            // info files and then fail on newer files.
+            if format_request < format {
+                return Err(Error::throw(
+                    error_type("format"),
+                    format!(
+                        "unable to downgrade repository format from {format} to {format_request}\n\
+                         HINT: backups and archives already written at format {format} would not be \
+                         readable by a version that only supports format {format_request}."
+                    ),
+                ));
+            }
+
+            format = format_request;
+        }
+
+        // Since the file save of archive.info and backup.info are not atomic, then check and
+        // update each separately.
+        if pg_control.version != archive_info.version
+            || pg_control.system_id != archive_info.system_id
+        {
+            info_archive.pg_set(pg_control.version, pg_control.system_id);
+            info_archive_upgrade = true;
+        }
+
+        if pg_control.version != backup_info.version
+            || pg_control.system_id != backup_info.system_id
+        {
+            info_backup.set_pg(
+                pg_control.version,
+                pg_control.system_id,
+                pg_control.catalog_version,
+            );
+            info_backup_upgrade = true;
+        }
+
+        // Update the format on both info files together so they never disagree.
+        if format != format_archive || format != format_backup {
+            // Report a repository that was found at two formats. It is repaired here but a prior
+            // upgrade did not finish, which the user has not been told about since the run it
+            // happened on did not get far enough to report it.
+            if format_archive != format_backup {
+                let _ = log_warn(
+                    "command/stanza/upgrade",
+                    "cmdStanzaUpgrade",
+                    "repository format mismatch from an interrupted stanza-upgrade will be repaired",
+                );
+            }
+
+            // Log the format the repository is migrating from, which is the lower of the two when
+            // an interrupted upgrade left them at different formats.
+            let _ = log_info(
+                "command/stanza/upgrade",
+                "cmdStanzaUpgrade",
+                &format!(
+                    "upgrade repository format from {} to {format}",
+                    format_archive.min(format_backup)
+                ),
+            );
+
+            info_archive.format_set(format);
+            info_backup.format_set(format);
+
+            // A stanza migrated to format 6 keeps the key it already has as id 0 and adds a key for
+            // new WAL using rotation.
+            if format_archive < REPOSITORY_FORMAT_6 {
+                let cipher_type = cfg_option_idx_str_id(ConfigOption::RepoCipherType, repo_idx);
+
+                if cipher_type != CIPHER_TYPE_NONE {
+                    let cipher_spec = cipher_spec_gen(cipher_type, format)?;
+                    info_archive_cipher_rotate(
+                        &mut info_archive,
+                        &cipher_spec,
+                        cipher_rotate_time(&info_backup),
+                    );
+                }
+            }
+
+            info_archive_upgrade = true;
+            info_backup_upgrade = true;
+        }
+
+        // Throw an error if the info files do not match before saving (even if only one needed to
+        // be updated).
+        check_stanza_info_common(
+            repo_idx,
+            &info_archive.info_pg,
+            info_archive.format,
+            &info_backup.info_pg,
+            info_backup.format,
+        )?;
+
+        // Save archive info.
+        if info_archive_upgrade {
+            save_archive_info(&info_archive, repo_idx)?;
+        }
+
+        // Save backup info.
+        if info_backup_upgrade {
+            save_backup_info(&mut info_backup, repo_idx)?;
+        }
+
+        if !(info_archive_upgrade || info_backup_upgrade) {
+            let _ = log_info(
+                "command/stanza/upgrade",
+                "cmdStanzaUpgrade",
+                &format!("stanza '{stanza}' on {repo_name} is already up to date"),
+            );
+        }
+
+        // Warn about the passphrase unless repo-cipher-pass-old is set.
+        if !cfg_option_idx_test(ConfigOption::RepoCipherPassOld, repo_idx) {
+            stanza_cipher_pass_check_repo(repo_idx, format, None)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The repository's main cipher spec (`cfgCipherSpecMainIdx`). An unencrypted repository leaves
+/// `repo-cipher-type` unset, so the none spec is returned rather than reading a null option.
+fn repo_cipher_spec(repo_idx: usize) -> CipherSpec {
+    let (cipher_type, pass) = repo_cipher(repo_idx);
+
+    if cipher_type == CIPHER_TYPE_NONE {
+        return CipherSpec::none();
+    }
+
+    CipherSpec::new(cipher_type, 0, pass.unwrap_or_default().as_bytes())
+        .unwrap_or_else(|err| panic!("repo cipher: {}", err.message()))
+}
+
+/// Save one repository's `archive.info` through the info writer (`infoArchiveRepoIdxSave()`).
+fn save_archive_info(info_archive: &InfoArchive, repo_idx: usize) -> Result<()> {
+    let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let file = format!("{repo_path}/{ARCHIVE_PATH}/{stanza}/archive.info");
+    info_archive_save_file(info_archive, &file, &repo_cipher_spec(repo_idx))
+}
+
+/// Save one repository's `backup.info` through the info writer (`infoBackupRepoIdxSave()`).
+fn save_backup_info(info_backup: &mut InfoBackup, repo_idx: usize) -> Result<()> {
+    let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
+    let stanza = cfg_option_str(ConfigOption::Stanza);
+    let file = format!("{repo_path}/{BACKUP_PATH}/{stanza}/backup.info");
+    info_backup_save_file(info_backup, &file, &repo_cipher_spec(repo_idx))
 }
 
 /// Generate a sub passphrase for a file at this format, mirroring `cipherSpecGen()`

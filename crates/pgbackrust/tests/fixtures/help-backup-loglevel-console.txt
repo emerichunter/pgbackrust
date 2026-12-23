@@ -1,0 +1,214 @@
+pgBackRest 2.61.0dev - 'backup' command help
+
+Back up a database cluster.
+
+When multiple repositories are configured, pgBackRest will back up to the
+highest priority repository (e.g. repo1) unless the --repo option is specified.
+
+pgBackRest does not have a built-in scheduler so it's best to run it from cron
+or some other scheduling mechanism.
+
+See Perform a Backup for more details and examples.
+
+Command Options:
+
+  --annotation                        annotate backup with user-defined
+                                      key/value pairs
+  --archive-check                     check that WAL segments are in the
+                                      archive before backup completes
+                                      [default=y]
+  --archive-copy                      copy WAL segments needed for consistency
+                                      to the backup [default=n]
+  --archive-mode-check                check the PostgreSQL archive_mode setting
+                                      [default=y]
+  --archive-timeout                   archive timeout [default=1m]
+  --backup-standby                    backup from the standby cluster
+                                      [default=n]
+  --checksum-page                     validate data page checksums
+  --checksum-page-error               error on invalid page checksums
+                                      [default=n]
+  --exclude                           exclude paths/files from the backup
+  --expire-auto                       automatically run the expire command
+                                      after a successful backup [default=y]
+  --force                             force an offline backup
+  --manifest-save-threshold           manifest save threshold during backup
+                                      [default=1GiB]
+  --online                            perform an online backup [default=y]
+  --resume                            allow resume of failed backup [default=y]
+  --start-fast                        force a checkpoint to start backup
+                                      quickly [default=n]
+  --type                              backup type [default=incr]
+
+General Options:
+
+  --allow-root                        allow the command to run as the root user
+                                      [default=n]
+  --buffer-size                       buffer size for I/O operations
+                                      [default=1MiB]
+  --cmd                               pgBackRest command [default=./pgbackrest]
+  --cmd-ssh                           SSH client command [default=ssh]
+  --compress                          use file compression
+  --compress-level                    file compression level [default=6]
+  --compress-level-network            network compression level [default=1]
+  --compress-type                     file compression type [default=gz]
+  --config                            pgBackRest configuration file
+                                      [default=/etc/pgbackrest/pgbackrest.conf]
+  --config-include-path               path to additional pgBackRest
+                                      configuration files
+                                      [default=/etc/pgbackrest/conf.d]
+  --config-path                       base path of pgBackRest configuration
+                                      files [default=/etc/pgbackrest]
+  --db-timeout                        database query timeout [default=30m]
+  --delta                             restore or backup using checksums
+                                      [default=n]
+  --io-timeout                        I/O timeout [default=1m]
+  --lock-path                         path where lock files are stored
+                                      [default=/tmp/pgbackrest]
+  --neutral-umask                     use a neutral umask [default=y]
+  --priority                          set process priority
+  --process-max                       max processes to use for
+                                      compress/transfer [default=1]
+  --protocol-timeout                  protocol timeout [default=31m]
+  --sck-keep-alive                    keep-alive enable [default=y]
+  --stanza                            defines the stanza
+  --tcp-keep-alive-count              keep-alive count
+  --tcp-keep-alive-idle               keep-alive idle time
+  --tcp-keep-alive-interval           keep-alive interval time
+  --tls-cipher-12                     allowed TLSv1.2 cipher suites
+  --tls-cipher-13                     allowed TLSv1.3 cipher suites
+  --tls-min-version                   minimum TLS version [default=1.2]
+
+Log Options:
+
+  --log-level-console                 level for console logging [current=off,
+                                      default=warn]
+  --log-level-file                    level for file logging [default=info]
+  --log-level-stderr                  level for stderr logging [default=off]
+  --log-path                          path where log files are stored
+                                      [default=/var/log/pgbackrest]
+  --log-subprocess                    enable logging in subprocesses [default=n]
+  --log-timestamp                     enable timestamp in logging [default=y]
+
+Maintainer Options:
+
+  --page-header-check                 check PostgreSQL page headers [default=y]
+  --pg-version-force                  force PostgreSQL version
+
+Repository Options:
+
+  --repo                              set repository
+  --repo-azure-account                azure repository account
+  --repo-azure-container              azure repository container
+  --repo-azure-endpoint               azure repository endpoint
+  --repo-azure-key                    azure repository key
+  --repo-azure-key-type               azure repository key type
+  --repo-azure-uri-style              azure URI Style
+  --repo-block                        enable block incremental backup
+  --repo-bundle                       bundle files in repository [default=n]
+  --repo-bundle-limit                 limit for file bundles
+  --repo-bundle-size                  target size for file bundles
+  --repo-cipher-pass                  repository cipher passphrase
+  --repo-cipher-type                  cipher used to encrypt the repository
+                                      [default=none]
+  --repo-gcs-bucket                   GCS repository bucket
+  --repo-gcs-endpoint                 GCS repository endpoint
+  --repo-gcs-key                      GCS repository key
+  --repo-gcs-key-type                 GCS repository key type
+  --repo-gcs-kms-key-name             GCS repository KMS key name
+  --repo-gcs-user-project             GCS project ID
+  --repo-hardlink                     hardlink files between backups in the
+                                      repository [default=n]
+  --repo-host                         repository host when operating remotely
+  --repo-host-ca-file                 repository host certificate authority file
+  --repo-host-ca-path                 repository host certificate authority path
+  --repo-host-cert-file               repository host certificate file
+  --repo-host-cmd                     repository host pgBackRest command
+  --repo-host-config                  pgBackRest repository host configuration
+                                      file
+  --repo-host-config-include-path     pgBackRest repository host configuration
+                                      include path
+  --repo-host-config-path             pgBackRest repository host configuration
+                                      path
+  --repo-host-key-file                repository host key file
+  --repo-host-port                    repository host port when repo-host is set
+  --repo-host-type                    repository host protocol type
+  --repo-host-user                    repository host user when repo-host is set
+  --repo-io-mode                      I/O mode for a local repository
+                                      [default=default]
+  --repo-path                         path where backups and archive are stored
+                                      [default=/var/lib/pgbackrest]
+  --repo-retention-archive            number of backups' worth of continuous
+                                      WAL to retain
+  --repo-retention-archive-type       backup type for WAL retention
+                                      [default=full]
+  --repo-retention-diff               number of differential backups to retain
+  --repo-retention-full               full backup retention count/time
+  --repo-retention-full-type          retention type for full backups
+                                      [default=count]
+  --repo-retention-history            days of backup history manifests to retain
+  --repo-s3-bucket                    S3 repository bucket
+  --repo-s3-endpoint                  S3 repository endpoint
+  --repo-s3-key                       S3 repository access key
+  --repo-s3-key-secret                S3 repository secret access key
+  --repo-s3-key-type                  S3 repository key type
+  --repo-s3-kms-context               S3 repository KMS encryption context
+  --repo-s3-kms-key-id                S3 repository KMS key
+  --repo-s3-process-cmd               S3 authentication process command
+  --repo-s3-region                    S3 repository region
+  --repo-s3-requester-pays            S3 repository requester pays
+  --repo-s3-role                      S3 repository role
+  --repo-s3-service                   S3 signing service
+  --repo-s3-sse-customer-key          S3 repository SSE customer key
+  --repo-s3-sts-host                  S3 repository STS endpoint
+  --repo-s3-token                     S3 repository security token
+  --repo-s3-uri-style                 S3 URI Style
+  --repo-sftp-host                    SFTP repository host
+  --repo-sftp-host-fingerprint        SFTP repository host fingerprint
+  --repo-sftp-host-key-check-type     SFTP host key check type
+  --repo-sftp-host-key-hash-type      SFTP repository host key hash type
+  --repo-sftp-host-port               SFTP repository host port
+  --repo-sftp-host-user               SFTP repository host user
+  --repo-sftp-known-host              SFTP known hosts file
+  --repo-sftp-private-key-file        SFTP private key file
+  --repo-sftp-private-key-passphrase  SFTP private key passphrase
+  --repo-sftp-public-key-file         SFTP public key file
+  --repo-storage-ca-file              repository storage CA file
+  --repo-storage-ca-path              repository storage CA path
+  --repo-storage-host                 repository storage host
+  --repo-storage-port                 repository storage port
+  --repo-storage-prefetch             repository storage prefetch
+  --repo-storage-read-over            repository storage read over
+  --repo-storage-tag                  repository storage tag(s)
+  --repo-storage-upload-chunk-size    repository storage upload chunk size
+  --repo-storage-verify-tls           repository storage TLS verify
+  --repo-symlink                      create symlinks within the repository
+                                      [default=y]
+  --repo-type                         type of storage used for the repository
+                                      [default=posix]
+
+Stanza Options:
+
+  --pg-database                       PostgreSQL database
+  --pg-host                           PostgreSQL host for operating remotely
+  --pg-host-ca-file                   PostgreSQL host certificate authority file
+  --pg-host-ca-path                   PostgreSQL host certificate authority path
+  --pg-host-cert-file                 PostgreSQL host certificate file
+  --pg-host-cmd                       PostgreSQL host pgBackRest command
+  --pg-host-config                    pgBackRest database host configuration
+                                      file
+  --pg-host-config-include-path       pgBackRest database host configuration
+                                      include path
+  --pg-host-config-path               pgBackRest database host configuration
+                                      path
+  --pg-host-key-file                  PostgreSQL host key file
+  --pg-host-port                      PostgreSQL host port when pg-host is set
+  --pg-host-type                      PostgreSQL host protocol type
+  --pg-host-user                      PostgreSQL host logon user when pg-host
+                                      is set
+  --pg-io-mode                        I/O mode for the PostgreSQL data directory
+  --pg-path                           PostgreSQL data directory
+  --pg-port                           PostgreSQL port
+  --pg-socket-path                    PostgreSQL unix socket path
+  --pg-user                           PostgreSQL database user
+
+Use 'pgbackrest help backup [option]' for more information.

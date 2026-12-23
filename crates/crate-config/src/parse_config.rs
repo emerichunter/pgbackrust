@@ -1185,8 +1185,12 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                 }
             }
 
-            // Apply the default when the value was not set (and not negated).
-            if !cv.set && !pv.negate {
+            // Apply the default when the value was not set (and not negated), or whenever help was
+            // requested. Upstream enters this block for `(!set && !negate) || config->help`
+            // (parse.c:2864): help output always shows an option's default, even for an option the
+            // invocation set, which is why `help backup --log-level-console=off` renders
+            // `[current=off, default=warn]`.
+            if (!cv.set && !pv.negate) || help {
                 // RepoCipherType is intentionally left unset: cmd_info uses its own cipher
                 // fallback, and applying the string-id default would change the rendered cipher.
                 // The default value is still recorded so `help` can show it, which is what
@@ -1209,18 +1213,25 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                         }
 
                         if option_type == ConfigOptionType::Boolean {
-                            cv.set = true;
-                            cv.value = Some(CfgValue::Bool(expanded == "true"));
+                            // Only set the value when it was not already set, so an option the
+                            // invocation set keeps its value while still recording the default
+                            // (parse.c:2867-2875).
+                            if !cv.set {
+                                cv.set = true;
+                                cv.value = Some(CfgValue::Bool(expanded == "true"));
+                            }
                             // Upstream stores the raw boolean default as y/n
                             // (`cfgParseOptionValuePack()`, parse.c:964-970), which is what the
                             // help and log output render.
                             cv.default_value =
                                 Some(if expanded == "true" { "y" } else { "n" }.to_string());
                         } else if let Ok(converted) = convert_value(opt_id, command, &expanded) {
-                            cv.set = true;
-                            cv.value = converted.value;
-                            cv.display = converted.display;
-                            cv.sequence = converted.sequence;
+                            if !cv.set {
+                                cv.set = true;
+                                cv.value = converted.value;
+                                cv.display = converted.display;
+                                cv.sequence = converted.sequence;
+                            }
                             // Store the expanded default, as upstream does: the C compiler has
                             // already concatenated `CFGOPTDEF_CONFIG_PATH "/" PROJECT_CONFIG_FILE`
                             // into the real path by the time `defaultRaw` is read (parse.c:1274).
@@ -1504,6 +1515,49 @@ mod tests {
         assert!(repo_path.set);
         assert_eq!(repo_path.source, ConfigSource::Config);
         assert!(matches!(&repo_path.value, Some(CfgValue::Str(s)) if s == "/from/config"));
+    }
+
+    /// Help mode records an option's default even when the invocation set the option, so the help
+    /// renderer can show both: `help backup --log-level-console=off` must render
+    /// `[current=off, default=warn]`. Before this, the set branch overwrote `default_value` with
+    /// the (empty) default of the parsed value, so the default was dropped.
+    #[test]
+    fn test_help_records_default_for_set_option() {
+        let config = build_config(
+            &args(&[
+                "help",
+                "backup",
+                "--log-level-console=off",
+                "--process-max=3",
+            ]),
+            &CfgParseParam::default(),
+        )
+        .unwrap();
+
+        let console = &config.options[ConfigOption::LogLevelConsole as usize].index[0];
+        assert!(console.set);
+        assert_eq!(console.source, ConfigSource::Param);
+        assert_eq!(console.display.as_deref(), Some("off"));
+        assert_eq!(console.default_value.as_deref(), Some("warn"));
+
+        let process_max = &config.options[ConfigOption::ProcessMax as usize].index[0];
+        assert_eq!(process_max.display.as_deref(), Some("3"));
+        assert_eq!(process_max.default_value.as_deref(), Some("1"));
+    }
+
+    /// A set boolean keeps its value while the default is recorded (the negated form too).
+    #[test]
+    fn test_help_records_boolean_default_for_set_option() {
+        let config = build_config(
+            &args(&["help", "backup", "--no-online"]),
+            &CfgParseParam::default(),
+        )
+        .unwrap();
+
+        let online = &config.options[ConfigOption::Online as usize].index[0];
+        assert!(online.set);
+        assert!(matches!(online.value, Some(CfgValue::Bool(false))));
+        assert_eq!(online.default_value.as_deref(), Some("y"));
     }
 
     /// Unknown options are an error, not a silent default.
