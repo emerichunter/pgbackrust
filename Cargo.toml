@@ -19,6 +19,7 @@ members = [
     "crates/crate-storage",
     "crates/crate-info",
     "crates/crate-command",
+    "crates/crate-verify",
     "crates/crate-postgres",
     "crates/crate-protocol",
     "crates/crate-server",

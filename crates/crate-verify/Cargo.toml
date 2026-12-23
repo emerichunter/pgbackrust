@@ -1,0 +1,35 @@
+[package]
+name = "crate-verify"
+description = "Rust port of pgBackRest src/command/verify — the repository verify command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-config = { path = "../crate-config" }
+crate-storage = { path = "../crate-storage" }
+crate-info = { path = "../crate-info" }
+crate-format = { path = "../crate-format" }
+crate-postgres = { workspace = true }
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-log = { workspace = true }
+crate-io = { workspace = true }
+crate-crypto = { workspace = true }
+crate-pack = { workspace = true }
+# The verify worker speaks the same parallel executor / protocol pair as the archive-push async
+# path (rounds 28-30): the executor and the local protocol pair live in crate-protocol. This is
+# internal wiring, not an external dependency.
+crate-protocol = { path = "../crate-protocol" }
+
+[dev-dependencies]
+# Test-only: the differential builds a real PgBackRust-written repository with `cmd_backup` (plain
+# and encrypted) so `verify` can be compared against the reference binary's `verify` on the same
+# bytes. A workspace path crate, not a new external dependency (AGENTS.md R8 is about crates.io).
+crate-command = { path = "../crate-command" }
+
+[lints]
+workspace = true
