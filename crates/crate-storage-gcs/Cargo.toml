@@ -1,0 +1,40 @@
+[package]
+name = "crate-storage-gcs"
+description = "Rust port of pgBackRest src/storage/gcs: the GCS storage driver, service-account/web-identity/token auth and the resumable-upload path, on crate-io's HTTP/TLS stack. No SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-io = { workspace = true }
+# MD5 (upload verification) and SHA-256 come from crate-crypto, the workspace's approved RustCrypto
+# wrapper for exactly those primitives. The signed-JWT layout (header, claim set, base64url parts)
+# stays our own code so the bytes match upstream.
+crate-crypto = { workspace = true }
+# The driver implements the workspace `Storage` trait and reuses its `StorageInfo`/`WriteOptions`.
+crate-storage = { path = "../crate-storage" }
+# `storageGcsHelper` resolves the `repo-gcs-*` options exactly as `src/storage/gcs/helper.c` does.
+crate-config = { path = "../crate-config" }
+# `epochFromParts`/`epochToParts` for the list timestamps and `regExpPrefix` for list expressions.
+crate-system = { workspace = true }
+# RS256 JWT signing. Upstream calls EVP_DigestSign with RSA+SHA-256 (`storage.c:257-272`); the
+# `openssl` crate is the same underlying library the workspace already uses for TLS (AGENTS.md
+# section 3), so this is the same approved dependency, not a new one. Confined to `storage.rs`.
+openssl = "0.10"
+
+[dev-dependencies]
+crate-io = { workspace = true }
+crate-types = { workspace = true }
+crate-error = { workspace = true }
+crate-config = { path = "../crate-config" }
+crate-storage = { path = "../crate-storage" }
+# The mock verifies our JWT's RS256 signature with the public key derived from the test private key.
+openssl = "0.10"
+
+[lints]
+workspace = true
