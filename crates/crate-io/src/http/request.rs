@@ -176,10 +176,10 @@ pub fn http_request_fmt(
 /// `httpRequestProcess()`.
 fn http_request_send(session: &mut HttpSession, this: &HttpRequest) -> crate::Result<()> {
     let rendered = http_request_fmt(
-        &this.verb,
-        &this.path,
-        this.query.as_ref(),
-        &this.header,
+        http_request_verb(this),
+        http_request_path(this),
+        http_request_query(this),
+        http_request_header(this),
         true,
         false,
     );
@@ -230,7 +230,7 @@ fn http_request_process(
         }
 
         if attempt_error.is_none() && wait_for_response {
-            match http_response_new(session, &this.verb, content_cache) {
+            match http_response_new(session, http_request_verb(this), content_cache) {
                 Ok(response) => {
                     if http_response_code_retry(&response) {
                         attempt_error = Some(Error::throw(
@@ -328,17 +328,17 @@ pub fn http_request_error(this: &HttpRequest, response: &mut HttpResponse) -> Er
     error.push_str(":\n*** Path/Query ***:");
     error.push_str(&format!(
         "\n{} {}",
-        this.verb.log_text(),
-        this.path.log_text()
+        http_request_verb(this).log_text(),
+        http_request_path(this).log_text()
     ));
 
-    if let Some(query) = &this.query {
+    if let Some(query) = http_request_query(this) {
         if let Some(render) = http_query_render(query, true) {
             error.push_str(&format!("?{}", render.log_text()));
         }
     }
 
-    let request_header_list = http_header_list(&this.header);
+    let request_header_list = http_header_list(http_request_header(this));
 
     if !request_header_list.is_empty() {
         error.push_str("\n*** Request Headers ***:");
@@ -346,10 +346,10 @@ pub fn http_request_error(this: &HttpRequest, response: &mut HttpResponse) -> Er
         for idx in 0..request_header_list.size() {
             let key = request_header_list.get(idx);
 
-            let value = if http_header_redact(&this.header, key) {
+            let value = if http_header_redact(http_request_header(this), key) {
                 "<redacted>".to_string()
             } else {
-                http_header_get(&this.header, key)
+                http_header_get(http_request_header(this), key)
                     .map_or_else(std::string::String::new, crate_types::String::log_text)
             };
 
@@ -501,18 +501,18 @@ pub fn http_request_multi_header_add<'a>(
 pub fn http_request_to_log(this: &HttpRequest, debug_log: &mut std::string::String) {
     debug_log.push_str(&format!(
         "{{verb: {}, path: {}, contentSize: {}, query: ",
-        this.verb.log_text(),
-        this.path.log_text(),
+        http_request_verb(this).log_text(),
+        http_request_path(this).log_text(),
         this.content.as_ref().map_or(0, Buffer::used)
     ));
 
-    match &this.query {
+    match http_request_query(this) {
         Some(query) => http_query_to_log(query, debug_log),
         None => debug_log.push_str("null"),
     }
 
     debug_log.push_str(", header: ");
-    http_header_to_log(&this.header, debug_log);
+    http_header_to_log(http_request_header(this), debug_log);
     debug_log.push('}');
 }
 

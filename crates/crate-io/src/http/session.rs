@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use crate::IoRead;
 use crate::IoWrite;
-use crate::http::client::HttpClient;
+use crate::http::client::{HttpClient, http_client_reuse};
 use crate::socket::session::IoSession;
 
 /// One request/response over an IO session, upstream `HttpSession`.
@@ -47,7 +47,7 @@ pub fn http_session_new(
 /// gone.
 pub fn http_session_done(this: HttpSession) {
     if let Some(client) = this.client.upgrade() {
-        client.borrow_mut().push_reuse(this);
+        http_client_reuse(&client, this);
     }
 }
 

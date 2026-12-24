@@ -778,6 +778,68 @@ fn client_reuses_a_session() {
     let _ = handle.join();
 }
 
+/// Two requests through one client must reuse a single connection. The server accepts and counts
+/// connections: if the second request opened a new one, the count would be 2.
+#[test]
+fn client_keep_alive_reuses_one_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+
+    let accepted_server = Arc::clone(&accepted);
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        accepted_server.fetch_add(1, Ordering::SeqCst);
+
+        // Serve two request/response cycles on this one connection.
+        for _ in 0..2 {
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).expect("server read");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..read]);
+            }
+
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length:2\r\n\r\nOK")
+                .expect("server write");
+            stream.flush().expect("server flush");
+        }
+
+        // The client is done; any further connection is a reuse failure. Poll without blocking so
+        // the test cannot hang waiting for a connection that must never arrive.
+        listener.set_nonblocking(true).expect("nonblocking");
+        if listener.accept().is_ok() {
+            accepted_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let client = http_client_new(
+        Box::new(sck_client_new("127.0.0.1", u32::from(port), 5000, 5000)),
+        5000,
+    );
+
+    for _ in 0..2 {
+        let mut request = http_request_new(&client, &s("GET"), &s("/"), None, None, None).unwrap();
+        let mut response = http_request_response(&mut request, true).unwrap();
+        assert_eq!(
+            http_response_content(&mut response)
+                .unwrap()
+                .to_string_lossy(),
+            "OK"
+        );
+    }
+
+    let _ = handle.join();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn response_streams_body_through_io_read() {
     // content_cache=false so the body is not read until the caller streams it.
@@ -844,4 +906,62 @@ fn multipart_response_vector() {
 
     let error = http_response_multi_new(&Buffer::from_bytes(b""), None).unwrap_err();
     assert_eq!(error.message(), "expected multipart content type");
+}
+
+/// A request header and a query value marked sensitive both render as `<redacted>` in the
+/// `http_request_error` body, and neither secret appears anywhere in the message.
+#[test]
+fn request_error_redacts_query_and_header_values() {
+    let mut header_redact = StringList::new();
+    header_redact.add_z(b"authorization");
+    let mut query_redact = StringList::new();
+    query_redact.add_z(b"token");
+
+    let (port, handle) = spawn_server(
+        b"HTTP/1.1 403 \r\nconnection:close\r\ncontent-type:application/json\r\n\r\nCONTENT"
+            .to_vec(),
+    );
+    let client = http_client_new(
+        Box::new(sck_client_new("127.0.0.1", u32::from(port), 5000, 5000)),
+        5000,
+    );
+
+    let mut query = http_query_new(None, Some(&query_redact));
+    http_query_add(&mut query, &s("token"), &s("query-secret")).unwrap();
+    http_query_add(&mut query, &s("public"), &s("visible")).unwrap();
+
+    let mut header = http_header_new(Some(&header_redact));
+    http_header_add(&mut header, &s("authorization"), &s("header-secret"));
+    http_header_add(&mut header, &s("public"), &s("visible"));
+
+    let mut request = http_request_new(
+        &client,
+        &s("GET"),
+        &s("/path"),
+        Some(&query),
+        Some(&header),
+        None,
+    )
+    .unwrap();
+    let mut response = http_request_response(&mut request, true).unwrap();
+    let _ = handle.join();
+
+    let error = http_request_error(&request, &mut response);
+    assert_eq!(error.error_type(), error_type(PROTOCOL));
+    assert_eq!(
+        error.message(),
+        "HTTP request failed with 403:\n\
+         *** Path/Query ***:\n\
+         GET /path?public=visible&token=<redacted>\n\
+         *** Request Headers ***:\n\
+         authorization: <redacted>\n\
+         public: visible\n\
+         *** Response Headers ***:\n\
+         connection: close\n\
+         content-type: application/json\n\
+         *** Response Content ***:\n\
+         CONTENT"
+    );
+    assert!(!error.message().contains("query-secret"));
+    assert!(!error.message().contains("header-secret"));
 }
