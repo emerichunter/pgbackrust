@@ -69,6 +69,7 @@ pub mod filter_buffer;
 pub mod filter_group;
 pub mod filter_sink;
 pub mod filter_size;
+pub mod http;
 pub mod io;
 pub mod limit_read;
 pub mod read;

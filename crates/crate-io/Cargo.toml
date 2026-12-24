@@ -16,6 +16,10 @@ flate2 = { workspace = true }
 lzzzz = { workspace = true }
 zstd = { workspace = true }
 crate-types = { workspace = true }
+# Time decomposition for the HTTP date helpers (`epochFromParts`/`gmtime_r` in
+# src/common/io/http/common.c). crate-system owns the time port and does not depend on crate-io,
+# so this is an internal workspace dependency, not a new external one.
+crate-system = { workspace = true }
 # TLS transport (approved dependency exception, AGENTS.md section 3): upstream drives OpenSSL
 # directly (SSL_CTX_*/SSL_*/X509_*), and the openssl crate is the same stack, so the cipher and
 # minimum-version selection and the certificate handling stay byte-compatible. Confined to

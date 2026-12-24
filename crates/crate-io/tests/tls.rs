@@ -816,3 +816,79 @@ fn verify_disabled_connects_to_untrusted_server() {
 
     handle.join().expect("server thread");
 }
+
+#[test]
+fn http_over_tls_exercises_the_session_wiring() {
+    let fixture = Fixture::new("http-tls");
+    let port = free_port();
+
+    let server = sck_server_new("127.0.0.1", u32::from(port), 5000).expect("server");
+    let tls_server = tls_server_new(
+        "127.0.0.1",
+        None,
+        &fixture.server.1.display().to_string(),
+        &fixture.server.0.display().to_string(),
+        5000,
+    )
+    .expect("tls server");
+
+    let handle = thread::spawn(move || {
+        let mut server = server;
+        let mut tls_server = tls_server;
+        let socket_session = server.accept_session().expect("accept socket");
+        let mut session = tls_server
+            .accept(Some(Box::new(socket_session)))
+            .expect("tls accept")
+            .expect("session");
+
+        // Read the HTTP request line by line up to the blank line that ends the headers.
+        loop {
+            let line = session.io_read(false).read_line(true).expect("server read");
+            // ioReadLine keeps the CR, so the blank line between headers and body is "\r".
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+
+        session
+            .io_write()
+            .write_str("HTTP/1.1 200 OK\r\ncontent-length:5\r\n\r\nhello")
+            .expect("write");
+        session.io_write().flush().expect("flush");
+        session.close();
+    });
+
+    let tls_client = tls_client_new(
+        Box::new(sck_client_new("127.0.0.1", u32::from(port), 5000, 5000)),
+        "127.0.0.1",
+        5000,
+        5000,
+        false,
+        TlsClientNewParam::default(),
+    )
+    .expect("client");
+
+    let client = crate_io::http::client::http_client_new(Box::new(tls_client), 5000);
+
+    let mut request = crate_io::http::request::http_request_new(
+        &client,
+        &crate_types::String::from_str("GET"),
+        &crate_types::String::from_str("/"),
+        None,
+        None,
+        None,
+    )
+    .expect("request");
+
+    let mut response =
+        crate_io::http::request::http_request_response(&mut request, true).expect("response");
+
+    assert_eq!(
+        crate_io::http::response::http_response_content(&mut response)
+            .expect("content")
+            .to_string_lossy(),
+        "hello"
+    );
+
+    handle.join().expect("server thread");
+}
