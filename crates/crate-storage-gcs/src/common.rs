@@ -92,12 +92,6 @@ pub fn tag_json(pairs: &[(std::string::String, std::string::String)]) -> std::st
     json.result().log_text()
 }
 
-/// Parse a JSON document into a `Variant`, upstream `jsonToVar()`.
-#[must_use]
-pub fn json_to_variant(text: &str) -> Option<crate_types::Variant> {
-    json_to_var(&CString::from_std_str(text))
-}
-
 /// Parse a JSON response body, converting a malformed document into the `format` error upstream's
 /// `jsonToVar()` raises.
 ///

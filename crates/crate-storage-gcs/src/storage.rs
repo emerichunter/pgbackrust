@@ -403,12 +403,6 @@ impl StorageGcs {
         self.tag = tag;
     }
 
-    /// Take the tag buffer (test hook, upstream saving/clearing `driver->tag`).
-    #[must_use]
-    pub fn take_tag(&mut self) -> Option<Vec<u8>> {
-        self.tag.take()
-    }
-
     /// The configured prefetch count (upstream `interface.prefetch`).
     #[must_use]
     pub fn prefetch(&self) -> u32 {
