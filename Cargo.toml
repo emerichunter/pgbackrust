@@ -17,6 +17,7 @@ members = [
     "crates/crate-format",
     "crates/crate-system",
     "crates/crate-storage",
+    "crates/crate-storage-s3",
     "crates/crate-info",
     "crates/crate-command",
     "crates/crate-verify",
