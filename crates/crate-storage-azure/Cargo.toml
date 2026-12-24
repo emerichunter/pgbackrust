@@ -1,0 +1,36 @@
+[package]
+name = "crate-storage-azure"
+description = "Rust port of pgBackRest src/storage/azure: the Azure Blob storage driver, SharedKey/SAS/managed-identity auth, chunked block upload and batched delete, on crate-io's HTTP/TLS stack. No SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+crate-io = { workspace = true }
+# SharedKey authentication is HMAC-SHA256 over the canonicalized string to sign, and every request
+# carries a base64 content-md5. crate-crypto is the workspace's approved RustCrypto wrapper for
+# exactly those primitives; the canonicalization layout (canonical headers, canonical query, string
+# to sign, the `SharedKey <account>:<signature>` header) stays our own code so the bytes match
+# upstream.
+crate-crypto = { workspace = true }
+# The driver implements the workspace `Storage` trait and reuses its `StorageInfo`/`WriteOptions`.
+crate-storage = { path = "../crate-storage" }
+# `storageAzureHelper` resolves the `repo-azure-*` options exactly as `src/storage/azure/helper.c`.
+crate-config = { path = "../crate-config" }
+# `regExpPrefix` for list expressions (`src/common/regExp.c`), ported in crate-system.
+crate-system = { workspace = true }
+
+[dev-dependencies]
+crate-io = { workspace = true }
+crate-types = { workspace = true }
+crate-error = { workspace = true }
+crate-config = { path = "../crate-config" }
+crate-storage = { path = "../crate-storage" }
+
+[lints]
+workspace = true
