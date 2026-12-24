@@ -11,6 +11,7 @@ use std::thread;
 
 use crate_error::error_type;
 use crate_error::name::{ASSERT, FILE_READ, FORMAT, PROTOCOL, SERVICE};
+use crate_io::Buffer;
 use crate_io::http::client::{HttpClient, http_client_new};
 use crate_io::http::common::{
     http_date_from_time, http_date_to_time, http_uri_decode, http_uri_encode,
@@ -29,14 +30,15 @@ use crate_io::http::request::{
     http_request_new, http_request_response,
 };
 use crate_io::http::response::{
-    http_response_code, http_response_content, http_response_header, http_response_reason,
+    http_response_code, http_response_content, http_response_header, http_response_multi_new,
+    http_response_multi_next, http_response_reason,
 };
 use crate_io::http::url::{
     HttpProtocolType, http_url, http_url_host, http_url_new_parse, http_url_path, http_url_port,
     http_url_protocol_type,
 };
 use crate_io::socket::client::sck_client_new;
-use crate_types::{Buffer, String, StringList};
+use crate_types::{String, StringList};
 
 fn s(text: &str) -> String {
     String::from_str(text)
@@ -80,13 +82,22 @@ fn exchange(
     response: Vec<u8>,
     timeout: u64,
 ) -> crate_io::Result<crate_io::http::response::HttpResponse> {
+    exchange_with(response, timeout, true)
+}
+
+/// Send one GET with an explicit content-cache flag.
+fn exchange_with(
+    response: Vec<u8>,
+    timeout: u64,
+    content_cache: bool,
+) -> crate_io::Result<crate_io::http::response::HttpResponse> {
     let (port, handle) = spawn_server(response);
     let client = http_client_new(
         Box::new(sck_client_new("127.0.0.1", u32::from(port), 5000, 5000)),
         timeout,
     );
     let mut request = http_request_new(&client, &s("GET"), &s("/"), None, None, None)?;
-    let result = http_request_response(&mut request, true);
+    let result = http_request_response(&mut request, content_cache);
     let _ = handle.join();
     result
 }
@@ -765,4 +776,72 @@ fn client_reuses_a_session() {
     drop(response);
 
     let _ = handle.join();
+}
+
+#[test]
+fn response_streams_body_through_io_read() {
+    // content_cache=false so the body is not read until the caller streams it.
+    let mut response = exchange_with(
+        b"HTTP/1.1 200 OK\r\ncontent-length:11\r\n\r\nhello world".to_vec(),
+        5000,
+        false,
+    )
+    .unwrap();
+
+    let mut buffer = Buffer::new(64);
+    response.http_response_io_read().read(&mut buffer).unwrap();
+    assert_eq!(buffer.to_string_lossy(), "hello world");
+    assert!(response.http_response_io_read().eof());
+}
+
+#[test]
+fn multipart_response_vector() {
+    let content = Buffer::from_bytes(
+        b"PREAMBLE JUNK\r\n\
+          --XXX\r\n\
+          content-type:application/http\r\n\
+          content-id:0\r\n\r\n\
+          HTTP/1.1 200 OK\r\n\
+          \r\n--XXX\r\n\
+          content-type:application/http\r\n\
+          content-id:1\r\n\
+          \r\n\
+          HTTP/1.1 200 OK\r\n\
+          content-length:3\r\n\
+          \r\n\
+          123\
+          \r\n--XXX\n\
+          EPILOGUE JUNK",
+    );
+
+    let mut multi =
+        http_response_multi_new(&content, Some(&s("multipart/mixed; boundary=\"XXX\""))).unwrap();
+
+    let mut part = http_response_multi_next(&mut multi).unwrap().unwrap();
+    assert_eq!(http_response_code(&part), 200);
+    assert_eq!(
+        http_response_content(&mut part).unwrap().to_string_lossy(),
+        ""
+    );
+
+    let mut part = http_response_multi_next(&mut multi).unwrap().unwrap();
+    assert_eq!(
+        http_response_content(&mut part).unwrap().to_string_lossy(),
+        "123"
+    );
+
+    assert!(http_response_multi_next(&mut multi).unwrap().is_none());
+    assert!(http_response_multi_next(&mut multi).unwrap().is_none());
+
+    // A missing boundary is a format error.
+    let error = http_response_multi_new(
+        &Buffer::from_bytes(b"--YYY"),
+        Some(&s("multipart/mixed; boundary=\"XXX\"")),
+    )
+    .unwrap_err();
+    assert_eq!(error.error_type(), error_type(FORMAT));
+    assert_eq!(error.message(), "multipart boundary 'XXX' not found");
+
+    let error = http_response_multi_new(&Buffer::from_bytes(b""), None).unwrap_err();
+    assert_eq!(error.message(), "expected multipart content type");
 }

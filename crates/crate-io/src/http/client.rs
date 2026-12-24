@@ -25,11 +25,9 @@ pub struct HttpClient {
 
 impl fmt::Debug for HttpClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HttpClient")
-            .field("timeout", &self.timeout)
-            .field("reusable", &self.session_reuse_list.len())
-            .finish_non_exhaustive()
+        let mut log = std::string::String::new();
+        http_client_to_log(self, &mut log);
+        formatter.write_str(&log)
     }
 }
 
