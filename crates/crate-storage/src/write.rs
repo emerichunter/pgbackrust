@@ -651,10 +651,11 @@ pub fn storage_write_to_log(write: &StorageWrite) -> String {
     )
 }
 
-/// Map a storage type id to its name (only `posix` exists in this round).
+/// Map a storage type id to its name (`storageTypeName()`).
 fn storage_type_name(type_id: u64) -> &'static str {
     match type_id {
         STORAGE_POSIX_TYPE => "posix",
+        crate::cifs::STORAGE_CIFS_TYPE => "cifs",
         _ => "unknown",
     }
 }

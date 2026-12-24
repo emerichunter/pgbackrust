@@ -4,9 +4,58 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::remote::storage::PathExpressionCallback;
 use crate::storage::{FileType, InfoLevel, Storage, StorageInfo, WriteOptions, level_ge};
 use crate::write::{Compression, STORAGE_POSIX_TYPE, StorageWrite, parent_path};
 use crate_error::{Error, error_type};
+
+/// Direct I/O mode for a POSIX storage (`StoragePosixIoMode`, `storage/posix/storage.h`).
+///
+/// The driver itself only carries the value; the port's file writer uses buffered I/O on every
+/// path, so `Direct` is recorded for parity but does not change the syscalls issued. This is the
+/// same seam the remote/object drivers use for options the whole-buffer `Storage` trait cannot
+/// express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoragePosixIoMode {
+    /// Buffered I/O (`storagePosixIoModeDefault`).
+    Default,
+    /// Direct I/O (`storagePosixIoModeDirect`).
+    Direct,
+}
+
+impl StoragePosixIoMode {
+    /// Map a `repo-io-mode` sequence value to the enum, mirroring the C cast
+    /// `(StoragePosixIoMode)cfgOptionIdxSeq(cfgOptRepoIoMode, repoIdx)`.
+    #[must_use]
+    pub fn from_seq(seq: u32) -> Self {
+        if seq == 1 {
+            Self::Direct
+        } else {
+            Self::Default
+        }
+    }
+}
+
+/// Parameters for the internal POSIX constructor, mirroring `StoragePosixNewParam` plus the
+/// fields only the internal constructor takes (`src/storage/posix/storage.intern.h`).
+#[derive(Debug, Clone)]
+pub struct PosixNewParam {
+    /// Default file mode.
+    pub mode_file: u32,
+    /// Default path mode.
+    pub mode_path: u32,
+    /// Whether writes are allowed.
+    pub write: bool,
+    /// Path expression callback. Retained for parity; the port's base-path model applies the
+    /// repository prefix, so the callback is not invoked.
+    pub path_expression: Option<PathExpressionCallback>,
+    /// Whether directory fsyncs are enabled (`pathSync`).
+    pub path_sync: bool,
+    /// Whether symlink/hardlink features are enabled (`symLink`).
+    pub sym_link: bool,
+    /// Direct I/O mode.
+    pub io_mode: StoragePosixIoMode,
+}
 
 /// POSIX local-filesystem storage driver.
 #[derive(Debug, Clone)]
@@ -19,6 +68,14 @@ pub struct PosixStorage {
     mode_path: u32,
     /// Whether writes are allowed.
     write: bool,
+    /// Storage type id (`STORAGE_POSIX_TYPE`, or `STORAGE_CIFS_TYPE` for the CIFS driver).
+    type_id: u64,
+    /// Whether directory fsyncs are enabled.
+    path_sync: bool,
+    /// Whether the link features are enabled.
+    sym_link: bool,
+    /// Direct I/O mode.
+    io_mode: StoragePosixIoMode,
     /// Count of directory fsyncs performed (injectable seam for the sync test).
     sync_dir_count: Arc<AtomicUsize>,
 }
@@ -28,13 +85,60 @@ impl PosixStorage {
     ///
     /// `base_path` is the root for relative paths. Absolute paths bypass it.
     pub fn new(base_path: &str, mode_file: u32, mode_path: u32, write: bool) -> Self {
+        Self::new_internal(
+            STORAGE_POSIX_TYPE,
+            base_path,
+            PosixNewParam {
+                mode_file,
+                mode_path,
+                write,
+                path_expression: None,
+                path_sync: true,
+                sym_link: true,
+                io_mode: StoragePosixIoMode::Default,
+            },
+        )
+    }
+
+    /// Internal constructor carrying the storage type id and the POSIX feature flags
+    /// (`storagePosixNewInternal`).
+    #[must_use]
+    pub fn new_internal(type_id: u64, base_path: &str, param: PosixNewParam) -> Self {
         Self {
             base_path: base_path.to_string(),
-            mode_file,
-            mode_path,
-            write,
+            mode_file: param.mode_file,
+            mode_path: param.mode_path,
+            write: param.write,
+            type_id,
+            path_sync: param.path_sync,
+            sym_link: param.sym_link,
+            io_mode: param.io_mode,
             sync_dir_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The storage type id this object was created with (`storageType`).
+    #[must_use]
+    pub fn type_id(&self) -> u64 {
+        self.type_id
+    }
+
+    /// Whether directory fsyncs are enabled (`storageFeaturePathSync`).
+    #[must_use]
+    pub fn path_sync(&self) -> bool {
+        self.path_sync
+    }
+
+    /// Whether the symlink/hardlink features are enabled (`storageFeatureSymLink`/`HardLink`).
+    #[must_use]
+    pub fn sym_link(&self) -> bool {
+        self.sym_link
+    }
+
+    /// The direct I/O mode this storage was created with.
+    #[must_use]
+    pub fn io_mode(&self) -> StoragePosixIoMode {
+        self.io_mode
     }
 
     /// Number of times [`Storage::sync_dir`] has performed a directory fsync.
@@ -453,7 +557,14 @@ impl Storage for PosixStorage {
     }
 
     /// Sync a directory (`storagePosixPathSync`): opens the directory and fsyncs it.
+    ///
+    /// A storage created with `pathSync = false` (the CIFS driver) has no path-sync feature, so
+    /// this is a no-op, mirroring `storagePosixNewInternal` clearing `interface.pathSync` and the
+    /// write path then passing `syncPath = false`.
     fn sync_dir(&self, path: &str) -> Result<(), Error> {
+        if !self.path_sync {
+            return Ok(());
+        }
         self.sync_dir_count.fetch_add(1, Ordering::SeqCst);
         let ap = self.abs(path);
         match std::fs::File::open(&ap) {
@@ -486,7 +597,16 @@ impl Storage for PosixStorage {
     }
 
     /// Create a symbolic link.
+    ///
+    /// A storage created with `symLink = false` (the CIFS driver) does not carry the symlink
+    /// feature, so the request is refused with `feature-not-supported`.
     fn symlink(&self, target: &str, link: &str) -> Result<(), Error> {
+        if !self.sym_link {
+            return Err(Error::throw(
+                error_type("feature-not-supported"),
+                format!("unable to create symlink '{link}' to '{target}'"),
+            ));
+        }
         use std::os::unix::fs;
         let link_ap = self.abs(link);
         if fs::symlink(target, link_ap).is_err() {
@@ -552,6 +672,16 @@ pub fn storage_posix_new(path: &str, mode_file: u32, mode_path: u32, write: bool
     )
 }
 
+/// Create a POSIX storage with an explicit type id and feature flags
+/// (`storagePosixNewInternal`).
+///
+/// `storagePosixNew` and `storageCifsNew` both funnel through here; CIFS differs only in the type
+/// id and in passing `pathSync = false` / `symLink = false`.
+#[must_use]
+pub fn storage_posix_new_internal(type_id: u64, path: &str, param: PosixNewParam) -> PosixStorage {
+    PosixStorage::new_internal(type_id, path, param)
+}
+
 /// Create a POSIX file writer (`storageWritePosixNew()` equivalently `storagePosixNewWrite()`).
 ///
 /// Resolves `name` against the storage base, precomputes the temporary name (for atomic writes)
@@ -586,7 +716,7 @@ pub fn storage_write_posix_new(
     let path = parent_path(name);
 
     StorageWrite {
-        type_id: STORAGE_POSIX_TYPE,
+        type_id: storage.type_id,
         name: name.to_string(),
         create_path,
         atomic,

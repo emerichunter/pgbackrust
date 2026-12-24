@@ -227,6 +227,9 @@ mod tests {
 
     #[test]
     fn helper_resolves_config_and_attempts_connection() {
+        let _guard = crate::test_support::CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cfg_init(test_config());
         let err = storage_sftp_helper(0, false, None).unwrap_err();
         // Port 1 is closed, so the TCP connect fails before any SSH exchange.

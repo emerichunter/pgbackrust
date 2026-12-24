@@ -50,9 +50,7 @@ use crate_info::info_backup::{info_backup_cipher_spec_manifest, info_backup_load
 use crate_info::manifest::manifest_load_file_cipher;
 use crate_io::filter_group::FilterGroup;
 use crate_storage::posix::PosixStorage;
-use crate_storage::storage::{
-    FileType, InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageInfo,
-};
+use crate_storage::storage::{FileType, InfoLevel, Storage, StorageInfo};
 use crate_system::reg_exp::{RegExp, reg_exp_match, reg_exp_new};
 use crate_types::Buffer;
 use crate_types::json::json_from_var;
@@ -91,8 +89,12 @@ fn repo_path() -> String {
 
 /// A repository storage rooted at the configured path. `write` selects
 /// `storageRepoWrite()` over `storageRepo()`.
-fn repo_storage(write: bool) -> PosixStorage {
-    PosixStorage::new(&repo_path(), MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, write)
+///
+/// Resolves the driver through the storage helper table (`storage_repo_idx`), so a repository
+/// declared `repo-type=cifs` is served by the CIFS driver and every other type falls back to the
+/// built-in POSIX driver exactly as upstream `storageRepoGet()` does.
+fn repo_storage(write: bool) -> Result<PosixStorage> {
+    crate_storage::helper::storage_repo_idx(repo_idx(), write)
 }
 
 /// The absolute path `storagePathP` builds for `path` under `base`.
@@ -487,7 +489,7 @@ impl<'a> StorageItr<'a> {
 /// `param-invalid` for more than one path, any error from [`repo_path_is_valid`], and `format`
 /// for an invalid `--filter`.
 pub fn cmd_storage_list() -> Result<()> {
-    let storage = repo_storage(false);
+    let storage = repo_storage(false)?;
     let params = cfg_command_param();
 
     let path = match params.len() {
@@ -783,7 +785,7 @@ fn run_decrypt_group(mut group: FilterGroup, data: &[u8]) -> Result<Vec<u8>> {
 /// error.
 pub fn cmd_storage_get() -> Result<i32> {
     let repo_idx = repo_idx();
-    let storage = repo_storage(false);
+    let storage = repo_storage(false)?;
     let params = cfg_command_param();
 
     if params.len() != 1 {
@@ -850,7 +852,7 @@ pub fn cmd_storage_get() -> Result<i32> {
 /// `param-invalid` for more than one path, `option-invalid` when a non-empty path is removed
 /// without `--recurse`, and any storage error.
 pub fn cmd_storage_remove() -> Result<()> {
-    let storage = repo_storage(true);
+    let storage = repo_storage(true)?;
     let params = cfg_command_param();
 
     let path = match params.len() {

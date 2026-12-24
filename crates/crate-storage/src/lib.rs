@@ -44,9 +44,21 @@
 //! - **Syscall errno.** Errno constants use raw numbers (ENOENT=2, EEXIST=17, EXDEV=18,
 //!   EISDIR=21, EPERM=1) since the libc crate is not available.
 
+pub mod cifs;
 pub mod helper;
 pub mod posix;
 pub mod remote;
 pub mod sftp;
 pub mod storage;
 pub mod write;
+
+/// Shared lock for unit tests that publish to the process-wide config (`cfg_init`). The POSIX
+/// family tests (`cifs`, `sftp`) live in one test binary, so without a common lock a parallel
+/// `cfg_init` in one test would be observed by another.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Mutex;
+
+    /// Serialises every test that calls `cfg_init`.
+    pub(crate) static CONFIG_TEST_LOCK: Mutex<()> = Mutex::new(());
+}
