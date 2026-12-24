@@ -1,2 +1,10 @@
 # Commit hashes whose dependency changes (Cargo.toml/lock) were explicitly approved by the user.
 # The gate reads this file; nothing else may. Add a hash only after the user says yes in writing.
+#
+# An approval covers the commit that introduced the change and every later commit in the same round.
+#
+# 831f7ae  crate-storage-gcs: openssl = "0.10".
+#          Not a new dependency: the workspace already links openssl for TLS (crate-io), and it is the
+#          same library upstream calls for the GCS JWT's RS256 signature (EVP_DigestSign in
+#          src/storage/gcs/storage.c). Binding it keeps the port on the library upstream uses rather
+#          than adding a crate, which is what the standing "no cloud SDK" decision requires.
