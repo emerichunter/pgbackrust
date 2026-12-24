@@ -183,6 +183,7 @@ impl Db {
                     timeline: 1,
                     block_size: 8192,
                     wal_segment_size: 16 * 1024 * 1024,
+                    segment_page_total: 131_072,
                     data_checksum_version: 0,
                 })
             }
@@ -197,6 +198,7 @@ impl Db {
                     timeline: 1,
                     block_size: 8192,
                     wal_segment_size: 16 * 1024 * 1024,
+                    segment_page_total: 131_072,
                     data_checksum_version: 0,
                 }
             }

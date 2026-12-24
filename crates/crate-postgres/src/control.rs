@@ -36,6 +36,8 @@ pub struct PgControl {
     pub block_size: u32,
     /// WAL segment size in bytes.
     pub wal_segment_size: u32,
+    /// Blocks per segment of a large relation (`relseg_size`), upstream's `segmentPageTotal`.
+    pub segment_page_total: u32,
     /// Page checksum version (0 = disabled, 1 = enabled).
     pub data_checksum_version: u32,
 }
@@ -55,6 +57,8 @@ struct ControlLayout {
     timeline_offset: usize,
     /// Byte offset of `blcksz`.
     blcksz_offset: usize,
+    /// Byte offset of `relseg_size`.
+    relseg_size_offset: usize,
     /// Byte offset of `xlog_seg_size`.
     xlog_seg_size_offset: usize,
     /// Byte offset of `data_checksum_version`.
@@ -84,6 +88,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 224,
+        relseg_size_offset: 228,
         xlog_seg_size_offset: 240,
         data_checksum_version_offset: 268,
         crc_offset: 308,
@@ -95,6 +100,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 248,
         crc_offset: 288,
@@ -106,6 +112,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
         crc_offset: 288,
@@ -117,6 +124,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
         crc_offset: 288,
@@ -128,6 +136,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
         crc_offset: 288,
@@ -139,6 +148,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
         crc_offset: 288,
@@ -150,6 +160,7 @@ const CONTROL_LAYOUTS: &[ControlLayout] = &[
         checkpoint_offset: 32,
         timeline_offset: 48,
         blcksz_offset: 216,
+        relseg_size_offset: 220,
         xlog_seg_size_offset: 228,
         data_checksum_version_offset: 252,
         crc_offset: 288,
@@ -243,6 +254,11 @@ impl PgControl {
                 .try_into()
                 .unwrap(),
         );
+        let segment_page_total = u32::from_le_bytes(
+            data[layout.relseg_size_offset..layout.relseg_size_offset + 4]
+                .try_into()
+                .unwrap(),
+        );
         let data_checksum_version = u32::from_le_bytes(
             data[layout.data_checksum_version_offset..layout.data_checksum_version_offset + 4]
                 .try_into()
@@ -274,6 +290,16 @@ impl PgControl {
             ));
         }
 
+        // Relation segment size, upstream `PG_SEGMENT_PAGE_TOTAL_MAX`.
+        if segment_page_total == 0 || segment_page_total > 2_147_483_647 {
+            return Err(Error::throw(
+                error_type("format"),
+                format!(
+                    "relation segment size is {segment_page_total} pages but must be between 1 and 2147483647 inclusive"
+                ),
+            ));
+        }
+
         Ok(Self {
             version: layout.pg_version,
             system_id,
@@ -283,6 +309,7 @@ impl PgControl {
             timeline,
             block_size,
             wal_segment_size,
+            segment_page_total,
             data_checksum_version,
         })
     }
@@ -510,6 +537,7 @@ mod tests {
         data[8..12].copy_from_slice(&1300u32.to_le_bytes());
         data[12..16].copy_from_slice(&202307071u32.to_le_bytes());
         data[216..220].copy_from_slice(&page_size.to_le_bytes());
+        data[220..224].copy_from_slice(&131072u32.to_le_bytes());
         data[228..232].copy_from_slice(&wal_seg.to_le_bytes());
         data[252..256].copy_from_slice(&checksum_version.to_le_bytes());
         let crc = crc32c_one(&data[..288]);
@@ -530,6 +558,7 @@ mod tests {
         data[8..12].copy_from_slice(&1300u32.to_le_bytes());
         data[12..16].copy_from_slice(&202307071u32.to_le_bytes());
         data[216..220].copy_from_slice(&8192u32.to_le_bytes());
+        data[220..224].copy_from_slice(&131072u32.to_le_bytes());
         data[228..232].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
         let crc = crc32c_one(&data[..288]);
         data[288..292].copy_from_slice(&crc.to_le_bytes());
@@ -646,6 +675,33 @@ mod tests {
     }
 
     #[test]
+    fn test_segment_page_total_parsed_and_validated() {
+        // The relation segment size (`relseg_size`) is read at blcksz + 4 and rejected when
+        // outside 1..=2147483647, matching `pgControlFromBuffer()` in interface.c:305-320.
+        let mut data = pg16_control(16 * 1024 * 1024, 8192, 1);
+        data[220..224].copy_from_slice(&8u32.to_le_bytes());
+        let crc = crc32c_one(&data[..288]);
+        data[288..292].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            PgControl::from_bytes(&data)
+                .expect("parse")
+                .segment_page_total,
+            8
+        );
+
+        let mut data = pg16_control(16 * 1024 * 1024, 8192, 1);
+        data[220..224].copy_from_slice(&0u32.to_le_bytes());
+        let crc = crc32c_one(&data[..288]);
+        data[288..292].copy_from_slice(&crc.to_le_bytes());
+        let err = PgControl::from_bytes(&data).unwrap_err();
+        assert_eq!(err.error_type(), error_type("format"));
+        assert_eq!(
+            err.message(),
+            "relation segment size is 0 pages but must be between 1 and 2147483647 inclusive"
+        );
+    }
+
+    #[test]
     fn test_pg_control_to_log() {
         let control = PgControl {
             version: 110000,
@@ -656,6 +712,7 @@ mod tests {
             timeline: 1,
             block_size: 8192,
             wal_segment_size: 16 * 1024 * 1024,
+            segment_page_total: 131_072,
             data_checksum_version: 1,
         };
         let mut log = String::new();
@@ -677,6 +734,7 @@ mod tests {
             timeline: 0,
             block_size: 0,
             wal_segment_size: 0,
+            segment_page_total: 131_072,
             data_checksum_version: 0,
         };
         let mut log = String::new();
@@ -698,6 +756,7 @@ mod tests {
             timeline: 1,
             block_size: 8192,
             wal_segment_size: 65536,
+            segment_page_total: 131_072,
             data_checksum_version: 1,
         };
         let mut log = "prefix: ".to_string();

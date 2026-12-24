@@ -42,8 +42,10 @@ use crate_info::manifest::{
     manifest_validate,
 };
 use crate_io::compress::CompressType;
+use crate_io::filter::Filter;
 use crate_pack::{PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
+use crate_postgres::page::PgPageSize;
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
     MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
@@ -61,6 +63,7 @@ use crate_format::format::REPOSITORY_FORMAT_6;
 use crate_system::time::epoch_to_parts;
 
 use crate::block_incr::{BlockIncrNew, block_incr_new};
+use crate::page_checksum::{page_checksum_new, page_checksum_result_parse};
 use crate::stanza::{cipher_spec_gen, pg_control_from_path};
 
 const BACKUP_MANIFEST: &str = "backup.manifest";
@@ -268,9 +271,26 @@ HINT: this may be a symptom of repository corruption!",
 
     let mut checksum_page = if cfg_option_test(ConfigOption::ChecksumPage) {
         cfg_option_bool(ConfigOption::ChecksumPage)
-    } else {
+    } else if online {
         pg_control.data_checksum_version != 0
+    } else {
+        false
     };
+    // Checksums explicitly enabled on a cluster that has them disabled are reset to false with a
+    // warning (`backup.c:163-168`). Without this the option would be honoured on a cluster that
+    // cannot provide checksums, diverging from upstream.
+    if cfg_option_test(ConfigOption::ChecksumPage)
+        && online
+        && pg_control.data_checksum_version == 0
+        && checksum_page
+    {
+        crate_log::log_warn(
+            "command/backup/backup",
+            "backupData",
+            "checksum-page option set to true but checksums are not enabled on the cluster, resetting to false",
+        )?;
+        checksum_page = false;
+    }
     if let Some(prior) = prior.as_ref() {
         // checksum-page cannot change inside a backup set. A manifest from before the option
         // existed means page checksums were not available, so force it off.
@@ -371,6 +391,15 @@ HINT: this may be a symptom of repository corruption!",
             cipher: &file_cipher,
             block_incr,
             block_incr_size_super,
+            page_size: PgPageSize::from_u32(pg_control.block_size).ok_or_else(|| {
+                Error::throw(
+                    error_type("format"),
+                    format!("page size {} is not supported", pg_control.block_size),
+                )
+            })?,
+            segment_page_total: pg_control.segment_page_total,
+            page_header_check: cfg_option_bool(ConfigOption::PageHeaderCheck),
+            checksum_page_error: cfg_option_bool(ConfigOption::ChecksumPageError),
         },
     )?;
 
@@ -995,18 +1024,37 @@ struct CopiedFile {
     raw_size: u64,
     repo_size: u64,
     repo_checksum: Option<Vec<u8>>,
+    /// `pageChecksumResult` — the page checksum filter's result pack when the file was validated,
+    /// `None` when the filter was not applied.
+    page_checksum_result: Option<Vec<u8>>,
 }
 
-fn copy_file(
-    storage: &PosixStorage,
-    source: &str,
-    repo_relative: &str,
+/// Inputs for [`copy_file`].
+struct PlainCopy<'a> {
+    storage: &'a PosixStorage,
+    source: &'a str,
+    repo_relative: &'a str,
     compress: CompressType,
     compress_level: i32,
     buffer_size: usize,
-    cipher: &CipherSpec,
-) -> Result<CopiedFile> {
+    cipher: &'a CipherSpec,
+    /// Page checksum filter, applied to the raw source bytes (`file.c.inc:356-363`).
+    page_checksum: Option<Box<dyn Filter>>,
+}
+
+fn copy_file(context: PlainCopy<'_>) -> Result<CopiedFile> {
     use std::io::Read as _;
+
+    let PlainCopy {
+        storage,
+        source,
+        repo_relative,
+        compress,
+        compress_level,
+        buffer_size,
+        cipher,
+        mut page_checksum,
+    } = context;
 
     let mut input = std::fs::File::open(source).map_err(|error| {
         Error::throw_sys(
@@ -1095,6 +1143,13 @@ fn copy_file(
         raw_size += read as u64;
         raw_hash.update(&chunk[..read]);
 
+        // Verify page checksums as the raw source bytes are read, before any compression or
+        // encryption (`file.c.inc:356-363`). The filter keeps its own state across buffers, so a
+        // partial page may only ever appear in the final buffer.
+        if let Some(filter) = page_checksum.as_mut() {
+            filter.process_in(&Buffer::from_bytes(&chunk[..read]));
+        }
+
         if let Some(filter) = filter.as_mut() {
             let input_buffer = Buffer::from_bytes(&chunk[..read]);
             // Emit through a small fixed buffer and keep pulling until the filter has nothing
@@ -1148,11 +1203,16 @@ fn copy_file(
 
     write.close()?;
 
+    // The page checksum filter produces its result pack only after every byte has been processed
+    // (`pageChecksumResult`, file.c.inc:519-524).
+    let page_checksum_result = page_checksum.as_mut().and_then(|filter| filter.result());
+
     Ok(CopiedFile {
         raw_checksum: raw_hash.final_hash(),
         raw_size,
         repo_size,
         repo_checksum: repo_hash.map(|mut hash| hash.final_hash()),
+        page_checksum_result,
     })
 }
 
@@ -1173,6 +1233,15 @@ struct CopyManifestFiles<'a> {
     cipher: &'a CipherSpec,
     block_incr: bool,
     block_incr_size_super: u64,
+    /// Page size from `pg_control`, the filter's `pageSize` argument (`backup.c:141`).
+    page_size: PgPageSize,
+    /// `pg_control.segmentPageTotal`, the filter's `segmentPageTotal` argument.
+    segment_page_total: u32,
+    /// `--page-header-check`, the filter's `headerCheck` argument.
+    page_header_check: bool,
+    /// `--checksum-page-error`: when set, a page checksum error aborts the backup with
+    /// `ChecksumError` instead of recording a warning (`process.c.inc:292-295`).
+    checksum_page_error: bool,
 }
 
 fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) -> Result<()> {
@@ -1187,8 +1256,13 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         cipher,
         block_incr,
         block_incr_size_super,
+        page_size,
+        segment_page_total,
+        page_header_check,
+        checksum_page_error,
     } = context;
     let mut missing: Vec<String> = Vec::new();
+    let mut warning_total = 0usize;
 
     // The current backup's index in the reference list. Every block a block-incremental file
     // stores fresh in this backup is tagged with it.
@@ -1266,6 +1340,15 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
                 reference,
                 prior_map,
                 buffer_size,
+                page_checksum: file.checksum_page.then(|| {
+                    page_checksum_new(
+                        segment_number(&manifest_path_pg(&file.name).log_text()),
+                        segment_page_total,
+                        page_size,
+                        page_header_check,
+                        source.as_bytes(),
+                    )
+                }),
             })?;
 
             let mut updated = file.clone();
@@ -1276,6 +1359,18 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             updated.checksum_repo_sha1 = Some(copied.repo_checksum);
             updated.reference = None;
             updated.block_incr_map_size = copied.map_size;
+
+            let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+                &source,
+                copied.raw_size,
+                page_size,
+                copied.page_checksum_result.as_deref(),
+                checksum_page_error,
+                &mut warning_total,
+            )?;
+            updated.checksum_page_error = checksum_page_error_flag;
+            updated.checksum_page_error_list = checksum_page_error_list;
+
             manifest.file_update(&updated);
             continue;
         }
@@ -1285,15 +1380,31 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             file.name.log_text(),
             compress_ext(compress)
         );
-        let copied = copy_file(
+
+        // Add the page checksum filter when the manifest flagged this relation file
+        // (`file.c.inc:356-363`). The filter sees the raw source bytes as they are read.
+        let page_checksum = if file.checksum_page {
+            Some(page_checksum_new(
+                segment_number(&manifest_path_pg(&file.name).log_text()),
+                segment_page_total,
+                page_size,
+                page_header_check,
+                source.as_bytes(),
+            ))
+        } else {
+            None
+        };
+
+        let copied = copy_file(PlainCopy {
             storage,
-            &source,
-            &repo_relative,
+            source: &source,
+            repo_relative: &repo_relative,
             compress,
             compress_level,
             buffer_size,
             cipher,
-        )?;
+            page_checksum,
+        })?;
 
         let mut updated = file.clone();
         updated.size = copied.raw_size;
@@ -1302,6 +1413,19 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         updated.checksum_sha1 = Some(copied.raw_checksum);
         updated.checksum_repo_sha1 = copied.repo_checksum;
         updated.reference = None;
+
+        // Record the filter's result in the manifest and warn (or abort), `process.c.inc:223-309`.
+        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+            &source,
+            copied.raw_size,
+            page_size,
+            copied.page_checksum_result.as_deref(),
+            checksum_page_error,
+            &mut warning_total,
+        )?;
+        updated.checksum_page_error = checksum_page_error_flag;
+        updated.checksum_page_error_list = checksum_page_error_list;
+
         manifest.file_update(&updated);
     }
 
@@ -1309,7 +1433,84 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         manifest.file_remove(&PgString::from_bytes(name.as_bytes()));
     }
 
+    // The summary warning, `backup.c:322-323`.
+    if warning_total > 0 {
+        crate_log::log_warn(
+            "command/backup/backup",
+            "cmdBackup",
+            &format!(
+                "backup command encountered {warning_total} checksum warning(s), check the log file for details"
+            ),
+        )?;
+    }
+
     Ok(())
+}
+
+/// Segment number of a relation file — `segmentNumber()` (`file.c.inc:4-13`).
+///
+/// A trailing `.<digits>` extension selects the segment; no extension is segment 0.
+fn segment_number(pg_file: &str) -> u32 {
+    match pg_file.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.bytes().all(|byte| byte.is_ascii_digit()) => {
+            ext.parse().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Turn the page checksum filter result into the manifest's `checksum-page-error` fields, warning
+/// or throwing the way `backupJobResult()` does (`process.c.inc:223-299`).
+///
+/// Returns `(checksum_page_error, checksum_page_error_list)`.
+fn page_checksum_apply(
+    file_log: &str,
+    copy_size: u64,
+    page_size: PgPageSize,
+    result: Option<&[u8]>,
+    checksum_page_error_option: bool,
+    warning_total: &mut usize,
+) -> Result<(bool, Option<PgString>)> {
+    let Some(result) = result else {
+        return Ok((false, None));
+    };
+
+    let parsed = page_checksum_result_parse(result)?;
+
+    // Valid file: no error, no list.
+    if parsed.valid {
+        return Ok((false, None));
+    }
+
+    // Misaligned file: upstream drops the error list and reports the file size.
+    if !parsed.align {
+        let message = format!(
+            "page misalignment in file {file_log}: file size {copy_size} is not divisible by page size {}",
+            page_size.as_u32()
+        );
+        if checksum_page_error_option {
+            return Err(Error::throw(error_type("checksum"), message));
+        }
+        crate_log::log_warn("command/backup/process", "backupJobResult", &message)?;
+        *warning_total += 1;
+        return Ok((true, None));
+    }
+
+    let (text, total_min) = parsed
+        .error_text()
+        .filter(|(text, _)| !text.is_empty())
+        .ok_or_else(|| Error::throw(error_type("format"), "page checksum error list is missing"))?;
+    let plural = if total_min > 1 { "s" } else { "" };
+    let message =
+        format!("invalid page checksum{plural} found in file {file_log} at page{plural} {text}");
+
+    if checksum_page_error_option {
+        return Err(Error::throw(error_type("checksum"), message));
+    }
+    crate_log::log_warn("command/backup/process", "backupJobResult", &message)?;
+    *warning_total += 1;
+
+    Ok((true, parsed.error_list_json()))
 }
 
 /// The upstream default block incremental size map (`backup/option.c.inc`), used when the internal
@@ -1495,6 +1696,9 @@ struct BlockIncrCopy<'a> {
     reference: u32,
     prior_map: Option<Vec<u8>>,
     buffer_size: usize,
+    /// Page checksum filter, applied to the raw source bytes alongside the block-incremental
+    /// filter (`file.c.inc:356-387`).
+    page_checksum: Option<Box<dyn Filter>>,
 }
 
 /// The product of a block-incremental copy.
@@ -1509,6 +1713,8 @@ struct BlockIncrCopied {
     repo_checksum: Vec<u8>,
     /// Size of the stored block map.
     map_size: u64,
+    /// Page checksum filter result pack, when the filter was applied.
+    page_checksum_result: Option<Vec<u8>>,
 }
 
 /// Copy one source file into the repository through the block-incremental filter.
@@ -1531,6 +1737,7 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
         reference,
         prior_map,
         buffer_size,
+        mut page_checksum,
     } = context;
 
     let mut input = std::fs::File::open(source).map_err(|error| {
@@ -1605,6 +1812,10 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
         raw_size += read as u64;
         raw_hash.update(&chunk[..read]);
 
+        if let Some(filter) = page_checksum.as_mut() {
+            filter.process_in(&Buffer::from_bytes(&chunk[..read]));
+        }
+
         let mut output = Buffer::new(64 * 1024);
         filter.process_in_out(Some(&Buffer::from_bytes(&chunk[..read])), &mut output);
         emit(&output, &mut repo_hash, &mut repo_size)?;
@@ -1626,12 +1837,15 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
     let mut reader = PackRead::new(&result);
     let map_size = reader.read_u64(ReadParam::Default)?;
 
+    let page_checksum_result = page_checksum.as_mut().and_then(|filter| filter.result());
+
     Ok(BlockIncrCopied {
         raw_checksum: raw_hash.final_hash(),
         raw_size,
         repo_size,
         repo_checksum: repo_hash.final_hash(),
         map_size,
+        page_checksum_result,
     })
 }
 
@@ -2063,6 +2277,7 @@ fn format_wal_segment(timeline: &str, number: u64, segments_per_log: u64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate_postgres::page::pg_page_checksum;
 
     #[test]
     fn lz4_compress_level_is_rejected_outside_upstream_range() {
@@ -2083,5 +2298,313 @@ mod tests {
         for level in [-5, 1, 12] {
             assert!(validate_compress_level(CompressType::Lz4, level).is_ok());
         }
+    }
+
+    /// `segmentNumber()` (`file.c.inc:4-13`): a trailing `.<digits>` extension is the segment,
+    /// everything else is segment 0.
+    #[test]
+    fn segment_number_matches_upstream_regex() {
+        assert_eq!(segment_number("base/1/1234"), 0);
+        assert_eq!(segment_number("base/1/1234.5"), 5);
+        assert_eq!(segment_number("base/1/1234."), 0);
+        assert_eq!(segment_number("base/1/1234.5a"), 0);
+        assert_eq!(segment_number("pg_data/base/1/1234.0"), 0);
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "pgbr-backup-wiring-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock before epoch")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("create temp root");
+        path
+    }
+
+    /// A relation page whose stored checksum is deliberately wrong: `pd_upper` is non-zero so the
+    /// filter does not skip it as an all-zero page, and `pd_checksum` stays zero.
+    fn corrupt_page(page_size: usize) -> Vec<u8> {
+        let mut page = vec![0u8; page_size];
+        page[14..16].copy_from_slice(&0xFEu16.to_ne_bytes());
+        page
+    }
+
+    /// A relation page whose checksum matches, so the filter reports no error.
+    fn clean_page(page_size: usize) -> Vec<u8> {
+        let mut page = vec![0u8; page_size];
+        page[14..16].copy_from_slice(&0xFEu16.to_ne_bytes());
+        let checksum = pg_page_checksum(&mut page, 0, PgPageSize::Size8KiB);
+        page[8..10].copy_from_slice(&checksum.to_ne_bytes());
+        page
+    }
+
+    /// Build a two-relation PGDATA (one corrupt, one clean) and a repository, then run the real
+    /// copy path with the page checksum filter wired in.
+    fn page_checksum_fixture() -> (std::path::PathBuf, Manifest) {
+        use crate_info::manifest::manifest_new_build;
+
+        let root = temp_root("fixture");
+        let pg = root.join("pg");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(pg.join("base/1")).expect("pg dirs");
+        std::fs::create_dir_all(repo.join("backup/test/20240101-000000F")).expect("repo dirs");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("version");
+        std::fs::write(pg.join("base/1/1234"), corrupt_page(8192)).expect("corrupt relation");
+        std::fs::write(pg.join("base/1/1235"), clean_page(8192)).expect("clean relation");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+
+        copy_manifest_files(
+            &mut manifest,
+            CopyManifestFiles {
+                storage: &repo_storage,
+                pg_storage: &pg_storage,
+                backup_path: "backup/test/20240101-000000F",
+                backup_dir: "backup/test",
+                compress: CompressType::None,
+                compress_level: 0,
+                buffer_size: 8192,
+                cipher: &CipherSpec::none(),
+                block_incr: false,
+                block_incr_size_super: 0,
+                page_size: PgPageSize::Size8KiB,
+                segment_page_total: 131_072,
+                page_header_check: true,
+                checksum_page_error: false,
+            },
+        )
+        .expect("copy with page checksums");
+
+        (root, manifest)
+    }
+
+    /// The wiring: a corrupted relation page is reported in the manifest exactly as the filter
+    /// records it (page 0), a clean page carries no error, and a non-relation file is never
+    /// page-checked.
+    #[test]
+    fn page_checksum_filter_records_error_and_clean_relation() {
+        let (root, manifest) = page_checksum_fixture();
+
+        let corrupt = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/base/1/1234"))
+            .expect("corrupt relation in manifest");
+        assert!(corrupt.checksum_page, "relation must be page-checked");
+        assert!(corrupt.checksum_page_error, "corrupt page must be an error");
+        assert_eq!(
+            corrupt
+                .checksum_page_error_list
+                .as_ref()
+                .expect("error list")
+                .log_text(),
+            "[0]"
+        );
+
+        let clean = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/base/1/1235"))
+            .expect("clean relation in manifest");
+        assert!(clean.checksum_page);
+        assert!(!clean.checksum_page_error);
+        assert!(clean.checksum_page_error_list.is_none());
+
+        let version = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/PG_VERSION"))
+            .expect("PG_VERSION in manifest");
+        assert!(!version.checksum_page, "non-relation files are not checked");
+
+        // The manifest JSON records the error the way the oracle does: `checksum-page:false` plus
+        // the error list, and `checksum-page:true` with no list for the clean file.
+        let json = crate_info::manifest::manifest_save(&manifest);
+        let text = json.log_text();
+        assert!(
+            text.contains("pg_data/base/1/1234={\"checksum\":\"")
+                && text.contains("\"checksum-page\":false,\"checksum-page-error\":[0]"),
+            "corrupt relation entry missing checksum-page-error:\n{text}"
+        );
+        assert!(
+            text.contains("\"checksum-page\":true"),
+            "clean relation must record checksum-page:true:\n{text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With `--checksum-page` off the builder never flags a relation, so the filter is not applied
+    /// and the manifest carries no page checksum fields at all.
+    #[test]
+    fn page_checksum_off_leaves_manifest_untouched() {
+        use crate_info::manifest::manifest_new_build;
+
+        let root = temp_root("off");
+        let pg = root.join("pg");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(pg.join("base/1")).expect("pg dirs");
+        std::fs::create_dir_all(repo.join("backup/test/20240101-000000F")).expect("repo dirs");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("version");
+        std::fs::write(pg.join("base/1/1234"), corrupt_page(8192)).expect("corrupt relation");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false, // checksum_page off
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+
+        copy_manifest_files(
+            &mut manifest,
+            CopyManifestFiles {
+                storage: &repo_storage,
+                pg_storage: &pg_storage,
+                backup_path: "backup/test/20240101-000000F",
+                backup_dir: "backup/test",
+                compress: CompressType::None,
+                compress_level: 0,
+                buffer_size: 8192,
+                cipher: &CipherSpec::none(),
+                block_incr: false,
+                block_incr_size_super: 0,
+                page_size: PgPageSize::Size8KiB,
+                segment_page_total: 131_072,
+                page_header_check: true,
+                checksum_page_error: false,
+            },
+        )
+        .expect("copy without page checksums");
+
+        let file = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/base/1/1234"))
+            .expect("relation in manifest");
+        assert!(!file.checksum_page);
+        assert!(!file.checksum_page_error);
+        assert!(file.checksum_page_error_list.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--checksum-page-error=y` aborts the copy with the upstream message and error class.
+    #[test]
+    fn page_checksum_error_option_aborts_the_copy() {
+        use crate_info::manifest::manifest_new_build;
+
+        let root = temp_root("err");
+        let pg = root.join("pg");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(pg.join("base/1")).expect("pg dirs");
+        std::fs::create_dir_all(repo.join("backup/test/20240101-000000F")).expect("repo dirs");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("version");
+        std::fs::write(pg.join("base/1/1234"), corrupt_page(8192)).expect("corrupt relation");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+
+        let error = copy_manifest_files(
+            &mut manifest,
+            CopyManifestFiles {
+                storage: &repo_storage,
+                pg_storage: &pg_storage,
+                backup_path: "backup/test/20240101-000000F",
+                backup_dir: "backup/test",
+                compress: CompressType::None,
+                compress_level: 0,
+                buffer_size: 8192,
+                cipher: &CipherSpec::none(),
+                block_incr: false,
+                block_incr_size_super: 0,
+                page_size: PgPageSize::Size8KiB,
+                segment_page_total: 131_072,
+                page_header_check: true,
+                checksum_page_error: true,
+            },
+        )
+        .expect_err("checksum-page-error=y must abort");
+
+        assert_eq!(error.error_type(), error_type("checksum"));
+        assert!(
+            error
+                .message()
+                .contains("invalid page checksum found in file"),
+            "unexpected message: {}",
+            error.message()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

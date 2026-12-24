@@ -2868,9 +2868,9 @@ pub fn manifest_new_build(
     this.data.block_incr = block_incr;
     this.data.bundle_raw = block_incr;
 
-    if checksum_page {
-        this.data.backup_option_checksum_page = Some(Variant::Bool(true));
-    }
+    // The option is always present in an upstream manifest, even when false (`manifestNew` sets
+    // `backupOptionChecksumPage` unconditionally at `manifest.c:113`), so it must not be dropped.
+    this.data.backup_option_checksum_page = Some(Variant::Bool(checksum_page));
 
     // Get the pg path from storage
     let pg_path = storage_pg.base_path().to_string();

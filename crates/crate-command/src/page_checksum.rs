@@ -32,6 +32,8 @@ use crate_io::filter::Filter;
 use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::page::{PgPageSize, pg_page_checksum};
 use crate_types::Buffer;
+use crate_types::json::json_from_var;
+use crate_types::variant::{Variant, VariantList, var_new_uint64, var_new_var_lst, var_uint64};
 
 /// `PAGE_CHECKSUM_FILTER_TYPE` — `STRID5("pg-chksum", 0xdacd681ecf00)`.
 pub const PAGE_CHECKSUM_FILTER_TYPE: u64 = 0xdacd681ecf00;
@@ -168,6 +170,140 @@ pub fn page_checksum_new_pack(param_list: &[u8]) -> Result<Box<dyn Filter>> {
         header_check,
         &file_name,
     ))
+}
+
+/// Parsed page checksum filter result — the pack [`PageChecksum::result`] produces, as consumed
+/// by `backupJobResultPageChecksum()` / `backupJobResult()` in `process.c.inc`.
+#[derive(Debug, Clone)]
+pub struct PageChecksumResult {
+    /// `valid`: false when the relation structure is invalid, i.e. a checksum error was recorded.
+    pub valid: bool,
+    /// `align`: false when the file size is not divisible by the page size.
+    pub align: bool,
+    /// Consecutive page errors compressed into single pages and page ranges, or `None` when the
+    /// pack's error array was null (no errors).
+    pub error_list: Option<VariantList>,
+}
+
+impl PageChecksumResult {
+    /// JSON rendering of the compressed error list, `jsonFromVar(varNewVarLst(...))` — the value
+    /// the manifest stores under `checksum-page-error`.
+    #[must_use]
+    pub fn error_list_json(&self) -> Option<crate_types::String> {
+        self.error_list
+            .as_ref()
+            .map(|list| json_from_var(Some(&var_new_var_lst(list))))
+    }
+
+    /// The comma-joined page/range text and the minimum error count, exactly the way
+    /// `process.c.inc:253-289` builds the warning message.
+    #[must_use]
+    pub fn error_text(&self) -> Option<(String, usize)> {
+        let list = self.error_list.as_ref()?;
+        let mut text = String::new();
+        let mut total_min = 0usize;
+
+        for idx in 0..list.size() {
+            if idx != 0 {
+                text.push_str(", ");
+            }
+
+            match list.get(idx) {
+                Variant::VariantList(range) => {
+                    text.push_str(&format!(
+                        "{}-{}",
+                        var_uint64(range.get(0)),
+                        var_uint64(range.get(1))
+                    ));
+                    total_min += 2;
+                }
+                single => {
+                    text.push_str(&var_uint64(single).to_string());
+                    total_min += 1;
+                }
+            }
+        }
+
+        Some((text, total_min))
+    }
+}
+
+/// Append one page or page range to the compressed error list, `backupJobResultPageChecksumOut()`.
+fn page_checksum_error_out(result: &mut VariantList, page_begin: u32, page_end: u32) {
+    if page_begin == page_end {
+        result.add(&var_new_uint64(u64::from(page_begin)));
+    } else {
+        let mut range = VariantList::new();
+        range.add(&var_new_uint64(u64::from(page_begin)));
+        range.add(&var_new_uint64(u64::from(page_end)));
+        result.add(&var_new_var_lst(&range));
+    }
+}
+
+/// Parse the filter result pack into the flags and the compressed error list.
+///
+/// Mirrors `backupJobResultPageChecksum()` (`process.c.inc:33-95`): field 1 is a null or an array
+/// of objects keyed by `blockNo + 1`, field 2 is `valid` and field 3 is `align`. The array is
+/// compressed into single pages and ranges, which is what the manifest's `checksum-page-error`
+/// records.
+///
+/// # Errors
+/// `FormatError` when the pack is malformed or the error array is empty, as upstream `CHECK`s.
+pub fn page_checksum_result_parse(result: &[u8]) -> Result<PageChecksumResult> {
+    let mut reader = PackRead::new(result);
+
+    // Field 1: the error array, or a null when there were no errors.
+    let error_list = if reader.read_null(IdParam::Default)? {
+        None
+    } else {
+        reader.read_array_begin(IdParam::Default)?;
+
+        let mut list = VariantList::new();
+        let mut page_begin: u32 = 0;
+        let mut page_end: u32 = 0;
+        let mut first = false;
+
+        while reader.read_next()? {
+            let page_id = reader.read_id()? - 1;
+            reader.read_obj_begin(IdParam::Id(page_id + 1))?;
+
+            if !first {
+                page_begin = page_id;
+                page_end = page_id;
+                first = true;
+            } else if page_id == page_end + 1 {
+                page_end = page_id;
+            } else {
+                page_checksum_error_out(&mut list, page_begin, page_end);
+                page_begin = page_id;
+                page_end = page_id;
+            }
+
+            reader.read_obj_end()?;
+        }
+
+        if !first {
+            return Err(Error::throw(
+                error_type("format"),
+                "page checksum result array is empty",
+            ));
+        }
+
+        page_checksum_error_out(&mut list, page_begin, page_end);
+        reader.read_array_end()?;
+
+        Some(list)
+    };
+
+    // Fields 2 and 3: valid then align, both written even when false.
+    let valid = reader.read_bool(ReadParam::Default)?;
+    let align = reader.read_bool(ReadParam::Default)?;
+
+    Ok(PageChecksumResult {
+        valid,
+        align,
+        error_list,
+    })
 }
 
 impl PageChecksum {
@@ -419,6 +555,59 @@ mod tests {
         filter.process_in(&Buffer::from_bytes(&buffer));
         buffer[0] = 1;
         filter.process_in(&Buffer::from_bytes(&buffer));
+    }
+
+    /// The result parser compresses consecutive page numbers into ranges, exactly as
+    /// `backupJobResultPageChecksumOut()` does. A single page is a number; a run is `[begin,end]`.
+    #[test]
+    fn result_parser_compresses_pages_into_ranges() {
+        // Error pages 0, 2, 3, 4 -> object ids 1, 3, 4, 5.
+        let mut writer = PackWrite::new(0);
+        writer
+            .write_array_begin(IdParam::Default)
+            .expect("array begin");
+        for id in [1u32, 3, 4, 5] {
+            writer.write_obj_begin(IdParam::Id(id)).expect("obj begin");
+            writer.write_obj_end().expect("obj end");
+        }
+        writer.write_array_end().expect("array end");
+        writer
+            .write_bool(false, WriteParam::DefaultWrite)
+            .expect("valid");
+        writer
+            .write_bool(true, WriteParam::DefaultWrite)
+            .expect("align");
+        writer.write_end().expect("pack end");
+
+        let parsed = super::page_checksum_result_parse(writer.result()).expect("parse");
+        assert!(!parsed.valid);
+        assert!(parsed.align);
+        assert_eq!(
+            parsed.error_list_json().expect("json").log_text(),
+            "[0,[2,4]]"
+        );
+        let (text, total_min) = parsed.error_text().expect("text");
+        assert_eq!(text, "0, 2-4");
+        assert_eq!(total_min, 3);
+    }
+
+    /// A null error field parses to no list and leaves the valid/align flags intact.
+    #[test]
+    fn result_parser_null_error_list() {
+        let mut writer = PackWrite::new(0);
+        writer.write_null().expect("null");
+        writer
+            .write_bool(true, WriteParam::DefaultWrite)
+            .expect("valid");
+        writer
+            .write_bool(true, WriteParam::DefaultWrite)
+            .expect("align");
+        writer.write_end().expect("pack end");
+
+        let parsed = super::page_checksum_result_parse(writer.result()).expect("parse");
+        assert!(parsed.valid);
+        assert!(parsed.align);
+        assert!(parsed.error_list_json().is_none());
     }
 
     /// The parameter pack is exactly `u32 segmentNo, u32 segmentPageTotal, u32 pageSize,

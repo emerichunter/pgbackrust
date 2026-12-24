@@ -1331,6 +1331,13 @@ fn format_text_backup_with_list(group: &DbGroup, result: &mut String, backups: &
         // backup reference total line (defect 3).
         // Mirrors upstream formatTextBackup() lines 1110-1131.
         feature_backup_reference_total(result, backup);
+
+        // Errors detected during the backup (`info.c:1247-1258`). The file-level error list is
+        // rendered only for `info --set=<label>` upstream, where the manifest is loaded; the
+        // default output carries the `backup-error` flag from `backup.info`.
+        if backup.backup_error == Some(true) {
+            result.push_str("            error(s) detected during backup\n");
+        }
     }
 }
 
