@@ -1,9 +1,10 @@
 //! PgBackRust port of pgBackRest `src/command/backup/` for a local, online, full backup.
 //!
 //! # Scope
-//! Full backups only, with the default `compress-type=gz`, no bundling, no block-incremental
-//! storage and no resume. Those are the defaults for the round; the other backup types have their
-//! own contracts and are deliberately rejected here rather than half-implemented.
+//! Full backups only, with the default `compress-type=gz`, no bundling and no block-incremental
+//! storage in the defaults path; bundling and block-incremental storage are ported separately. The
+//! other backup types have their own contracts and are deliberately rejected here rather than
+//! half-implemented.
 //!
 //! # Parity
 //! - `cmdBackup` — load `backup.info`, start the backup point, build and process the manifest,
@@ -11,6 +12,8 @@
 //! - `backupStart`/`backupStop` — `src/command/backup/db.c.inc`.
 //! - `backupProcess` — `src/command/backup/process.c.inc` (local, single queue).
 //! - `backupComplete` — `src/command/backup/complete.c.inc`.
+//! - `backupResume`/`backupResumeFind`/`backupResumeClean` and the resume check in `backupFile`
+//!   — `src/command/backup/resume.c.inc`, `src/command/backup/file.c.inc`.
 //! - `infoBackupDataAdd` — the backup entry appended to `backup.info`.
 //!
 //! # Checksums
@@ -23,7 +26,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool,
+    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_display,
     cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_idx_uint,
     cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
     cfg_option_test, cfg_option_uint64, cfg_option_valid,
@@ -49,8 +52,8 @@ use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_postgres::page::PgPageSize;
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
-    MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageFeature, StorageLinkType,
-    storage_link_create, storage_path_exists, write_options_default,
+    FileType, InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageFeature,
+    StorageLinkType, storage_link_create, storage_path_exists, write_options_default,
 };
 use crate_storage::write::StorageWrite;
 use crate_types::String as PgString;
@@ -230,7 +233,7 @@ HINT: is this the correct stanza?",
         .as_ref()
         .and_then(|manifest| manifest.data.backup_label.as_ref())
         .map(|label| label.log_text());
-    let label = next_backup_label(
+    let mut label = next_backup_label(
         &repo_path,
         &backup_dir,
         backup_type,
@@ -368,29 +371,62 @@ HINT: this may be a symptom of repository corruption!",
         manifest_build_incr(&mut manifest, prior, backup_type, Some(&start_wal));
     }
 
-    manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
-
-    // The manifest stores the passphrase its data files are encrypted with. A new backup always
-    // generates a fresh one; `cipherSpecGen` returns the none spec when the repository is not
-    // encrypted, so this is a no-op then.
+    // Cipher for the backup data files. A new backup set gets a fresh key; a resumed backup replaces
+    // it with the key stored in the manifest it is resuming so the files that are reused decrypt.
     let file_cipher = cipher_spec_gen(cipher_type, format)?;
     manifest.cipher_spec_set(Some(&file_cipher));
 
-    // Format >= 6 stores a manifest key for a new backup set in backup.info before the manifest is
-    // encrypted with it, so a crashed backup still has the key the manifest will need. Earlier
-    // formats use the shared key generated at stanza-create.
-    if format >= REPOSITORY_FORMAT_6
-        && backup_type == BackupType::Full
-        && cipher_type != CIPHER_TYPE_NONE
-    {
-        let set_cipher = cipher_spec_gen(cipher_type, format)?;
-        info_backup_cipher_spec_add(&mut info_backup, &label, &set_cipher);
-        info_backup_save_to_storage(&info_backup, &storage, &info_backup_path, &repo_spec)?;
+    // Resume a backup when possible (`backupResume()`, resume.c.inc:305-348). When it succeeds the
+    // manifest keeps the resumed label and cipher, and the repository files that are still valid
+    // are marked for reuse below; when it fails the new label is applied.
+    let resumed = backup_resume(
+        &mut manifest,
+        &info_backup,
+        &storage,
+        &backup_dir,
+        compress,
+        cfg_option_bool(ConfigOption::Delta),
+    )?;
+    if resumed {
+        label = manifest
+            .data
+            .backup_label
+            .as_ref()
+            .expect("a resumed manifest carries the resumed backup label")
+            .log_text();
+    } else {
+        manifest.backup_label_set(&PgString::from_bytes(label.as_bytes()));
+
+        // Format >= 6 stores a manifest key for a new backup set in backup.info before the manifest
+        // is encrypted with it, so a crashed backup still has the key the manifest will need.
+        // Earlier formats use the shared key generated at stanza-create. A resumed backup reuses
+        // the key already stored for its set.
+        if format >= REPOSITORY_FORMAT_6
+            && backup_type == BackupType::Full
+            && cipher_type != CIPHER_TYPE_NONE
+        {
+            let set_cipher = cipher_spec_gen(cipher_type, format)?;
+            info_backup_cipher_spec_add(&mut info_backup, &label, &set_cipher);
+            info_backup_save_to_storage(&info_backup, &storage, &info_backup_path, &repo_spec)?;
+        }
     }
 
     // Key the manifest itself is encrypted with: the per-set key at format >= 6, else the shared
-    // key, else none.
+    // key, else none. A resumed backup keeps its own set.
     let manifest_key = info_backup_cipher_spec_manifest(&info_backup, &label)?;
+
+    // Save a copy of the manifest before processing so an interrupted backup can be resumed. This
+    // is `backupManifestSaveCopy(manifest, cipherSpecManifest, false)` (`backup.c:254`); the copy
+    // is the marker a later run looks for. When resume is disabled the marker is not written, as
+    // upstream does not write one either.
+    if cfg_option_bool(ConfigOption::Resume) {
+        save_manifest_copy(
+            &storage,
+            &manifest,
+            &format!("{backup_dir}/{label}"),
+            &manifest_key,
+        )?;
+    }
 
     // If this is a full backup or hard-linked and paths are supported then create all paths
     // explicitly so that empty paths will exist in the repo, and create tablespace symlinks when
@@ -426,6 +462,8 @@ HINT: this may be a symptom of repository corruption!",
             compress_level,
             buffer_size: cfg_option_uint64(ConfigOption::BufferSize) as usize,
             cipher: &file_cipher,
+            manifest_cipher: &manifest_key,
+            manifest_save_threshold: cfg_option_uint64(ConfigOption::ManifestSaveThreshold),
             block_incr,
             block_incr_size_super,
             bundle,
@@ -1367,6 +1405,408 @@ fn manifest_source_path(pg_path: &str, name: &PgString) -> String {
     format!("{pg_path}/{relative}")
 }
 
+// ── Resume (`src/command/backup/resume.c.inc`) ─────────────────────────────
+
+/// `INFO_COPY_EXT` — the extension of the manifest copy a resumable backup keeps
+/// (`info/manifest/manifest.h`).
+const INFO_COPY_EXT: &str = ".copy";
+
+/// The backup label prefix project name (`PROJECT_NAME`).
+const PROJECT_NAME: &str = "pgBackRest";
+
+/// The compression type a repository file name implies, mirroring `compressTypeFromName()`
+/// (`common/compress/helper.c:156-174`). The helper table order is bz2, gz, lz4, zst; `none` can
+/// never match because its extension is the empty string.
+fn compress_type_from_ext(name: &str) -> CompressType {
+    if name.ends_with(".bz2") {
+        CompressType::Bz2
+    } else if name.ends_with(".gz") {
+        CompressType::Gz
+    } else if name.ends_with(".lz4") {
+        CompressType::Lz4
+    } else if name.ends_with(".zst") {
+        CompressType::Zst
+    } else {
+        CompressType::None
+    }
+}
+
+/// `compressExtStrip()` (`common/compress/helper.c`): remove the type's extension from `name`.
+fn compress_ext_strip(name: &str, compress: CompressType) -> String {
+    name.strip_suffix(compress_ext(compress))
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// The string name of a manifest compression type, `compressTypeStr()`.
+fn manifest_compress_name(compress: crate_info::manifest::CompressType) -> &'static str {
+    match compress {
+        crate_info::manifest::CompressType::None => "none",
+        crate_info::manifest::CompressType::Gz => "gz",
+        crate_info::manifest::CompressType::Bz2 => "bz2",
+        crate_info::manifest::CompressType::Lz4 => "lz4",
+        crate_info::manifest::CompressType::Zst => "zst",
+    }
+}
+
+/// Write the manifest as `backup.manifest.copy`, encrypted with `cipher_spec`
+/// (`backupManifestSaveCopy()`, complete.c.inc:6-33). The `.copy` is the marker an interrupted
+/// backup leaves behind for the next run to resume from.
+fn save_manifest_copy(
+    storage: &PosixStorage,
+    manifest: &Manifest,
+    backup_path: &str,
+    cipher_spec: &CipherSpec,
+) -> Result<()> {
+    let name = format!("{backup_path}/{BACKUP_MANIFEST}{INFO_COPY_EXT}");
+    crate_info::manifest::manifest_save_to_storage_cipher(manifest, storage, &name, cipher_spec)
+}
+
+/// Remove the file/path/link entries in the resumed backup directory that the new manifest cannot
+/// reuse, and mark the files that can be reused with `resume = true`
+/// (`backupResumeClean()`, resume.c.inc:6-170).
+///
+/// Walking the repository tree mirrors upstream: an entry that is a path in the new manifest is
+/// recursed into, anything else the new manifest does not describe is removed. A file is reused
+/// only when it is the same compression type, has a checksum in the resumed manifest, and matches
+/// the new manifest on size (and timestamp unless delta), because that is what lets the copy pass
+/// trust the recorded checksum instead of re-reading the source.
+fn backup_resume_clean(
+    storage: &PosixStorage,
+    manifest: &mut Manifest,
+    manifest_resume: &Manifest,
+    compress_type: CompressType,
+    delta: bool,
+    backup_parent_path: &str,
+    manifest_parent_name: Option<&str>,
+) -> Result<()> {
+    for info in storage.info_list(backup_parent_path, InfoLevel::Type)? {
+        let name = info.name.clone().unwrap_or_default();
+
+        // `backup.manifest.copy` must be preserved so this process can be resumed again if it
+        // fails before writing the manifest for the first time.
+        if manifest_parent_name.is_none() && name == format!("{BACKUP_MANIFEST}{INFO_COPY_EXT}") {
+            continue;
+        }
+
+        let manifest_name = match manifest_parent_name {
+            Some(parent) => format!("{parent}/{name}"),
+            None => name.clone(),
+        };
+        let backup_path = format!("{backup_parent_path}/{name}");
+        let manifest_key = PgString::from_bytes(manifest_name.as_bytes());
+
+        match info.file_type {
+            FileType::Path => {
+                if manifest.path_find(&manifest_key).is_none() {
+                    crate_log::log_detail(
+                        "command/backup/resume",
+                        "backupResumeClean",
+                        &format!(
+                            "remove path '{}' from resumed backup",
+                            storage_abs(storage, &backup_path)
+                        ),
+                    )?;
+                    storage.remove_dir(&backup_path, true)?;
+                } else {
+                    backup_resume_clean(
+                        storage,
+                        manifest,
+                        manifest_resume,
+                        compress_type,
+                        delta,
+                        &backup_path,
+                        Some(&manifest_name),
+                    )?;
+                }
+            }
+            FileType::File => {
+                // Strip the compression extension and, for block-incremental files, the `.pgbi`
+                // extension to get the name used in the manifest.
+                let file_compress_type = compress_type_from_ext(&manifest_name);
+                let mut lookup_name = if file_compress_type != CompressType::None {
+                    compress_ext_strip(&manifest_name, file_compress_type)
+                } else {
+                    manifest_name.clone()
+                };
+                let block_incr = lookup_name.ends_with(BACKUP_BLOCK_INCR_EXT);
+                if block_incr {
+                    lookup_name.truncate(lookup_name.len() - BACKUP_BLOCK_INCR_EXT.len());
+                }
+                let lookup_key = PgString::from_bytes(lookup_name.as_bytes());
+
+                let mut remove_reason: Option<&str> = None;
+                if file_compress_type != compress_type && !block_incr {
+                    remove_reason = Some("mismatched compression type");
+                } else if !manifest.file_exists(&lookup_key) {
+                    remove_reason = Some("missing in manifest");
+                } else {
+                    let file = manifest
+                        .file_find(&lookup_key)
+                        .expect("file_exists checked")
+                        .clone();
+                    if !manifest_resume.file_exists(&lookup_key) {
+                        remove_reason = Some("missing in resumed manifest");
+                    } else {
+                        let file_resume = manifest_resume
+                            .file_find(&lookup_key)
+                            .expect("file_exists checked")
+                            .clone();
+                        if file_resume.checksum_sha1.is_none() {
+                            remove_reason = Some("no checksum in resumed manifest");
+                        } else if file.size != file_resume.size {
+                            remove_reason = Some("mismatched size");
+                        } else if !delta && file.timestamp != file_resume.timestamp {
+                            remove_reason = Some("mismatched timestamp");
+                        } else if file.size == 0 {
+                            remove_reason = Some("zero size");
+                        } else {
+                            let mut updated = file;
+                            updated.size_repo = file_resume.size_repo;
+                            updated.checksum_sha1 = file_resume.checksum_sha1;
+                            updated.checksum_repo_sha1 = file_resume.checksum_repo_sha1;
+                            updated.block_incr_size = file_resume.block_incr_size;
+                            updated.block_incr_checksum_size = file_resume.block_incr_checksum_size;
+                            updated.block_incr_map_size = file_resume.block_incr_map_size;
+                            updated.checksum_page = file_resume.checksum_page;
+                            updated.checksum_page_error = file_resume.checksum_page_error;
+                            updated.checksum_page_error_list = file_resume.checksum_page_error_list;
+                            updated.resume = true;
+                            updated.delta = delta;
+                            manifest.file_update(&updated);
+                        }
+                    }
+                }
+
+                if let Some(reason) = remove_reason {
+                    crate_log::log_detail(
+                        "command/backup/resume",
+                        "backupResumeClean",
+                        &format!(
+                            "remove file '{}' from resumed backup ({reason})",
+                            storage_abs(storage, &backup_path)
+                        ),
+                    )?;
+                    storage.remove_file(&backup_path, false)?;
+                }
+            }
+            // Links are always removed. The link will be recreated during the backup if needed.
+            FileType::Link => {
+                storage.remove_file(&backup_path, false)?;
+            }
+            FileType::Special => {
+                crate_log::log_warn(
+                    "command/backup/resume",
+                    "backupResumeClean",
+                    &format!(
+                        "remove special file '{}' from resumed backup",
+                        storage_abs(storage, &backup_path)
+                    ),
+                )?;
+                storage.remove_file(&backup_path, false)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Find the last backup that can be resumed (`backupResumeFind()`, resume.c.inc:171-303).
+///
+/// Only the last backup in the repository can be resumed. A backup is resumable only when it has a
+/// `backup.manifest.copy` and no `backup.manifest`: the copy is written before processing starts,
+/// so its presence with the manifest absent means the run that wrote it did not finish. When the
+/// backup cannot be used it is removed so it does not block the next backup.
+fn backup_resume_find(
+    manifest: &Manifest,
+    info_backup: &InfoBackup,
+    storage: &PosixStorage,
+    backup_dir: &str,
+) -> Result<Option<Manifest>> {
+    // Only the last backup can be resumed. `backupRegExpP(full, differential, incremental)` matches
+    // every backup label, sorted descending so the first element is the newest.
+    let mut labels: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(storage_abs(storage, backup_dir))
+        .map_err(|error| {
+            Error::throw_sys(
+                error_type("path-open"),
+                error.raw_os_error().unwrap_or(0),
+                format!("unable to open path '{backup_dir}'"),
+            )
+        })?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().is_dir() && is_backup_label(&name) {
+            labels.push(name);
+        }
+    }
+    labels.sort_by(|a, b| b.cmp(a));
+
+    let Some(backup_label) = labels.first() else {
+        return Ok(None);
+    };
+
+    let manifest_file = format!("{backup_dir}/{backup_label}/{BACKUP_MANIFEST}");
+    // Resumable backups do not have backup.manifest.
+    if storage.exists(&manifest_file)? {
+        return Ok(None);
+    }
+
+    // `resume` only decides the log level here; the removal of an unusable backup happens either
+    // way, so an interrupted backup never blocks the next one.
+    let resume = cfg_option_bool(ConfigOption::Resume)
+        && cfg_option_str_id(ConfigOption::Type) as u32 == BACKUP_TYPE_FULL;
+    let mut usable = false;
+    let mut reason = String::from("resume only valid for full backup");
+    let mut manifest_resume: Option<Manifest> = None;
+
+    if cfg_option_str_id(ConfigOption::Type) as u32 == BACKUP_TYPE_FULL {
+        reason = String::from("partially deleted by prior resume or invalid");
+
+        // Resumable backups must have backup.manifest.copy.
+        if storage.exists(&format!("{manifest_file}{INFO_COPY_EXT}"))? {
+            reason = String::from("resume is disabled");
+
+            if resume {
+                let cipher_spec = info_backup_cipher_spec_manifest(info_backup, backup_label)?;
+                // A read error of any kind makes the backup unusable and no resume is attempted.
+                match manifest_load_file_cipher(&storage_abs(storage, &manifest_file), &cipher_spec)
+                {
+                    Ok(loaded) => manifest_resume = Some(loaded),
+                    Err(_) => {
+                        reason = format!(
+                            "unable to read {}{INFO_COPY_EXT}",
+                            storage_abs(storage, &manifest_file)
+                        );
+                    }
+                }
+
+                if let Some(resume_manifest) = manifest_resume.as_ref() {
+                    let resume_data = &resume_manifest.data;
+                    let current_type = backup_type_name(manifest.data.backup_type);
+                    let prior_label = |label: &Option<PgString>| {
+                        label
+                            .as_ref()
+                            .map(|value| value.log_text())
+                            .unwrap_or_else(|| "<undef>".to_string())
+                    };
+
+                    if resume_manifest.data.backrest_version != manifest.data.backrest_version {
+                        reason = format!(
+                            "new {PROJECT_NAME} version '{}' does not match resumable {PROJECT_NAME} version '{}'",
+                            manifest.data.backrest_version.log_text(),
+                            resume_manifest.data.backrest_version.log_text()
+                        );
+                    } else if resume_manifest.format != manifest.format {
+                        reason = format!(
+                            "new repository format {} does not match resumable repository format {}",
+                            manifest.format, resume_manifest.format
+                        );
+                    } else if resume_data.backup_type != manifest.data.backup_type {
+                        reason = format!(
+                            "new backup type '{current_type}' does not match resumable backup type '{}'",
+                            backup_type_name(resume_data.backup_type)
+                        );
+                    } else if resume_data.backup_label_prior != manifest.data.backup_label_prior {
+                        reason = format!(
+                            "new prior backup label '{}' does not match resumable prior backup label '{}'",
+                            prior_label(&manifest.data.backup_label_prior),
+                            prior_label(&resume_data.backup_label_prior)
+                        );
+                    } else if resume_data.backup_option_compress_type
+                        != compress_to_manifest(compress_type_from_seq(cfg_option_str_id(
+                            ConfigOption::CompressType,
+                        )))
+                    {
+                        reason = format!(
+                            "new compression '{}' does not match resumable compression '{}'",
+                            cfg_option_display(ConfigOption::CompressType),
+                            manifest_compress_name(resume_data.backup_option_compress_type)
+                        );
+                    } else {
+                        usable = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if usable {
+        Ok(manifest_resume)
+    } else {
+        if resume {
+            crate_log::log_warn(
+                "command/backup/resume",
+                "backupResumeFind",
+                &format!("backup '{backup_label}' cannot be resumed: {reason}"),
+            )?;
+        } else {
+            crate_log::log_info(
+                "command/backup/resume",
+                "backupResumeFind",
+                &format!("backup '{backup_label}' cannot be resumed: {reason}"),
+            )?;
+        }
+        storage.remove_dir(&format!("{backup_dir}/{backup_label}"), true)?;
+        Ok(None)
+    }
+}
+
+/// Resume the last backup when possible (`backupResume()`, resume.c.inc:305-348).
+///
+/// On success the manifest takes the resumed backup's label and data cipher, and the repository
+/// tree is cleaned so only files that are still valid remain. Returns whether a backup is being
+/// resumed.
+fn backup_resume(
+    manifest: &mut Manifest,
+    info_backup: &InfoBackup,
+    storage: &PosixStorage,
+    backup_dir: &str,
+    compress_type: CompressType,
+    delta: bool,
+) -> Result<bool> {
+    let Some(manifest_resume) = backup_resume_find(manifest, info_backup, storage, backup_dir)?
+    else {
+        return Ok(false);
+    };
+
+    // Set the backup label to the resumed backup.
+    let resumed_label = manifest_resume
+        .data
+        .backup_label
+        .clone()
+        .expect("a resumable manifest carries a backup label");
+    manifest.backup_label_set(&resumed_label);
+
+    crate_log::log_warn(
+        "command/backup/resume",
+        "backupResume",
+        &format!(
+            "resumable backup {} of same type exists -- invalid files will be removed then the backup will resume",
+            resumed_label.log_text()
+        ),
+    )?;
+
+    // Copy the cipher subpass since it was used to encrypt the resumable files.
+    let cipher = manifest_resume.cipher_spec()?;
+    manifest.cipher_spec_set(Some(&cipher));
+
+    // Clean the resumed backup.
+    let backup_path = format!("{backup_dir}/{}", resumed_label.log_text());
+    backup_resume_clean(
+        storage,
+        manifest,
+        &manifest_resume,
+        compress_type,
+        delta,
+        &backup_path,
+        None,
+    )?;
+
+    Ok(true)
+}
+
 /// Inputs for [`copy_manifest_files`] beyond the manifest it updates.
 struct CopyManifestFiles<'a> {
     storage: &'a PosixStorage,
@@ -1377,6 +1817,12 @@ struct CopyManifestFiles<'a> {
     compress_level: i32,
     buffer_size: usize,
     cipher: &'a CipherSpec,
+    /// The key the periodic `backup.manifest.copy` is saved with (`cipherSpecManifest`,
+    /// `process.c.inc:936`). Distinct from `cipher`, which encrypts the data files.
+    manifest_cipher: &'a CipherSpec,
+    /// `--manifest-save-threshold`; the periodic save fires every `max(sizeTotal/100, this)` bytes
+    /// (`process.c.inc:909-916`).
+    manifest_save_threshold: u64,
     block_incr: bool,
     block_incr_size_super: u64,
     /// `jobData.bundle` — is bundling enabled (`process.c.inc:825`)?
@@ -1408,6 +1854,8 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         compress_level,
         buffer_size,
         cipher,
+        manifest_cipher,
+        manifest_save_threshold,
         block_incr,
         block_incr_size_super,
         bundle,
@@ -1438,6 +1886,19 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
 
         let source = manifest_source_path(pg_storage.base_path(), &file.name);
         if !Path::new(&source).is_file() {
+            // A resumed file that the database removed must also be removed from the repository;
+            // `backupJobResult()` then drops it from the manifest (`file.c.inc:257-261`).
+            if file.resume {
+                let ext = if file.block_incr_size > 0 {
+                    BACKUP_BLOCK_INCR_EXT
+                } else {
+                    compress_ext(compress)
+                };
+                storage.remove_file(
+                    &format!("{backup_path}/{}{ext}", file.name.log_text()),
+                    false,
+                )?;
+            }
             missing.push(file.name.log_text());
             continue;
         }
@@ -1447,7 +1908,11 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         // of storing a duplicate. Delta is enabled only for timestamp anomalies or a timeline
         // change, so the extra pass is exceptional. The copy below deliberately does not use this
         // digest: if the file changes between the two reads, the bytes actually stored win.
-        if file.delta && file.checksum_sha1.is_some() {
+        //
+        // A resumed file is never skipped here even when the digest matches: the repository copy
+        // must still be validated against the checksum the resumed manifest recorded, which is the
+        // whole point of the resume.
+        if !file.resume && file.delta && file.checksum_sha1.is_some() {
             let (digest, size) = hash_file(&source, buffer_size)?;
             if file.size == size
                 && file
@@ -1462,9 +1927,11 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         // A file is bundled when bundling is enabled, the file is not block incremental and its
         // original size fits the bundle limit (`process.c.inc:400-410`). Block incremental files
         // are written on their own in this round; the combined block-incremental + bundle write
-        // path is a separate round.
+        // path is a separate round. A resumed file is always copied on its own path: it was stored
+        // as a standalone file by the interrupted run that left it behind.
         let block_incr_file = block_incr && file.block_incr_size > 0;
-        let bundled = bundle && !block_incr_file && file.size_original <= bundle_limit;
+        let bundled =
+            !file.resume && bundle && !block_incr_file && file.size_original <= bundle_limit;
 
         size_total += file.size_original;
         jobs.push(CopyJob {
@@ -1478,6 +1945,8 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             prior_bundle_offset: file.bundle_offset,
             block_incr: block_incr_file,
             bundled,
+            resume: file.resume,
+            delta: file.delta,
         });
     }
 
@@ -1506,7 +1975,6 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         cipher,
         block_incr,
         block_incr_size_super,
-        bundle,
         page_size,
         segment_page_total,
         page_header_check,
@@ -1515,6 +1983,14 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
 
     let mut bundle_id = 1u64;
     let mut size_progress = 0u64;
+
+    // Save the manifest every 1% of the backup size or `manifest-save-threshold`, whichever is
+    // greater (`process.c.inc:909-916,934-939`). This is what makes a resume useful: a run killed
+    // during processing leaves a `backup.manifest.copy` that already carries the checksums of the
+    // files copied so far, so they can be reused.
+    let manifest_save_size = (size_total / 100).max(manifest_save_threshold);
+    let mut manifest_save_last = 0u64;
+
     for queue in queues.iter_mut() {
         // The queue comparator orders the files and groups the bundled ones into bundles
         // (`backupProcessQueueComparator` + `backupJobCallback`, process.c.inc:378-575).
@@ -1540,6 +2016,11 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
                     size_total,
                     &mut size_progress,
                 )?;
+            }
+
+            if size_progress - manifest_save_last >= manifest_save_size {
+                save_manifest_copy(storage, manifest, backup_path, manifest_cipher)?;
+                manifest_save_last = size_progress;
             }
         }
     }
@@ -1580,6 +2061,12 @@ struct CopyJob {
     prior_bundle_offset: u64,
     block_incr: bool,
     bundled: bool,
+    /// Is this file being reused from a resumable backup (`ManifestFile.resume`)?
+    resume: bool,
+    /// Was delta in effect for this file (`ManifestFile.delta`)? A delta resume re-reads the
+    /// source and requires it to match the recorded checksum before the repository copy is
+    /// trusted.
+    delta: bool,
 }
 
 /// Parameters shared by the standalone and bundled copies.
@@ -1594,7 +2081,6 @@ struct FileCopyCtx<'a> {
     cipher: &'a CipherSpec,
     block_incr: bool,
     block_incr_size_super: u64,
-    bundle: bool,
     page_size: PgPageSize,
     segment_page_total: u32,
     page_header_check: bool,
@@ -1717,9 +2203,9 @@ fn plan_queue(queue: &[CopyJob], bundle_size: u64) -> Vec<Vec<CopyJob>> {
 
 /// Emit `backupJobResult`'s per-file detail line (`process.c.inc:60-72`) when bundling is on. The
 /// bundle id and offset are the part this round adds; the rest of the line matches upstream's
-/// `backup file <path> (bundle <id>/<offset>, <size>, <pct>%) checksum <sha1>`.
+/// `backup file <path> (bundle <id>/<offset>, <size>, <pct>) checksum <sha1>`, where the
+/// percentage already carries its `%` (`strNewPct()`, string.c:184-194).
 fn log_file_copied(
-    context: &FileCopyCtx<'_>,
     source: &str,
     bundle: Option<(u64, u64)>,
     copy_size: u64,
@@ -1727,10 +2213,6 @@ fn log_file_copied(
     size_progress: u64,
     size_total: u64,
 ) -> Result<()> {
-    if !context.bundle {
-        return Ok(());
-    }
-
     let bundle_part = match bundle {
         Some((id, offset)) => format!("bundle {id}/{offset}, "),
         None => String::new(),
@@ -1744,7 +2226,39 @@ fn log_file_copied(
         "command/backup/file",
         "backupFile",
         &format!(
-            "backup file {source} ({bundle_part}{}, {pct}%) checksum {}",
+            "backup file {source} ({bundle_part}{}, {pct}) checksum {}",
+            crate::archive::size_format(copy_size),
+            crate_types::encode_hex(copy_checksum).log_text()
+        ),
+    )
+}
+
+/// Emit `backupJobResult`'s resume detail line (`process.c.inc:174-178`): a file whose repository
+/// copy matched the checksum the resumed manifest recorded is reused, not copied. The percentage
+/// already carries its `%` (`strNewPct()`, string.c:184-194).
+fn log_checksum_resumed(
+    source: &str,
+    size_original: u64,
+    copy_size: u64,
+    copy_checksum: &[u8],
+    size_progress: u64,
+    size_total: u64,
+) -> Result<()> {
+    let mut buffer = [0u8; 32];
+    let used = crate_types::cvt_pct_to_z(size_progress, size_total.max(1), &mut buffer, 32);
+    let pct = String::from_utf8_lossy(&buffer[..used]);
+
+    let size_part = if copy_size != size_original {
+        format!("{}->", crate::archive::size_format(size_original))
+    } else {
+        String::new()
+    };
+
+    crate_log::log_detail(
+        "command/backup/file",
+        "backupFile",
+        &format!(
+            "checksum resumed file {source} ({size_part}{}, {pct}) checksum {}",
             crate::archive::size_format(copy_size),
             crate_types::encode_hex(copy_checksum).log_text()
         ),
@@ -1763,6 +2277,77 @@ fn copy_standalone_file(
 ) -> Result<()> {
     let file = manifest.file(job.idx as u32).clone();
     let source = manifest_source_path(context.pg_base, &file.name);
+
+    // A resumed file is not copied when the repository copy still matches the checksum the resumed
+    // manifest recorded. That checksum is trusted because `backupResumeClean()` has established the
+    // source file is unchanged (same size, and same timestamp unless delta). A mismatch means the
+    // repository copy is corrupt: warn and recopy (`file.c.inc:243-288`).
+    if job.resume {
+        let repo_relative = if file.block_incr_size > 0 {
+            format!(
+                "{}/{}{}",
+                context.backup_path,
+                file.name.log_text(),
+                BACKUP_BLOCK_INCR_EXT
+            )
+        } else {
+            format!(
+                "{}/{}{}",
+                context.backup_path,
+                file.name.log_text(),
+                compress_ext(context.compress)
+            )
+        };
+
+        // With delta the source must be re-read and match the recorded checksum before the
+        // repository copy can be trusted; without delta the manifest build already proved it.
+        let pg_match = if job.delta {
+            let (digest, size) = hash_file(&source, context.buffer_size)?;
+            file.size == size && file.checksum_sha1.as_deref() == Some(digest.as_slice())
+        } else {
+            true
+        };
+
+        if pg_match {
+            let repo_abs = storage_abs(context.storage, &repo_relative);
+            let (repo_digest, repo_size) = hash_file(&repo_abs, context.buffer_size)?;
+            let expected = file
+                .checksum_repo_sha1
+                .clone()
+                .or_else(|| file.checksum_sha1.clone());
+            if file.size_repo == repo_size && expected.as_deref() == Some(repo_digest.as_slice()) {
+                // The manifest already carries the recorded checksum and sizes; there is nothing to
+                // update, only the reuse to log.
+                *size_progress += file.size_original;
+                let raw_checksum = file
+                    .checksum_sha1
+                    .clone()
+                    .expect("a resumable file has a checksum");
+                log_checksum_resumed(
+                    &source,
+                    file.size_original,
+                    file.size,
+                    &raw_checksum,
+                    *size_progress,
+                    size_total,
+                )?;
+                return Ok(());
+            }
+
+            crate_log::log_warn(
+                "command/backup/process",
+                "backupJobResult",
+                &format!(
+                    "resumed backup file {} did not have expected checksum {}. The file was recopied and backup will continue \
+                     but this may be an issue unless the resumed backup path in the repository is known to be corrupted.\n\
+                     NOTE: this does not indicate a problem with the PostgreSQL page checksums.",
+                    file.name.log_text(),
+                    crate_types::encode_hex(&file.checksum_sha1.clone().unwrap_or_default())
+                        .log_text()
+                ),
+            )?;
+        }
+    }
 
     // A block-incremental file is copied through the block-incremental filter into a `.pgbi` file:
     // the super block list followed by the block map. The map of the prior backup, when the file
@@ -1846,7 +2431,6 @@ fn copy_standalone_file(
             .expect("a copied file has a checksum");
         *size_progress += file.size_original;
         log_file_copied(
-            context,
             &source,
             None,
             copied.raw_size,
@@ -1908,7 +2492,6 @@ fn copy_standalone_file(
 
     *size_progress += file.size_original;
     log_file_copied(
-        context,
         &source,
         None,
         copied.raw_size,
@@ -1990,7 +2573,6 @@ fn copy_bundle(
 
         *size_progress += file.size_original;
         log_file_copied(
-            context,
             &source,
             Some((bundle_id, offset)),
             copied.raw_size,
@@ -2874,6 +3456,8 @@ mod tests {
             prior_bundle_offset: 0,
             block_incr: false,
             bundled: size <= limit,
+            resume: false,
+            delta: false,
         }
     }
 
@@ -3053,6 +3637,8 @@ mod tests {
                 compress_level: 0,
                 buffer_size: 8192,
                 cipher: &CipherSpec::none(),
+                manifest_cipher: &CipherSpec::none(),
+                manifest_save_threshold: u64::MAX,
                 block_incr: false,
                 block_incr_size_super: 0,
                 bundle: false,
@@ -3173,6 +3759,8 @@ mod tests {
                 compress_level: 0,
                 buffer_size: 8192,
                 cipher: &CipherSpec::none(),
+                manifest_cipher: &CipherSpec::none(),
+                manifest_save_threshold: u64::MAX,
                 block_incr: false,
                 block_incr_size_super: 0,
                 bundle: false,
@@ -3249,6 +3837,8 @@ mod tests {
                 compress_level: 0,
                 buffer_size: 8192,
                 cipher: &CipherSpec::none(),
+                manifest_cipher: &CipherSpec::none(),
+                manifest_save_threshold: u64::MAX,
                 block_incr: false,
                 block_incr_size_super: 0,
                 bundle: false,
@@ -3355,6 +3945,142 @@ mod tests {
             std::fs::read_link(&link).unwrap().to_string_lossy(),
             "../../pg_tblspc/32768",
             "tablespace symlink destination"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `backupResumeClean()` (resume.c.inc:6-170): a file is reused only when the resumed manifest
+    /// recorded a checksum and the new manifest agrees on size/timestamp; every other repository
+    /// entry is removed. This is the decision that makes a resume safe, so it is tested directly.
+    #[test]
+    fn backup_resume_clean_reuses_matching_files_and_removes_the_rest() {
+        use crate_crypto::hash::{HASH_TYPE_SHA1, hash_one};
+        use crate_info::manifest::manifest_new_build;
+
+        let root = temp_root("resume-clean");
+        let pg = root.join("pg");
+        let repo = root.join("repo");
+        let backup_path = "backup/test/20240101-000000F";
+        std::fs::create_dir_all(pg.join("base/1")).expect("pg dirs");
+        std::fs::create_dir_all(repo.join(backup_path).join("pg_data/base/1")).expect("repo dirs");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("pg version");
+        std::fs::write(pg.join("base/1/1234"), b"relation-bytes").expect("relation");
+        // Repository files: the reusable one, one whose resume manifest has no checksum, one the
+        // new manifest does not know, and a link.
+        std::fs::write(repo.join(backup_path).join("pg_data/PG_VERSION"), b"16\n")
+            .expect("repo version");
+        std::fs::write(
+            repo.join(backup_path).join("pg_data/base/1/1234"),
+            b"relation-bytes",
+        )
+        .expect("repo relation");
+        std::fs::write(repo.join(backup_path).join("pg_data/bogus"), b"x").expect("bogus");
+        std::os::unix::fs::symlink("PG_VERSION", repo.join(backup_path).join("pg_data/link"))
+            .expect("link");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        // The resumed manifest is the same shape but records the PG_VERSION checksum and repo size.
+        let mut manifest_resume = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        let version_idx = (0..manifest_resume.file_total())
+            .find(|idx| manifest_resume.file(*idx as u32).name.bytes() == b"pg_data/PG_VERSION")
+            .expect("PG_VERSION in the manifest");
+        let version_checksum = hash_one(HASH_TYPE_SHA1, b"16\n").expect("sha1");
+        {
+            let mut file = manifest_resume.file(version_idx as u32).clone();
+            file.checksum_sha1 = Some(version_checksum.clone());
+            file.size_repo = 3;
+            manifest_resume.file_update(&file);
+        }
+        // A manifest built by this port records a checksum for every file, so the "no checksum in
+        // the resumed manifest" case is modelled by clearing the one the partial backup would not
+        // have written yet.
+        let relation_idx = (0..manifest_resume.file_total())
+            .find(|idx| manifest_resume.file(*idx as u32).name.bytes() == b"pg_data/base/1/1234")
+            .expect("relation in the manifest");
+        {
+            let mut file = manifest_resume.file(relation_idx as u32).clone();
+            file.checksum_sha1 = None;
+            manifest_resume.file_update(&file);
+        }
+
+        backup_resume_clean(
+            &repo_storage,
+            &mut manifest,
+            &manifest_resume,
+            CompressType::None,
+            false,
+            backup_path,
+            None,
+        )
+        .expect("resume clean");
+
+        let version = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/PG_VERSION"))
+            .expect("version stays");
+        assert!(version.resume, "a matching file must be marked resumable");
+        assert_eq!(version.checksum_sha1, Some(version_checksum));
+        assert!(repo.join(backup_path).join("pg_data/PG_VERSION").exists());
+
+        assert!(
+            !repo.join(backup_path).join("pg_data/base/1/1234").exists(),
+            "a file with no checksum in the resumed manifest must be removed"
+        );
+        assert!(
+            !repo.join(backup_path).join("pg_data/bogus").exists(),
+            "a file missing from the manifest must be removed"
+        );
+        assert!(
+            !repo
+                .join(backup_path)
+                .join("pg_data/link")
+                .symlink_metadata()
+                .is_ok(),
+            "a link must always be removed"
+        );
+        assert!(
+            manifest.file_exists(&PgString::from_bytes(b"pg_data/base/1/1234")),
+            "a repository file removed by the clean stays in the manifest until the copy drops \
+             missing sources"
         );
 
         let _ = std::fs::remove_dir_all(&root);
