@@ -565,6 +565,7 @@ fn restore_select(
         map,
         select: &select,
         force,
+        sync_file_system: false,
     })
 }
 

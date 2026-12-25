@@ -75,7 +75,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate_config::config::{
     ConfigSource, cfg_option_bool, cfg_option_display, cfg_option_group_idx_default,
     cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null,
-    cfg_option_idx_test, cfg_option_source, cfg_option_str, cfg_option_str_null, cfg_option_test,
+    cfg_option_idx_test, cfg_option_source, cfg_option_str, cfg_option_str_id, cfg_option_str_null,
+    cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
@@ -108,6 +109,7 @@ use crate_types::string_list::StringList;
 use crate::block_checksum::block_checksum_new;
 use crate::block_delta::{block_delta_new, block_delta_next};
 use crate::block_map::block_map_new_read;
+use crate::restore_sync::{OsRestoreSyncSyscalls, RestoreSync};
 
 const INFO_BACKUP: &str = "backup.info";
 const BACKUP_MANIFEST: &str = "backup.manifest";
@@ -120,6 +122,20 @@ const PG_VERSION: &str = "PG_VERSION";
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 const BLOCK_INCR_EXT: &str = ".pgbi";
 const BUNDLE_DIR: &str = "bundle";
+
+/// `restore-sync-method=syncfs` as its allow-list position. The port stores a `string-id` option as
+/// its position in the allow list (`config.yaml`: `[fsync, syncfs]`), so `fsync` is 0 and `syncfs`
+/// is 1, matching `CFGOPTVAL_RESTORE_SYNC_METHOD_SYNCFS`.
+const RESTORE_SYNC_METHOD_SYNCFS: u64 = 1;
+
+/// Whether the configured `restore-sync-method` selects the filesystem barrier.
+///
+/// `restore.c:101`: `jobData.syncFileSystem = cfgOptionStrId(cfgOptRestoreSyncMethod) ==
+/// CFGOPTVAL_RESTORE_SYNC_METHOD_SYNCFS`. The default is `fsync`, which does not run the barrier.
+#[must_use]
+pub fn restore_sync_method_is_syncfs() -> bool {
+    cfg_option_str_id(ConfigOption::RestoreSyncMethod) == RESTORE_SYNC_METHOD_SYNCFS
+}
 
 /// The per-file delta switches taken from the restore job parameters.
 ///
@@ -984,6 +1000,7 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
         map: &ManifestMap::from_config(),
         select: &RestoreSelect::from_config(),
         force: cfg_option_bool(ConfigOption::Force),
+        sync_file_system: restore_sync_method_is_syncfs(),
     })?;
 
     // Write recovery configuration (postgresql.auto.conf / recovery.signal / standby.signal)
@@ -1093,6 +1110,8 @@ pub struct RestoreOptions<'a> {
     pub select: &'a RestoreSelect,
     /// `--force`, which enables the cleanup of destination entries absent from the manifest.
     pub force: bool,
+    /// `--restore-sync-method=syncfs`: run the filesystem barrier instead of per-file syncs.
+    pub sync_file_system: bool,
 }
 
 /// Restore one explicit backup set with explicit delta and tablespace/link mappings.
@@ -1122,6 +1141,7 @@ pub fn restore_from_repo_with_delta_and_map(
         map,
         select: &RestoreSelect::none(),
         force: false,
+        sync_file_system: false,
     })
 }
 
@@ -1145,6 +1165,7 @@ pub fn restore_from_repo_with_options(options: &RestoreOptions<'_>) -> Result<()
         map,
         select,
         force,
+        sync_file_system,
     } = *options;
 
     // Path validation can disable delta/force when `pg_path` does not look like a data directory.
@@ -1192,6 +1213,19 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
     let compress = compress_type(manifest.data.backup_option_compress_type);
 
     create_manifest_paths(manifest, pg_path)?;
+
+    // Retain a descriptor for each filesystem that will receive restored data before any file is
+    // written (`restoreSyncNew()`, restore.c:177). The barrier is only built for the `syncfs`
+    // method; the default `fsync` syncs each file as it is written.
+    let sync = if sync_file_system {
+        Some(RestoreSync::new(
+            manifest,
+            pg_path,
+            Box::new(OsRestoreSyncSyscalls),
+        )?)
+    } else {
+        None
+    };
 
     // Save a restart copy without the file passphrase so a delta restore can rebuild the file list
     // even if `PG_VERSION` is missing; it is removed once the restore completes (restore.c:185,235).
@@ -1264,6 +1298,14 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
             "cmdRestore",
             "backup does not contain 'global/pg_control' -- cluster will not start",
         );
+    }
+
+    // Sync each filesystem that received data once (`restoreFileSystemSync()`, restore.c:266).
+    // The value is moved into the block so the retained descriptors are closed immediately after
+    // the sync, the point upstream frees them (`objFree(sync)`), and are also closed when the sync
+    // fails.
+    if let Some(sync) = sync {
+        sync.file_system_sync()?;
     }
 
     let _ = log_info(

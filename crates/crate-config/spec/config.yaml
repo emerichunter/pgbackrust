@@ -1,8 +1,9 @@
 ####################################################################################################################################
 # PgBackRust vendored copy of upstream pgBackRest build/config.yaml
 #
-# Upstream commit: 8a4119022064
-#   (Add per-repository GCS KMS key option.)
+# Upstream commit: 1d7f3846367e
+#   (restore-sync-method added by 1654bf406 "Add syncfs restore synchronization
+#    method"; the declaration is otherwise unchanged since 8a4119022064.)
 #
 # This file is the unmodified upstream declaration, reproduced under the
 # MIT License (pgBackRest is MIT-licensed). It is data, not code.
@@ -1321,6 +1322,18 @@ option:
     section: global
     type: hash
     required: false
+    command:
+      restore: {}
+    command-role:
+      main: {}
+
+  restore-sync-method:
+    section: global
+    type: string-id
+    default: fsync
+    allow-list:
+      - fsync
+      - syncfs: HAVE_SYNCFS
     command:
       restore: {}
     command-role:

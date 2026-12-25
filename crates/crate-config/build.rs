@@ -2,7 +2,7 @@
 //!
 //! Reads the upstream pgBackRest `build/config.yaml` and generates:
 //! - `ConfigCommand` enum (all 23 command variants)
-//! - `ConfigOption` enum (all 208 option variants)
+//! - `ConfigOption` enum (all 209 option variants)
 //! - A const array of `OptionMeta` carrying type, default, min/max per option
 //! - A sorted static name table behind `OPTION_MAP` for option-name lookup
 //!

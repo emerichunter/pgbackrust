@@ -3,7 +3,7 @@
 //!
 //! The test parses `/root/pgbackrest/src/config/config.auto.h` to extract
 //! option names (`CFGOPT_*` defines) and command names (`CFGCMD_*` defines),
-//! then cross-checks every entry in the generated tables. All 208 options and
+//! then cross-checks every entry in the generated tables. All 209 options and
 //! 23 commands are verified — not a sample. If the header cannot be parsed
 //! the test panics rather than skipping.
 
@@ -272,7 +272,7 @@ fn clean_default(raw: &str) -> String {
 
 #[test]
 fn test_option_count() {
-    assert_eq!(OPTIONS.len(), 208, "expected 208 options");
+    assert_eq!(OPTIONS.len(), 209, "expected 209 options");
     assert_eq!(COMMANDS.len(), 23, "expected 23 commands");
 }
 

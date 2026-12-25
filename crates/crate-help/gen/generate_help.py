@@ -25,7 +25,7 @@ Regenerate with:
     python3 crates/crate-help/gen/generate_help.py
 
 The vendored `reference.xml` is pinned to the same upstream commit as the config
-snapshot (`8a4119022064`, "Add per-repository GCS KMS key option") so the two never
+snapshot (`1d7f3846367e`, the tip that added `restore-sync-method`) so the two never
 disagree about which options exist.
 """
 

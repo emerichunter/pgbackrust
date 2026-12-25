@@ -1,10 +1,11 @@
 //! Byte-for-byte differential for the `help` command against the reference pgBackRest binary.
 //!
-//! The reference binary for this round is the one built from the same upstream commit as the
-//! ported configuration snapshot (`8a4119022064`, "Add per-repository GCS KMS key option"): the
-//! option set, the default values and the help text all come from that declaration, so the oracle
-//! must be at that commit or the comparison measures drift rather than rendering. When the binary
-//! is absent the fixture comparison still runs.
+//! The reference binary for this round is built from the same upstream commit as the ported
+//! configuration and help snapshots (`1d7f3846367e`, which added `restore-sync-method`): the option
+//! set, the default values and the help text all come from that declaration, so the oracle must be
+//! at that commit or the comparison measures drift rather than rendering. The older
+//! `pgbackrest-oracle-8a411902` predates the option, so `help restore` cannot be compared against
+//! it. When the binary is absent the fixture comparison still runs.
 //!
 //! Both binaries are run with `argv[0]` set to `./pgbackrest`, because the `--cmd` default is the
 //! executable path — the same relative path is what makes that field comparable without
@@ -14,14 +15,15 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-const PINNED_ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle-8a411902";
+/// The tip oracle, built from the same upstream commit as the ported snapshots.
+const TIP_ORACLE: &str = "/root/.hermes/cache/scratch/pgbackrest-tip/bld/src/pgbackrest";
 
 fn pgbackrust() -> &'static str {
     env!("CARGO_BIN_EXE_pgbackrust")
 }
 
 fn oracle() -> Option<&'static str> {
-    Path::new(PINNED_ORACLE).exists().then_some(PINNED_ORACLE)
+    Path::new(TIP_ORACLE).exists().then_some(TIP_ORACLE)
 }
 
 /// Run `bin` with `argv[0] = ./pgbackrest` and capture its streams.
@@ -52,7 +54,7 @@ fn fixture(name: &str) -> String {
 #[test]
 fn help_matches_oracle_byte_for_byte() {
     let Some(oracle) = oracle() else {
-        eprintln!("skipping live differential: oracle missing at {PINNED_ORACLE}");
+        eprintln!("skipping live differential: oracle missing at {TIP_ORACLE}");
         return;
     };
 
@@ -102,7 +104,7 @@ fn help_matches_oracle_byte_for_byte() {
 #[test]
 fn help_errors_match_oracle() {
     let Some(oracle) = oracle() else {
-        eprintln!("skipping error differential: oracle missing at {PINNED_ORACLE}");
+        eprintln!("skipping error differential: oracle missing at {TIP_ORACLE}");
         return;
     };
 

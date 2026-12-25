@@ -110,6 +110,7 @@ fn oracle_and_pgbackrust_select_the_same_database() {
         map: &ManifestMap::none(),
         select: &select,
         force: false,
+        sync_file_system: false,
     })
     .expect("pgbackrust restore");
 

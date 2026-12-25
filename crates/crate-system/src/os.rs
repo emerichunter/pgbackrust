@@ -45,6 +45,12 @@ unsafe extern "C" {
     /// `flock(2)` — apply or remove an advisory lock on an open descriptor.
     #[link_name = "flock"]
     fn c_flock(fd: i32, operation: i32) -> i32;
+    /// `close(2)` — close a descriptor. The return value is ignored by the callers here.
+    #[link_name = "close"]
+    fn c_close(fd: i32) -> i32;
+    /// `syncfs(2)` — flush a filesystem by any descriptor on it (Linux).
+    #[link_name = "syncfs"]
+    fn c_syncfs(fd: i32) -> i32;
 }
 
 /// `SIGHUP` (`signal.h`).
@@ -221,6 +227,90 @@ pub fn flock_exclusive_nonblock(fd: RawFd) -> Result<(), std::io::Error> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Restore filesystem barrier (`sync.c.inc`) — `open(2)`, `fstat(2)`, `syncfs(2)`, `close(2)`
+// ---------------------------------------------------------------------------
+//
+// `restoreSyncPathAdd()` opens the destination directory read-only with `O_CLOEXEC | O_DIRECTORY`,
+// takes the device from `fstat()` of that same descriptor, and `restoreFileSystemSync()` calls
+// `syncfs(2)` on it. `std::fs::OpenOptions` can request the `O_DIRECTORY` flag and its `Metadata`
+// is the `fstat(2)` result, so open/fstat need no new dependency; `syncfs(2)` and `close(2)` are
+// declared against the C runtime the binary already links, as `flock` above. The descriptors are
+// plain integers here because the restore module retains them until it has deduplicated by device;
+// ownership is explicit in that module.
+
+/// `O_DIRECTORY` (`fcntl.h`, Linux): fail unless the path is a directory.
+const O_DIRECTORY: i32 = 0o200000;
+
+/// Open a directory read-only with `O_CLOEXEC | O_DIRECTORY` (`open(2)`).
+///
+/// This is the `open(strZ(path), O_RDONLY | O_CLOEXEC | O_DIRECTORY, 0)` of `restoreSyncPathAdd()`.
+/// `std::fs::OpenOptions` opens `O_RDONLY | O_CLOEXEC` (Rust sets `O_CLOEXEC` on every open) and
+/// `custom_flags` adds `O_DIRECTORY`. The returned descriptor is owned by the caller and must be
+/// released with [`close_fd`].
+///
+/// # Errors
+/// The raw `open(2)` error (`ENOENT`, `ENOTDIR`, `EMFILE`, ...).
+pub fn open_dir_cloexec(path: &str) -> Result<RawFd, std::io::Error> {
+    use std::os::fd::IntoRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY)
+        .open(path)?;
+
+    Ok(file.into_raw_fd())
+}
+
+/// `fstat(2)` a descriptor and return its device (`st_dev`).
+///
+/// This is the `fstat(fd, &info)` of `restoreSyncPathAdd()`: `File::metadata()` is the `fstat(2)`
+/// of the descriptor, and `MetadataExt::dev()` is its `st_dev`. The device must come from the open
+/// descriptor rather than a separate `stat(2)` of the path: that is the time-of-check/time-of-use
+/// race upstream closed in `69da77df493f`.
+///
+/// # Errors
+/// The raw `fstat(2)` error (`EBADF`, `EIO`, ...).
+pub fn fstat_device(fd: RawFd) -> Result<u64, std::io::Error> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // SAFETY: `fd` is a live descriptor the caller opened and has not closed. `ManuallyDrop` keeps
+    // the temporary `File` from closing it on drop, so ownership stays with the caller.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+
+    Ok(file.metadata()?.dev())
+}
+
+/// `syncfs(2)` — flush a filesystem by any descriptor on it.
+///
+/// This is the `syncfs(fd)` of `restoreFileSystemSync()`. `syncfs` is Linux-specific; upstream
+/// gates the whole barrier on `HAVE_SYNCFS` and rejects `--restore-sync-method=syncfs` when it is
+/// absent, so a platform without the symbol fails at the config layer rather than here.
+///
+/// # Errors
+/// The raw `syncfs(2)` error (`EBADF`, `EIO`, `ENOSPC`, ...).
+pub fn syncfs(fd: RawFd) -> Result<(), std::io::Error> {
+    // SAFETY: `syncfs(2)` takes a live descriptor and plain integers; it has no memory
+    // preconditions. The caller keeps ownership of `fd` and closes it itself.
+    let result = unsafe { c_syncfs(fd) };
+
+    if result != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `close(2)`, with the return value ignored (upstream `(void)close(fd)`).
+pub fn close_fd(fd: RawFd) {
+    // SAFETY: `close(2)` takes a live descriptor and has no memory preconditions. The caller passes
+    // a descriptor it owns and will not use again; the result is intentionally discarded, matching
+    // the `(void)close()` in `restoreSyncFreeResource()`.
+    let _ = unsafe { c_close(fd) };
+}
+
 /// Milliseconds in one second, for the `timeval`/`timespec` split.
 const MSEC_PER_SEC: u64 = 1000;
 /// Nanoseconds in one millisecond.
@@ -367,5 +457,42 @@ mod tests {
             Ok(Some(pid)) => panic!("reaped unexpected child {pid}"),
             Err(error) => assert_eq!(error.raw_os_error(), Some(10), "ECHILD"),
         }
+    }
+
+    /// The restore barrier syscalls round-trip on a real directory: open with `O_DIRECTORY`,
+    /// `fstat` the descriptor to the same device `std` reports, `syncfs` it, and close it.
+    #[test]
+    fn open_fstat_syncfs_close_round_trip() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use super::{close_fd, fstat_device, open_dir_cloexec, syncfs};
+
+        let dir = std::env::temp_dir();
+        let expected = std::fs::metadata(&dir).expect("stat temp dir").dev();
+
+        let fd = open_dir_cloexec(dir.to_str().expect("temp dir is utf-8")).expect("open temp dir");
+        assert_eq!(
+            fstat_device(fd).expect("fstat"),
+            expected,
+            "device from the descriptor"
+        );
+        syncfs(fd).expect("syncfs the temp filesystem");
+        close_fd(fd);
+    }
+
+    /// `open_dir_cloexec` asks for `O_DIRECTORY`, so a regular file is rejected with `ENOTDIR`
+    /// rather than being opened as a directory.
+    #[test]
+    fn open_dir_cloexec_rejects_a_file() {
+        use super::open_dir_cloexec;
+
+        let path = std::env::temp_dir().join(format!("pgbr-os-notdir-{}", std::process::id()));
+        std::fs::write(&path, b"x").expect("write temp file");
+
+        let error =
+            open_dir_cloexec(path.to_str().expect("utf-8")).expect_err("a file is not a dir");
+        assert_eq!(error.raw_os_error(), Some(20), "ENOTDIR");
+
+        std::fs::remove_file(&path).expect("remove temp file");
     }
 }
