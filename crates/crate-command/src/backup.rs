@@ -48,7 +48,8 @@ use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_postgres::page::PgPageSize;
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
-    MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, write_options_default,
+    MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageFeature, StorageLinkType,
+    storage_link_create, storage_path_exists, write_options_default,
 };
 use crate_types::String as PgString;
 use crate_types::buffer::Buffer;
@@ -71,6 +72,9 @@ const BACKUP_MANIFEST_EXT: &str = "manifest";
 const INFO_BACKUP: &str = "backup.info";
 const INFO_ARCHIVE: &str = "archive.info";
 const COMPRESS_EXT_GZ: &str = ".gz";
+
+/// `MANIFEST_TARGET_PGDATA` — the pg_data target prefix (`info/manifest/manifest.h`).
+const MANIFEST_TARGET_PGDATA: &str = "pg_data";
 
 /// `BACKUP_BLOCK_INCR_EXT` — the repository extension of a block-incremental file
 /// (`command/backup/common.h`).
@@ -119,6 +123,10 @@ pub fn cmd_backup() -> Result<()> {
     } else {
         None
     };
+
+    // Bundling is out of scope for this round, but the option still gates the path-create branch
+    // exactly as upstream's `jobData.bundle` does (`process.c.inc:853`).
+    let bundle = cfg_option_bool(ConfigOption::RepoBundle);
 
     // Repository cipher, `cfgCipherSpecMainIdx()`. Its digest is unset because the format of the
     // file it opens decides the digest; the info files it encrypts supply their own. An unset
@@ -193,8 +201,14 @@ HINT: is this the correct stanza?",
         apply_prior_options(prior, &mut compress, &mut compress_level);
     }
 
-    let storage = PosixStorage::new(&repo_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true);
+    let storage = crate_storage::helper::storage_repo_idx(repo_idx, true)?;
     let pg_storage = PosixStorage::new(&pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+
+    // `backupProcess()`'s `hardLink` (process.c.inc:811): the flag is the option AND the repository
+    // the backup writes to actually reporting the hard-link feature. A cloud repository, or a cifs
+    // filesystem, that reports it off falls back to the reference behaviour.
+    let hard_link = cfg_option_bool(ConfigOption::RepoHardlink)
+        && storage.storage_feature(StorageFeature::HardLink);
 
     let timestamp_start = unix_now();
     let prior_label = prior
@@ -363,8 +377,13 @@ HINT: this may be a symptom of repository corruption!",
     // key, else none.
     let manifest_key = info_backup_cipher_spec_manifest(&info_backup, &label)?;
 
-    // Create every path in the manifest, as an unbundled full backup does upstream.
-    create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
+    // If this is a full backup or hard-linked and paths are supported then create all paths
+    // explicitly so that empty paths will exist in the repo, and create tablespace symlinks when
+    // symlinks are available (`process.c.inc:851-888`). This makes it possible for the user to
+    // make a copy of the backup path and get a valid cluster.
+    if (backup_type == BackupType::Full && !bundle) || hard_link {
+        create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
+    }
 
     // Super block size: the full-backup default is 1MiB, other backups use 256KiB. The generated
     // option metadata for `repo-block-size-super-full` (which `inherit`s its type) carries no type,
@@ -402,6 +421,30 @@ HINT: this may be a symptom of repository corruption!",
             checksum_page_error: cfg_option_bool(ConfigOption::ChecksumPageError),
         },
     )?;
+
+    // Log references or create hardlinks for all files (`process.c.inc:972-1014`). This runs after
+    // the copy loop so a reference that `--delta` dropped (because the file had to be re-copied) is
+    // no longer present and produces no link.
+    create_backup_links(
+        &manifest,
+        &storage,
+        &format!("{backup_dir}/{label}"),
+        &backup_dir,
+        compress,
+        hard_link,
+    )?;
+
+    // Sync backup paths if required (`process.c.inc:1016-1029`).
+    if storage.storage_feature(StorageFeature::PathSync) {
+        sync_backup_paths(
+            &manifest,
+            &storage,
+            &format!("{backup_dir}/{label}"),
+            backup_type,
+            bundle,
+            hard_link,
+        )?;
+    }
 
     let stop = db.backup_stop()?;
 
@@ -449,7 +492,7 @@ HINT: this may be a symptom of repository corruption!",
         cfg_option_uint64(ConfigOption::BufferSize),
         compress_level as u32,
         compress_level_network as u32,
-        false,
+        cfg_option_bool(ConfigOption::RepoHardlink),
         cfg_option_uint64(ConfigOption::ProcessMax) as u32,
         false,
         None,
@@ -912,28 +955,120 @@ fn create_manifest_paths(
     backup_path: &str,
     manifest: &Manifest,
 ) -> Result<()> {
-    for idx in 0..manifest.path_total() {
-        let path = manifest.path(idx as u32);
-        let repo_path = format!("{backup_path}/{}", path.name.log_text());
-        storage.create_dir(&repo_path, MODE_PATH_DEFAULT, false, false)?;
+    // Create paths when available (`process.c.inc:857-865`).
+    if storage.storage_feature(StorageFeature::Path) {
+        for idx in 0..manifest.path_total() {
+            let path = manifest.path(idx as u32);
+            let repo_path = format!("{backup_path}/{}", path.name.log_text());
+            storage.create_dir(&repo_path, MODE_PATH_DEFAULT, false, false)?;
+        }
     }
 
-    for idx in 0..manifest.target_total() {
-        let target = manifest.target(idx as u32);
-        if target.tablespace_id != 0 {
-            let link = format!("{backup_path}/{}", target.name.log_text());
-            let destination = format!("../../pg_tblspc/{}", target.tablespace_id);
-            if let Some(parent) = Path::new(&link).parent() {
-                let _ = std::fs::create_dir_all(parent);
+    // Create tablespace symlinks when available (`process.c.inc:868-886`). The link lives under
+    // pg_data and points at `../../pg_tblspc/<id>`, so a copied backup directory resolves the
+    // tablespace relative to itself.
+    if storage.storage_feature(StorageFeature::SymLink) {
+        for idx in 0..manifest.target_total() {
+            let target = manifest.target(idx as u32);
+            if target.tablespace_id != 0 {
+                let link = format!(
+                    "{backup_path}/{MANIFEST_TARGET_PGDATA}/{}",
+                    target.name.log_text()
+                );
+                let destination = format!("../../pg_tblspc/{}", target.tablespace_id);
+                storage_link_create(storage, &destination, &link, StorageLinkType::Sym)?;
             }
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&destination, &link).map_err(|error| {
-                Error::throw_sys(
-                    error_type("link-create"),
-                    error.raw_os_error().unwrap_or(0),
-                    format!("unable to create symlink '{link}'"),
-                )
-            })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Log references or create hardlinks for all files (`process.c.inc:972-1014`).
+///
+/// The copy phase deliberately does not copy a file that is unchanged from a referenced backup, so
+/// it carries a `reference` instead. With `hard_link` on, each such file gets a hard link in this
+/// backup's path pointing at the same file in the backup it references, through the storage layer.
+/// When it is off the reference is logged, exactly as before.
+fn create_backup_links(
+    manifest: &Manifest,
+    storage: &PosixStorage,
+    backup_path: &str,
+    backup_dir: &str,
+    compress: CompressType,
+    hard_link: bool,
+) -> Result<()> {
+    let compress_ext = compress_ext(compress);
+
+    for idx in 0..manifest.file_total() {
+        let file = manifest.file(idx as u32);
+        let Some(reference) = file.reference.as_ref() else {
+            continue;
+        };
+
+        if hard_link {
+            crate_log::log_detail(
+                "command/backup/process",
+                "backupProcess",
+                &format!(
+                    "hardlink {} to {}",
+                    file.name.log_text(),
+                    reference.log_text()
+                ),
+            )?;
+
+            let link_name = format!("{backup_path}/{}{}", file.name.log_text(), compress_ext);
+            let link_destination = format!(
+                "{backup_dir}/{}/{}{}",
+                reference.log_text(),
+                file.name.log_text(),
+                compress_ext
+            );
+            storage_link_create(
+                storage,
+                &link_destination,
+                &link_name,
+                StorageLinkType::Hard,
+            )?;
+        } else {
+            crate_log::log_detail(
+                "command/backup/process",
+                "backupProcess",
+                &format!(
+                    "reference {} to {}",
+                    file.name.log_text(),
+                    reference.log_text()
+                ),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Sync backup paths (`process.c.inc:1016-1029`).
+///
+/// A path that exists is always synced. A missing path is synced — and so raises `path-missing` —
+/// when the backup is full without bundling or hard-linked; otherwise it is skipped.
+fn sync_backup_paths(
+    manifest: &Manifest,
+    storage: &PosixStorage,
+    backup_path: &str,
+    backup_type: BackupType,
+    bundle: bool,
+    hard_link: bool,
+) -> Result<()> {
+    for idx in 0..manifest.path_total() {
+        let path = format!(
+            "{backup_path}/{}",
+            manifest.path(idx as u32).name.log_text()
+        );
+
+        if (backup_type == BackupType::Full && !bundle)
+            || hard_link
+            || storage_path_exists(storage, &path)?
+        {
+            storage.sync_dir(&path)?;
         }
     }
 
@@ -2603,6 +2738,92 @@ mod tests {
                 .contains("invalid page checksum found in file"),
             "unexpected message: {}",
             error.message()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `create_manifest_paths` creates every path in the manifest (even empty ones) and a
+    /// tablespace symlink at `pg_data/<target>` pointing at `../../pg_tblspc/<id>`, so a copied
+    /// backup directory is a valid cluster (`process.c.inc:851-888`).
+    #[test]
+    fn create_manifest_paths_creates_empty_paths_and_tablespace_symlinks() {
+        use crate_info::manifest::manifest_new_build;
+
+        let root = temp_root("paths");
+        let pg = root.join("pg1");
+        let tblspc = root.join("pg1-tblspc");
+        let repo = root.join("repo");
+
+        std::fs::create_dir_all(pg.join("base/1")).expect("pg dirs");
+        std::fs::create_dir_all(pg.join("pg_notify")).expect("empty pg dir");
+        std::fs::create_dir_all(pg.join("pg_tblspc")).expect("pg_tblspc");
+        let version_dir = "PG_16_202307071";
+        std::fs::create_dir_all(tblspc.join(version_dir).join("1")).expect("tablespace dirs");
+        std::fs::write(tblspc.join(version_dir).join("1/5"), b"").expect("tablespace file");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("version");
+        std::os::unix::fs::symlink("../../pg1-tblspc/32768", pg.join("pg_tblspc/32768"))
+            .expect("tablespace symlink");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+
+        // The walk must have produced the tablespace target or this test measures nothing.
+        assert!(
+            (0..manifest.target_total())
+                .any(|idx| manifest.target(idx as u32).tablespace_id == 32768),
+            "manifest must carry the tablespace target 32768"
+        );
+
+        create_manifest_paths(&repo_storage, "backup/test/20240101-000000F", &manifest)
+            .expect("create manifest paths");
+
+        let backup = repo.join("backup/test/20240101-000000F");
+        assert!(
+            backup.join("pg_data/pg_notify").is_dir(),
+            "an empty manifest path must still be created"
+        );
+        assert!(
+            backup.join("pg_tblspc/32768").is_dir(),
+            "the tablespace data path must be created"
+        );
+
+        let link = backup.join("pg_data/pg_tblspc/32768");
+        let meta =
+            std::fs::symlink_metadata(&link).expect("tablespace symlink created under pg_data");
+        assert!(
+            meta.file_type().is_symlink(),
+            "pg_data/pg_tblspc/32768 must be a symlink"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap().to_string_lossy(),
+            "../../pg_tblspc/32768",
+            "tablespace symlink destination"
         );
 
         let _ = std::fs::remove_dir_all(&root);
