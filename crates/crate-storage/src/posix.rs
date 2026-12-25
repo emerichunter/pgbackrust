@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::remote::storage::PathExpressionCallback;
-use crate::storage::{FileType, InfoLevel, Storage, StorageInfo, WriteOptions, level_ge};
+use crate::storage::{
+    FileType, InfoLevel, Storage, StorageFeature, StorageInfo, WriteOptions, level_ge,
+    storage_feature_bit,
+};
 use crate::write::{Compression, STORAGE_POSIX_TYPE, StorageWrite, parent_path};
 use crate_error::{Error, error_type};
 
@@ -70,10 +73,11 @@ pub struct PosixStorage {
     write: bool,
     /// Storage type id (`STORAGE_POSIX_TYPE`, or `STORAGE_CIFS_TYPE` for the CIFS driver).
     type_id: u64,
-    /// Whether directory fsyncs are enabled.
+    /// Whether directory fsyncs are enabled (`interface.pathSync != NULL`).
     path_sync: bool,
-    /// Whether the link features are enabled.
-    sym_link: bool,
+    /// Driver feature bitmask (`StorageInterface.feature`); the discriminator values are
+    /// [`crate::storage::StorageFeature`].
+    feature: u64,
     /// Direct I/O mode.
     io_mode: StoragePosixIoMode,
     /// Count of directory fsyncs performed (injectable seam for the sync test).
@@ -104,6 +108,21 @@ impl PosixStorage {
     /// (`storagePosixNewInternal`).
     #[must_use]
     pub fn new_internal(type_id: u64, base_path: &str, param: PosixNewParam) -> Self {
+        // The base interface carries only `Path`; the POSIX type adds the hard link, path sync,
+        // info detail and file-remove-missing features, and the symlink feature when enabled
+        // (`storagePosixNewInternal`, `posix/storage.c:665-676`). CIFS is the same driver with a
+        // different type id and both booleans false, so its feature word is just `Path`.
+        let mut feature = storage_feature_bit(StorageFeature::Path);
+        if type_id == crate::write::STORAGE_POSIX_TYPE {
+            feature |= storage_feature_bit(StorageFeature::HardLink);
+            if param.sym_link {
+                feature |= storage_feature_bit(StorageFeature::SymLink);
+            }
+            feature |= storage_feature_bit(StorageFeature::PathSync);
+            feature |= storage_feature_bit(StorageFeature::InfoDetail);
+            feature |= storage_feature_bit(StorageFeature::FileRemoveMissing);
+        }
+
         Self {
             base_path: base_path.to_string(),
             mode_file: param.mode_file,
@@ -111,7 +130,7 @@ impl PosixStorage {
             write: param.write,
             type_id,
             path_sync: param.path_sync,
-            sym_link: param.sym_link,
+            feature,
             io_mode: param.io_mode,
             sync_dir_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -123,16 +142,17 @@ impl PosixStorage {
         self.type_id
     }
 
-    /// Whether directory fsyncs are enabled (`storageFeaturePathSync`).
+    /// Whether directory fsyncs are enabled (`interface.pathSync != NULL`).
     #[must_use]
     pub fn path_sync(&self) -> bool {
         self.path_sync
     }
 
-    /// Whether the symlink/hardlink features are enabled (`storageFeatureSymLink`/`HardLink`).
+    /// Whether the symlink feature is enabled (`storageFeatureSymLink`). Hard links are a separate
+    /// feature; see [`crate::storage::Storage::storage_feature`].
     #[must_use]
     pub fn sym_link(&self) -> bool {
-        self.sym_link
+        self.storage_feature(StorageFeature::SymLink)
     }
 
     /// The direct I/O mode this storage was created with.
@@ -196,6 +216,12 @@ impl Storage for PosixStorage {
     /// Base path.
     fn base_path(&self) -> &str {
         &self.base_path
+    }
+
+    /// Is `feature` supported? Reads the driver feature bitmask built by
+    /// [`PosixStorage::new_internal`] (`storageFeature`).
+    fn storage_feature(&self, feature: StorageFeature) -> bool {
+        self.feature >> (feature as u32) & 1 != 0
     }
 
     /// Open a file for reading, returning its full contents (up to `limit` starting at `offset`).
@@ -598,10 +624,10 @@ impl Storage for PosixStorage {
 
     /// Create a symbolic link.
     ///
-    /// A storage created with `symLink = false` (the CIFS driver) does not carry the symlink
-    /// feature, so the request is refused with `feature-not-supported`.
+    /// A storage without the `SymLink` feature (the CIFS driver, or a POSIX storage created with
+    /// `noSymLink`) does not carry it, so the request is refused with `feature-not-supported`.
     fn symlink(&self, target: &str, link: &str) -> Result<(), Error> {
-        if !self.sym_link {
+        if !self.storage_feature(StorageFeature::SymLink) {
             return Err(Error::throw(
                 error_type("feature-not-supported"),
                 format!("unable to create symlink '{link}' to '{target}'"),
@@ -618,14 +644,28 @@ impl Storage for PosixStorage {
         Ok(())
     }
 
-    /// Create a hard link (**Gap**: not implemented with std-only API).
+    /// Create a hard link (`storagePosixLinkCreate`, `posix/storage.c:180-196`).
+    ///
+    /// A storage without the `HardLink` feature (the CIFS driver) refuses the request with
+    /// `feature-not-supported`; a POSIX storage always supports it, matching
+    /// `storagePosixNewInternal`, which sets the `HardLink` bit for `STORAGE_POSIX_TYPE`
+    /// unconditionally. The platform call is `std::fs::hard_link` (`link(2)`).
     fn hardlink(&self, target: &str, link_path: &str) -> Result<(), Error> {
-        let _ = target;
-        let _ = link_path;
-        Err(Error::throw(
-            error_type("feature-not-supported"),
-            "hardlink not implemented in std-only posix backend",
-        ))
+        if !self.storage_feature(StorageFeature::HardLink) {
+            return Err(Error::throw(
+                error_type("feature-not-supported"),
+                format!("unable to create hardlink '{link_path}' to '{target}'"),
+            ));
+        }
+        let target_ap = self.abs(target);
+        let link_ap = self.abs(link_path);
+        if std::fs::hard_link(&target_ap, &link_ap).is_err() {
+            return Err(map_err(
+                "file-open",
+                format!("unable to create hardlink '{}' to '{}'", link_path, target),
+            ));
+        }
+        Ok(())
     }
 
     /// Change file permissions.
@@ -680,6 +720,98 @@ pub fn storage_posix_new(path: &str, mode_file: u32, mode_path: u32, write: bool
 #[must_use]
 pub fn storage_posix_new_internal(type_id: u64, path: &str, param: PosixNewParam) -> PosixStorage {
     PosixStorage::new_internal(type_id, path, param)
+}
+
+/// Flags for [`storage_posix_file_open`], the Rust translation of the `open(2)` flag word the
+/// callers pass: `O_RDONLY` ([`PosixFileOpenFlags::read_only`]), `O_CREAT | O_WRONLY` plus optional
+/// `O_TRUNC` ([`PosixFileOpenFlags::write_create`]) and `O_RDONLY` for a directory sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PosixFileOpenFlags {
+    /// Open for reading (`O_RDONLY`).
+    pub read: bool,
+    /// Open for writing (`O_WRONLY`).
+    pub write: bool,
+    /// Create the file if it does not exist (`O_CREAT`).
+    pub create: bool,
+    /// Truncate an existing file (`O_TRUNC`).
+    pub truncate: bool,
+}
+
+impl PosixFileOpenFlags {
+    /// `O_RDONLY` (`storageReadPosixOpen`, `storageReadPosixDirectOpen`).
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            read: true,
+            ..Self::default()
+        }
+    }
+
+    /// `O_CREAT | O_WRONLY` without `O_TRUNC` (`storageWritePosixOpen` with `truncate = false`).
+    #[must_use]
+    pub fn write_create() -> Self {
+        Self {
+            write: true,
+            create: true,
+            ..Self::default()
+        }
+    }
+
+    /// `O_CREAT | O_WRONLY | O_TRUNC` (`storageWritePosixOpen` with `truncate = true`).
+    #[must_use]
+    pub fn write_create_truncate() -> Self {
+        Self {
+            write: true,
+            create: true,
+            truncate: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Open a file with the I/O mode (`storagePosixFileOpen`, `posix/storage.c:67`).
+///
+/// `file` is the fully resolved path (upstream callers pass `strZ(storagePathP(...))`). `mode` is
+/// the creation mode and is ignored unless `flags.create` is set.
+///
+/// Direct I/O is an approved gap: `std::fs::OpenOptions` cannot set `O_DIRECT`, so when
+/// `io_mode == Direct` the mode is set back to `Default` before opening, reproducing upstream's
+/// `EINVAL` fallback (`if (result == -1 && errno == EINVAL) *ioMode = storagePosixIoModeDefault`)
+/// rather than failing. Every caller therefore gets buffered I/O, which is what upstream gets when
+/// the filesystem refuses `O_DIRECT`.
+///
+/// # Errors
+/// `file-open` with the OS error when the open fails.
+pub fn storage_posix_file_open(
+    file: &str,
+    flags: PosixFileOpenFlags,
+    mode: u32,
+    io_mode: &mut StoragePosixIoMode,
+) -> Result<std::fs::File, Error> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if *io_mode == StoragePosixIoMode::Direct {
+        // `O_DIRECT` cannot be expressed through std (approved gap); fall back exactly as upstream
+        // falls back when `open(O_DIRECT)` returns EINVAL.
+        *io_mode = StoragePosixIoMode::Default;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(flags.read)
+        .write(flags.write)
+        .create(flags.create)
+        .truncate(flags.truncate)
+        .mode(mode);
+
+    options.open(file).map_err(|e| {
+        let which = if flags.write { "for write" } else { "for read" };
+        Error::throw_sys(
+            error_type("file-open"),
+            e.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{file}' {which}"),
+        )
+    })
 }
 
 /// Create a POSIX file writer (`storageWritePosixNew()` equivalently `storagePosixNewWrite()`).

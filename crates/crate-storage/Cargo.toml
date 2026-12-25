@@ -12,6 +12,12 @@ publish.workspace = true
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-io = { workspace = true }
+# The storage iterator's `--filter` expression and the `sort-order` enum are the same
+# `regExpNew`/`SortOrder` surfaces `src/storage/iterator.c` and `src/storage/list.c` use, so the
+# port calls `crate-system::reg_exp` and `crate-types::list` rather than reimplementing a matcher.
+# This is an internal workspace dependency (a workspace member), not a new external crate
+# (`docs/AGENT_HARNESS.md` section 8: workspace-member additions are not dependency changes).
+crate-system = { workspace = true }
 # The remote storage driver (`src/storage/remote/storage.c`) is a protocol client: it speaks the
 # storage request commands over the protocol layer, so it needs the client and the pack codec.
 # The protocol handlers (`src/storage/remote/protocol.c`) are protocol server handlers.

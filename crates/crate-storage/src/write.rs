@@ -116,6 +116,18 @@ impl StorageWrite {
         &self.name
     }
 
+    /// The absolute path within the destination storage (`storageWriteName()` after
+    /// `storagePathP` resolution).
+    ///
+    /// Upstream writers carry the already-resolved absolute path; the port's writers keep the
+    /// caller's name and resolve it against the storage they were created on, so a move can pass
+    /// the correct absolute destination to `rename(2)` even when the source and destination live
+    /// on different storages (the cross-device case in `posixTest.c`).
+    #[must_use]
+    pub fn abs_name(&self) -> String {
+        self.storage.abs(&self.name)
+    }
+
     /// Whether writes are atomic (`storageWriteAtomic()`).
     #[must_use]
     pub fn get_atomic(&self) -> bool {

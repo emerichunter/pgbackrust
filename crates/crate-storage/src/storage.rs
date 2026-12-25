@@ -2,7 +2,46 @@
 //!
 //! Parity: `src/storage/storage.intern.h`, `src/storage/storage.h`, `src/storage/info.h`.
 
-use crate_error::Error;
+use crate_error::{Error, error_type};
+
+/// Storage capability bits (`StorageFeature`, `src/storage/storage.h`).
+///
+/// The discriminator values are the upstream enum positions, because
+/// [`Storage::storage_feature`] indexes the driver's feature bitmask with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageFeature {
+    /// Does the storage support paths/directories?
+    Path = 0,
+    /// Do paths need to be synced for durability? (`Path` must also be enabled.)
+    PathSync = 1,
+    /// Does the storage support hard links?
+    HardLink = 2,
+    /// Does the storage support symbolic links?
+    SymLink = 3,
+    /// Does the storage support detailed info (user, group, mode, link destination)?
+    InfoDetail = 4,
+    /// Does the storage support versioning?
+    Versioning = 5,
+    /// Can reads be retried?
+    ReadRetry = 6,
+    /// Can missing files be detected on remove?
+    FileRemoveMissing = 7,
+}
+
+/// The single bit for `feature` in a driver's feature bitmask (`1 << storageFeature`).
+#[must_use]
+pub const fn storage_feature_bit(feature: StorageFeature) -> u64 {
+    1u64 << (feature as u32)
+}
+
+/// Link type for [`storage_link_create`] (`StorageLinkType`, `src/storage/storage.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageLinkType {
+    /// Symbolic (or soft) link.
+    Sym = 0,
+    /// Hard link.
+    Hard = 1,
+}
 
 /// Level of information requested from storage info/list calls.
 ///
@@ -140,6 +179,25 @@ pub trait Storage {
     /// Base path of this storage.
     fn base_path(&self) -> &str;
 
+    /// Is `feature` supported by this storage driver (`storageFeature()`)?
+    ///
+    /// The default is "unsupported"; drivers that carry a feature bitmask override this (the
+    /// POSIX backend reports `Path`, `PathSync`, `HardLink`, `SymLink`, `InfoDetail` and
+    /// `FileRemoveMissing`). The default matches the object-store drivers, whose upstream feature
+    /// words are only `Versioning` and `ReadRetry`, so `InfoDetail` and the path/link features are
+    /// genuinely absent.
+    fn storage_feature(&self, _feature: StorageFeature) -> bool {
+        false
+    }
+
+    /// Bytes to read over rather than re-open a file with a new offset (`StorageInterface.readOver`).
+    ///
+    /// Used by [`crate::read_multi::storage_new_read_multi`] to combine adjacent same-file ranges.
+    /// 0 (no read over) when the driver does not set it, as the POSIX driver does not.
+    fn read_over(&self) -> u64 {
+        0
+    }
+
     /// Open a file for reading, returning its contents.
     fn open_read(&self, path: &str, offset: u64, limit: Option<u64>) -> Result<Vec<u8>, Error>;
     /// Open a file for writing.
@@ -175,7 +233,8 @@ pub trait Storage {
     fn sync_dir(&self, path: &str) -> Result<(), Error>;
     /// Create a symbolic link.
     fn symlink(&self, target: &str, link: &str) -> Result<(), Error>;
-    /// Create a hard link. **Gap**: returns feature-not-supported.
+    /// Create a hard link (`std::fs::hard_link`, `link(2)`). A driver without the `HardLink`
+    /// feature refuses the request with `feature-not-supported`.
     fn hardlink(&self, target: &str, link_path: &str) -> Result<(), Error>;
     /// Change file permissions.
     fn chmod(&self, path: &str, mode: u32) -> Result<(), Error>;
@@ -185,3 +244,183 @@ pub trait Storage {
 pub const ENOENT: i32 = 2;
 /// Errno EEXIST (no libc dependency).
 pub const EEXIST: i32 = 17;
+
+// ── Abstract storage API (src/storage/storage.c) ─────────────────────────────────────────────────
+//
+// Upstream's `storageCopy`/`storageMove`/`storageLinkCreate` operate on `StorageRead`/`StorageWrite`
+// handles and its `storageNewItr`/`storageNewReadMulti` return the streaming iterator/multi-read
+// objects. The port keeps the whole-buffer `Storage` trait as the driver seam, so these functions
+// take the storage and the write handle (which carries the destination mode/timestamps/sync flags)
+// rather than a driver-level read object. The receiver mapping is noted on each function.
+
+/// Resolve `path` against a storage's base, mirroring `strZ(storagePathP(this, path))` for the
+/// driver file names `storageMove` compares (`storagePosixMove`'s `strPath(strZ(file))`).
+fn absolute_path(storage: &dyn Storage, path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else if storage.base_path() == "/" {
+        format!("/{path}")
+    } else {
+        format!("{}/{}", storage.base_path(), path)
+    }
+}
+
+/// Copy a file (`storageCopy`, `storage.c:154`).
+///
+/// Reads every byte of `source_path` from `source` and writes them through `destination`. The
+/// destination's mode and timestamps are whatever the [`StorageWrite`](crate::write::StorageWrite)
+/// was built with: the file is created with its `mode_file` and its `time_modified` (0 = leave the
+/// current time), exactly as upstream, because `storageCopy` opens the destination writer the
+/// caller already created rather than inventing new metadata for the copy.
+///
+/// Returns `false` when the source is missing and `ignore_missing` is set (upstream's
+/// `storageReadIgnoreMissing()`); otherwise a missing source throws `FileMissingError` with
+/// `STORAGE_ERROR_READ_MISSING` and `true` is returned on success.
+///
+/// # Errors
+/// `file-missing` when the source is missing and not ignored, plus any destination open/write/close
+/// error.
+pub fn storage_copy(
+    source: &dyn Storage,
+    source_path: &str,
+    ignore_missing: bool,
+    destination: &mut crate::write::StorageWrite,
+) -> Result<bool, Error> {
+    if !source.exists(source_path)? {
+        if ignore_missing {
+            return Ok(false);
+        }
+        return Err(Error::throw(
+            error_type("file-missing"),
+            format!("unable to open missing file '{source_path}' for read"),
+        ));
+    }
+
+    let bytes = source.open_read(source_path, 0, None)?;
+    destination.open()?;
+    destination.write(&bytes)?;
+    destination.close()?;
+    Ok(true)
+}
+
+/// Move a file (`storageMove`, `storage.c:498`).
+///
+/// First tries the atomic driver move (`rename(2)`, via [`Storage::rename_file`]). A cross-device
+/// move (`EXDEV`) falls back to [`storage_copy`] followed by removing the source. A missing
+/// destination path is created and the rename retried when the destination writer allows path
+/// creation, mirroring `storagePosixMove()`; a missing source throws `file-missing` and a
+/// non-creatable missing destination path throws `path-missing`. When the destination exists it is
+/// atomically replaced by the rename, as POSIX `rename(2)` does.
+///
+/// When the destination writer syncs paths, the source path is synced after a successful rename
+/// (only when the paths differ) and after a copy fallback, exactly as upstream.
+///
+/// # Errors
+/// Any error from [`Storage::rename_file`], [`storage_copy`], [`Storage::create_dir`] or
+/// [`Storage::sync_dir`].
+pub fn storage_move(
+    storage: &dyn Storage,
+    source_path: &str,
+    destination: &mut crate::write::StorageWrite,
+) -> Result<(), Error> {
+    let destination_path = destination.abs_name();
+
+    let moved = match storage.rename_file(source_path, &destination_path) {
+        Ok(result) => result,
+        // Missing destination path: create it and retry when allowed (`storagePosixMove`).
+        Err(error) if error.name() == "path-missing" && destination.get_create_path() => {
+            let destination_dir = crate::write::parent_path(&destination_path);
+            storage.create_dir(&destination_dir, destination.get_mode_path(), false, false)?;
+            storage.rename_file(source_path, &destination_path)?
+        }
+        Err(error) => return Err(error),
+    };
+
+    if moved {
+        if destination.get_sync_path() {
+            let source_dir = crate::write::parent_path(&absolute_path(storage, source_path));
+            if source_dir != crate::write::parent_path(&destination_path) {
+                storage.sync_dir(&source_dir)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Cross-device: copy, remove the source, then sync the source path (`storageMove`).
+    storage_copy(storage, source_path, false, destination)?;
+    storage.remove_file(source_path, true)?;
+    if destination.get_sync_path() {
+        storage.sync_dir(&crate::write::parent_path(&absolute_path(
+            storage,
+            source_path,
+        )))?;
+    }
+    Ok(())
+}
+
+/// Create a path (`storagePathCreate`, `storage.c:706`).
+///
+/// `mode == 0` selects the storage's default path mode (`storagePathCreateParam.mode` handling).
+/// The recursive behaviour, the exact-mode guarantee and `error_on_exists` are the driver's
+/// [`Storage::create_dir`] semantics (`storagePosixPathCreate`).
+///
+/// # Errors
+/// `path-create` when the directory cannot be created (including `no_parent_create` on a missing
+/// parent, or `error_on_exists` on an existing path).
+pub fn storage_path_create(
+    storage: &dyn Storage,
+    path: &str,
+    error_on_exists: bool,
+    no_parent_create: bool,
+    mode: u32,
+) -> Result<(), Error> {
+    let mode = if mode != 0 { mode } else { storage.mode_path() };
+    storage.create_dir(path, mode, error_on_exists, no_parent_create)
+}
+
+/// Does a path exist (`storagePathExists`, `storage.c:731`)?
+///
+/// A path is only a path: a regular file at the same name is `false`. Symlinks are followed, so a
+/// symlink whose target is a directory reports `true` (`storageInfoP(..., .followLink = true)`).
+///
+/// # Errors
+/// Any driver info error (e.g. permission denied).
+pub fn storage_path_exists(storage: &dyn Storage, path: &str) -> Result<bool, Error> {
+    let info = storage.info(path, InfoLevel::Basic, true)?;
+    Ok(info.exists && info.file_type == FileType::Path)
+}
+
+/// The message of the link-type assertion in [`storage_link_create`], reproduced byte for byte
+/// (`storage.c:459-461`).
+pub const STORAGE_ERROR_LINK_TYPE: &str = "assertion '(param.linkType == storageLinkSym && storageFeature(this, storageFeatureSymLink)) || (param.linkType == storageLinkHard && storageFeature(this, storageFeatureHardLink))' failed";
+
+/// Create a hard or symbolic link (`storageLinkCreate`, `storage.c:441`).
+///
+/// Asserts that the storage supports the requested link type before reaching the driver, exactly
+/// as upstream does: `Sym` requires `storageFeatureSymLink` and `Hard` requires
+/// `storageFeatureHardLink`. The driver call is [`Storage::symlink`] or [`Storage::hardlink`].
+///
+/// # Errors
+/// `assert` with [`STORAGE_ERROR_LINK_TYPE`] when the backend does not support the link type, or
+/// the driver's `file-open` error when the platform call fails.
+pub fn storage_link_create(
+    storage: &dyn Storage,
+    target: &str,
+    link_path: &str,
+    link_type: StorageLinkType,
+) -> Result<(), Error> {
+    let supported = match link_type {
+        StorageLinkType::Sym => storage.storage_feature(StorageFeature::SymLink),
+        StorageLinkType::Hard => storage.storage_feature(StorageFeature::HardLink),
+    };
+    if !supported {
+        return Err(Error::throw(
+            error_type(crate_error::name::ASSERT),
+            STORAGE_ERROR_LINK_TYPE,
+        ));
+    }
+    match link_type {
+        StorageLinkType::Sym => storage.symlink(target, link_path),
+        StorageLinkType::Hard => storage.hardlink(target, link_path),
+    }
+}

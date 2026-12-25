@@ -40,13 +40,18 @@
 //!   `user_id`, `group_id`, `user`, `group` are set to `0`/`None`.
 //! - **`chown` on write.** Not implemented. The `user`/`group` write options are accepted but
 //!   ignored. Upstream uses `chown()` at `src/storage/posix/write.c:144-146`.
-//! - **Hard links.** Not implemented (std has no portable link API).
+//! - **Hard links.** Implemented over `std::fs::hard_link`; a storage that does not carry the
+//!   `HardLink` feature (the CIFS driver) reports it off through
+//!   [`storage::Storage::storage_feature`] and refuses the operation. Symlinks and hard links are
+//!   separate features, as upstream defines them.
 //! - **Syscall errno.** Errno constants use raw numbers (ENOENT=2, EEXIST=17, EXDEV=18,
 //!   EISDIR=21, EPERM=1) since the libc crate is not available.
 
 pub mod cifs;
 pub mod helper;
+pub mod iterator;
 pub mod posix;
+pub mod read_multi;
 pub mod remote;
 pub mod sftp;
 pub mod storage;
