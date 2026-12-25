@@ -55,8 +55,13 @@ fn os_user() -> String {
         .unwrap_or_else(|_| "postgres".to_string())
 }
 
-/// Write a config with `repo1-path` and `log-path`, errors to stderr only so a differential can
-/// compare them without a competing console stream.
+/// Write a config with `repo1-path`, `log-path` and a per-test `lock-path`, errors to stderr only
+/// so a differential can compare them without a competing console stream.
+///
+/// The lock path is per `root` on purpose: `stanza-create` takes `<lock-path>/<stanza>-stanza-create.lock`,
+/// and two tests in this binary run `stanza-create` in parallel. Without an isolated lock path they
+/// race on the default `/tmp/pgbackrest` lock and one of the two binaries fails `lock-acquire` (50)
+/// whenever the canary binary loses the race (observed when another test target runs first).
 fn write_conf(root: &Path, repo: &Path, extra: &str) -> PathBuf {
     let log = root.join("log");
     std::fs::create_dir_all(&log).expect("log dir");
@@ -64,10 +69,11 @@ fn write_conf(root: &Path, repo: &Path, extra: &str) -> PathBuf {
     std::fs::write(
         &conf,
         format!(
-            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-file=off\n\
-             log-level-stderr=error\n{extra}\n",
+            "[global]\nrepo1-path={}\nlog-path={}\nlock-path={}\n\
+             log-level-console=off\nlog-level-file=off\nlog-level-stderr=error\n{extra}\n",
             repo.display(),
             log.display(),
+            root.join("lock").display(),
         ),
     )
     .expect("write config");

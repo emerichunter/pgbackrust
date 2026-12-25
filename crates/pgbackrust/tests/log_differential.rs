@@ -861,3 +861,231 @@ fn start_stop_sequence_matches_oracle() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+// ──── Configuration-file warnings (round 63) ─────────────────────────────────────────────────
+//
+// `cfgParse()` warns about every config-file option it cannot apply (`src/config/parse.c`); the
+// port used to `continue` silently. The warnings are a log-text (R5) surface, so each case here
+// runs the same config through the reference binary and through this one, compares the whole
+// console/log stream with round 50's normalization, and then asserts the exact warning line. The
+// conditional case — an option invalid for the command — warns only from a command section, so it
+// gets both branches.
+
+/// Write one config with the four sections the warning cases use and run `bin` as
+/// `stanza-create --no-online`, returning the raw run. Each `extra` is appended to its section;
+/// pass `""` for an untouched section.
+fn run_warn_case(
+    bin: &str,
+    root: &Path,
+    global_extra: &str,
+    global_cmd_extra: &str,
+    stanza_cmd_extra: &str,
+    stanza_extra: &str,
+) -> Run {
+    let repo = root.join("repo");
+    let log = root.join("log");
+    let lock = root.join("lock");
+    reset_dir(&repo);
+    reset_dir(&log);
+    reset_dir(&lock);
+
+    let conf = root.join("pgbackrest.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nlog-path={}\nlock-path={}\n\
+             log-level-console=info\nlog-level-file=off\nlog-level-stderr=off\n{global_extra}\n\
+             \n[global:stanza-create]\n{global_cmd_extra}\n\
+             \n[{STANZA}:stanza-create]\n{stanza_cmd_extra}\n\
+             \n[{STANZA}]\npg1-path={}\n{stanza_extra}\n",
+            repo.display(),
+            log.display(),
+            lock.display(),
+            pgdata(),
+        ),
+    )
+    .expect("write config");
+
+    let args = vec![
+        format!("--config={}", conf.display()),
+        format!("--stanza={STANZA}"),
+        "--allow-root".to_string(),
+        "--no-online".to_string(),
+        "stanza-create".to_string(),
+    ];
+
+    run_bin_raw(bin, &args, &log)
+}
+
+/// Run one warning case through both binaries, compare the normalized streams and assert the exact
+/// warning line is present in ours.
+fn assert_warn_case(
+    name: &str,
+    global_extra: &str,
+    global_cmd_extra: &str,
+    stanza_cmd_extra: &str,
+    stanza_extra: &str,
+    expected: &str,
+) {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+
+    let root = temp_root(name);
+    let theirs = run_warn_case(
+        oracle().expect("oracle"),
+        &root,
+        global_extra,
+        global_cmd_extra,
+        stanza_cmd_extra,
+        stanza_extra,
+    );
+    let ours = run_warn_case(
+        pgbackrust(),
+        &root,
+        global_extra,
+        global_cmd_extra,
+        stanza_cmd_extra,
+        stanza_extra,
+    );
+    assert_same(name, &theirs, &ours);
+    assert!(
+        ours.stdout.lines().any(|line| line == expected),
+        "{name}: expected warning line {expected:?} not found in:\n{}",
+        ours.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The invalid-option warning: an option name that does not resolve.
+#[test]
+fn config_warning_invalid_option_matches_oracle() {
+    assert_warn_case(
+        "warn-invalid",
+        "bogus=bogus",
+        "",
+        "",
+        "",
+        "P00   WARN: configuration file contains invalid option 'bogus'",
+    );
+}
+
+/// The negate warning: a `no-` form is never allowed in a configuration file.
+#[test]
+fn config_warning_negate_option_matches_oracle() {
+    assert_warn_case(
+        "warn-negate",
+        "no-delta=y",
+        "",
+        "",
+        "",
+        "P00   WARN: configuration file contains negate option 'no-delta'",
+    );
+}
+
+/// The reset warning: a `reset-` form is never allowed in a configuration file.
+#[test]
+fn config_warning_reset_option_matches_oracle() {
+    assert_warn_case(
+        "warn-reset",
+        "reset-delta=y",
+        "",
+        "",
+        "",
+        "P00   WARN: configuration file contains reset option 'reset-delta'",
+    );
+}
+
+/// The command-line-only warning: the option can only be given on the command line.
+#[test]
+fn config_warning_command_line_only_option_matches_oracle() {
+    assert_warn_case(
+        "warn-online",
+        "online=y",
+        "",
+        "",
+        "",
+        "P00   WARN: configuration file contains command-line only option 'online'",
+    );
+}
+
+/// The stanza-only warning: a stanza option written in a global section.
+#[test]
+fn config_warning_stanza_option_in_global_matches_oracle() {
+    assert_warn_case(
+        "warn-stanza-global",
+        "",
+        "pg1-path=/not/path/to/db",
+        "",
+        "",
+        "P00   WARN: configuration file contains stanza-only option 'pg1-path' in global section 'global:stanza-create'",
+    );
+}
+
+/// The conditional warning, warning branch: an option invalid for the command is reported when it
+/// is read from a command section (`<stanza>:<command>`), whose index is even.
+#[test]
+fn config_warning_option_invalid_for_command_section_warns() {
+    assert_warn_case(
+        "warn-section-cmd",
+        "",
+        "",
+        "recovery-option=a=b",
+        "",
+        "P00   WARN: configuration file contains option 'recovery-option' invalid for section 'test:stanza-create'",
+    );
+}
+
+/// The conditional warning, silent branch: the same invalid-for-command option in the stanza
+/// section (odd index) is skipped without a warning.
+#[test]
+fn config_warning_option_invalid_for_command_stanza_section_is_silent() {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+
+    let root = temp_root("warn-section-stanza");
+    let theirs = run_warn_case(
+        oracle().expect("oracle"),
+        &root,
+        "",
+        "",
+        "",
+        "recovery-option=c=d",
+    );
+    let ours = run_warn_case(pgbackrust(), &root, "", "", "", "recovery-option=c=d");
+    assert_same("invalid-for-command stanza section", &theirs, &ours);
+    assert!(
+        !ours
+            .stdout
+            .contains("WARN: configuration file contains option 'recovery-option'"),
+        "the odd-index stanza section must not warn:\n{}",
+        ours.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The control: a valid config produces the same output as before and no warning at all.
+#[test]
+fn config_warning_control_valid_config_is_silent() {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+
+    let root = temp_root("warn-control");
+    let theirs = run_warn_case(oracle().expect("oracle"), &root, "", "", "", "");
+    let ours = run_warn_case(pgbackrust(), &root, "", "", "", "");
+    assert_same("valid config control", &theirs, &ours);
+    assert!(
+        !ours.stdout.contains("WARN: configuration file contains"),
+        "a valid config must not warn:\n{}",
+        ours.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

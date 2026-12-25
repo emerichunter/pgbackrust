@@ -24,7 +24,19 @@ fn main() {
     // the way upstream reports it: `ERROR: [<code>]: <message>` for a name that does not resolve
     // (command or option), and the console form (`P00  ERROR: [<code>]: <message>`) for a value
     // that does not validate.
-    let parse_result = match cfg_parse(None, &args, &CfgParseParam::default()) {
+    //
+    // This is the command-extraction parse; `cfg_load()` immediately re-parses with the real log
+    // settings. `no_reset_log_level` keeps this first pass from installing the bare warn level
+    // `build_config()` uses for config-file warnings, so those warnings are emitted exactly once
+    // by the authoritative parse inside `cfg_load()`.
+    let parse_result = match cfg_parse(
+        None,
+        &args,
+        &CfgParseParam {
+            no_reset_log_level: true,
+            ..CfgParseParam::default()
+        },
+    ) {
         Ok(result) => result,
         Err(error) => {
             let code = parse_error_code(&error);

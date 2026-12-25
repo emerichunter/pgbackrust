@@ -848,6 +848,22 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
         return Err("command does not allow parameters".to_string());
     }
 
+    // Enable logging for the main role so config file warnings are output (parse.c:2000-2002). The
+    // parse runs before cfgLoadLogSetting() installs the configured log levels, so upstream sews a
+    // bare warn level on stdout here to make the option warnings below visible.
+    if !param.no_reset_log_level && command_role == ConfigCommandRole::Main {
+        crate_log::log_init(
+            crate_log::LogLevel::Warn,
+            crate_log::LogLevel::Off,
+            crate_log::LogLevel::Off,
+            false,
+            0,
+            1,
+            false,
+        )
+        .expect("logInit() with constant warn settings cannot fail");
+    }
+
     // Phase 3: load the configuration file unless --no-config was passed.
     let option_load = command != ConfigCommand::Help && command != ConfigCommand::Version;
     let mut ini: Option<Ini> = None;
@@ -908,8 +924,9 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
         section_list.push(format!("global:{command_name}"));
         section_list.push("global".to_string());
 
-        for section in &section_list {
+        for (section_idx, section) in section_list.iter().enumerate() {
             let section = crate_types::String::from_std_str(section);
+            let section_str = std::str::from_utf8(section.bytes()).unwrap_or("");
             let key_list = ini_section_key_list(ini, &section);
             let mut found_keys: std::collections::HashMap<u64, String> =
                 std::collections::HashMap::new();
@@ -917,12 +934,44 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
             for key in key_list {
                 let key_str = std::str::from_utf8(key.bytes()).unwrap_or("");
                 let lookup = cfg_parse_option_impl(key.bytes(), CfgParseOptionParam::default());
-                let rule_section = OPTION_META[lookup.id as usize].section;
 
-                if !lookup.found || lookup.negate || lookup.reset {
+                // Warn if the option could not be resolved, or is one of the negate/reset forms,
+                // which are never allowed in a configuration file (parse.c:2154-2171). The warning
+                // does not apply the option and does not fail the run.
+                if !lookup.found {
+                    let _ = crate_log::log_warn(
+                        "config/parse.c",
+                        "cfgParseOptionIni",
+                        &format!("configuration file contains invalid option '{key_str}'"),
+                    );
+                    continue;
+                } else if lookup.negate {
+                    let _ = crate_log::log_warn(
+                        "config/parse.c",
+                        "cfgParseOptionIni",
+                        &format!("configuration file contains negate option '{key_str}'"),
+                    );
+                    continue;
+                } else if lookup.reset {
+                    let _ = crate_log::log_warn(
+                        "config/parse.c",
+                        "cfgParseOptionIni",
+                        &format!("configuration file contains reset option '{key_str}'"),
+                    );
                     continue;
                 }
+
+                let rule_section = OPTION_META[lookup.id as usize].section;
+
+                // Warn if this option is command-line only (parse.c:2173-2178).
                 if rule_section == ConfigSection::CommandLine {
+                    let _ = crate_log::log_warn(
+                        "config/parse.c",
+                        "cfgParseOptionIni",
+                        &format!(
+                            "configuration file contains command-line only option '{key_str}'"
+                        ),
+                    );
                     continue;
                 }
 
@@ -937,11 +986,30 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                 }
 
                 if !cfg_parse_option_valid(command, command_role, lookup.id) {
+                    // Warn about an option that is not valid for the current command only when it
+                    // is read from a command section; the stanza and global sections are silent
+                    // (parse.c:2193-2204). A command section is at an even index in section_list.
+                    if section_idx % 2 == 0 {
+                        let _ = crate_log::log_warn(
+                            "config/parse.c",
+                            "cfgParseOptionIni",
+                            &format!(
+                                "configuration file contains option '{key_str}' invalid for section '{section_str}'"
+                            ),
+                        );
+                    }
                     continue;
                 }
                 if rule_section == ConfigSection::Stanza
                     && (section.eq_z(b"global") || section.begins_with_z(b"global:"))
                 {
+                    let _ = crate_log::log_warn(
+                        "config/parse.c",
+                        "cfgParseOptionIni",
+                        &format!(
+                            "configuration file contains stanza-only option '{key_str}' in global section '{section_str}'"
+                        ),
+                    );
                     continue;
                 }
 
