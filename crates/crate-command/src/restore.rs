@@ -3269,16 +3269,28 @@ fn write_recovery_config(
     };
     use super::restore_timeline::{TimelineVerifyParams, timeline_verify};
 
-    // Build the RecoveryConfig from global config
-    let recovery_type = cfg_option_seq(ConfigOption::Type);
+    // Build the RecoveryConfig from global config. The manifest decides whether this was an online
+    // backup. An offline backup has no recovery target, so a default `--type` is rewritten to
+    // `none` (`restore.c:86-88`) and the timeline verification is skipped (`restore.c:65-79`);
+    // without this an offline restore would still generate `recovery.signal`.
+    let manifest = load_manifest_for_recovery(repo_path, stanza, cipher).ok();
+    let backup_online = manifest
+        .as_ref()
+        .is_none_or(|manifest| manifest.data.backup_option_online);
+
+    let mut recovery_type = cfg_option_seq(ConfigOption::Type);
+    if !backup_online && cfg_option_source(ConfigOption::Type) == ConfigSource::Default {
+        recovery_type = RECOVERY_TYPE_NONE;
+    }
 
     // Load pg_version from the manifest, or default to PG >= 12 for recovery file format.
-    let pg_version = load_manifest_pg_version(repo_path, stanza, cipher).unwrap_or(PG_VERSION_12);
-    let backup_online = true;
+    let pg_version = manifest
+        .as_ref()
+        .map_or(PG_VERSION_12, |manifest| manifest.data.pg_version);
 
     // Timeline verification and option rewrite
     if backup_online {
-        if let Ok(manifest) = load_manifest_for_recovery(repo_path, stanza, cipher) {
+        if let Some(manifest) = manifest.as_ref() {
             if let (Some(archive_start), Some(lsn_start)) = (
                 manifest.data.archive_start.as_ref(),
                 manifest.data.lsn_start.as_ref(),
@@ -3445,12 +3457,6 @@ fn load_manifest_for_recovery(
 
     let (manifest, _) = load_manifest(repo_path, stanza, &label, cipher)?;
     Ok(manifest)
-}
-
-/// Get the PostgreSQL version from a manifest.
-fn load_manifest_pg_version(repo_path: &str, stanza: &str, cipher: &CipherSpec) -> Result<u32> {
-    let manifest = load_manifest_for_recovery(repo_path, stanza, cipher)?;
-    Ok(manifest.data.pg_version)
 }
 
 /// Load archive info cipher spec map for decrypting timeline history files.

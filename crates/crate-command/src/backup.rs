@@ -91,6 +91,15 @@ const BACKUP_TYPE_INCR: u32 = 2;
 const COMPRESS_NONE: u32 = 0;
 const COMPRESS_GZ: u32 = 2;
 
+/// `CFGOPTVAL_BACKUP_STANDBY_N` — `backup-standby=n` (`config.auto.h:161`).
+const BACKUP_STANDBY_N: u64 = 0;
+
+/// `PG_FILE_POSTMTRPID` — the file whose presence means the cluster looks running
+/// (`postgres/interface.h:30`).
+const PG_FILE_POSTMTRPID: &str = "postmaster.pid";
+/// `PG_NAME` (`postgres/version.h:12`).
+const PG_NAME: &str = "PostgreSQL";
+
 /// Execute `backup --type=full` using the loaded configuration.
 ///
 /// # Errors
@@ -102,7 +111,12 @@ pub fn cmd_backup() -> Result<()> {
     let repo_idx = cfg_option_group_idx_default(ConfigOptionGroup::Repo);
     let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
     let online = cfg_option_bool(ConfigOption::Online);
-    let archive_check = cfg_option_bool(ConfigOption::ArchiveCheck);
+    // `archive-check` depends on `online` (`config.yaml`: `depend: {option: online, default: false,
+    // list: [true]}`), so an offline backup resolves it to false and never checks the archive
+    // (`backup.c:170-178`). Upstream applies the dependency default in the config parser; the port
+    // does not record a dependency default for an unresolved dependency, so the gate is applied
+    // here and the completed manifest still records the resolved value.
+    let archive_check = online && cfg_option_bool(ConfigOption::ArchiveCheck);
     let archive_copy = cfg_option_bool(ConfigOption::ArchiveCopy);
     let start_fast = cfg_option_bool(ConfigOption::StartFast);
     let mut compress = compress_type_from_seq(cfg_option_str_id(ConfigOption::CompressType));
@@ -156,11 +170,15 @@ pub fn cmd_backup() -> Result<()> {
     };
     let cipher_type = repo_spec.cipher_type();
 
-    if !online {
-        return Err(Error::throw(
-            error_type("feature-not-supported"),
-            "offline backups are not implemented yet",
-        ));
+    // `backup-standby` cannot be combined with an offline backup (`backup.c:88-96`). Upstream warns
+    // with the option name and proceeds from the primary; the requested standby is dropped before
+    // any connection could be made, which is why the warning precedes the control-file read.
+    if !online && cfg_option_str_id(ConfigOption::BackupStandby) != BACKUP_STANDBY_N {
+        crate_log::log_warn(
+            "command/backup/backup",
+            "backupInit",
+            "option backup-standby is enabled but backup is offline - backups will be performed from the primary",
+        )?;
     }
 
     let backup_type = match cfg_option_str_id(ConfigOption::Type) as u32 {
@@ -243,63 +261,142 @@ HINT: is this the correct stanza?",
 
     // Connect on the configured pg-port, exactly as dbGetIdx() builds the session (helper.c:35).
     // Two clusters can share a socket directory, so the port is what selects the one pg-path names.
+    //
+    // An offline backup never connects: the control file was read from disk above and the backup
+    // point is never taken, so there is no LSN range, no database/tablespace list and no archive
+    // check (`backup.c:100-104`, `db.c.inc:100-125`). The lists the online path reads from the
+    // database are simply empty, which is what the completed manifest records.
     let pg_idx = cfg_option_group_idx_default(ConfigOptionGroup::Pg);
     let pg_port = cfg_option_idx_uint(ConfigOption::PgPort, pg_idx) as u16;
-    let mut db = Db::open_with_port(Path::new(&pg_path), "postgres", &os_user(), pg_port)?;
+    let mut db: Option<Db> = None;
+    let mut start: Option<BackupStartResult> = None;
+    let archive;
+    let tablespace_list: Vec<(u32, PgString)>;
+    let db_list: Vec<(u32, PgString, u32)>;
 
-    if archive_check {
-        check_archive_config(&mut db)?;
-    }
+    if online {
+        let mut session = Db::open_with_port(Path::new(&pg_path), "postgres", &os_user(), pg_port)?;
 
-    let archive = if archive_check {
-        let path = format!("{repo_path}/archive/{stanza}/{INFO_ARCHIVE}");
-        let info = info_archive_load_file(&path, None)?;
-        let data = info.current_data();
-        if data.version != info_pg.version || data.system_id != info_pg.system_id {
-            return Err(Error::throw(
-                error_type("file-invalid"),
-                "backup info file and archive info file do not match\n\
+        if archive_check {
+            check_archive_config(&mut session)?;
+        }
+
+        archive = if archive_check {
+            let path = format!("{repo_path}/archive/{stanza}/{INFO_ARCHIVE}");
+            let info = info_archive_load_file(&path, None)?;
+            let data = info.current_data();
+            if data.version != info_pg.version || data.system_id != info_pg.system_id {
+                return Err(Error::throw(
+                    error_type("file-invalid"),
+                    "backup info file and archive info file do not match\n\
 HINT: this may be a symptom of repository corruption!",
-            ));
+                ));
+            }
+            Some(info)
+        } else {
+            None
+        };
+
+        let wal_segment_check = if archive_check {
+            Some(session.current_wal_segment()?)
+        } else {
+            None
+        };
+
+        crate_log::log_info(
+            "command/backup/db",
+            "backupStart",
+            &format!(
+                "execute backup start: backup begins after the {} checkpoint completes",
+                if start_fast {
+                    "requested immediate"
+                } else {
+                    "next regular"
+                }
+            ),
+        )?;
+
+        let start_result = session.backup_start(&label, start_fast)?;
+
+        // If the checkpoint did not switch WAL, force a switch so the segment can prove that
+        // archiving is working before the backup proceeds.
+        if let Some(check) = wal_segment_check.as_ref() {
+            if *check == start_result.wal_segment_name {
+                session.wal_switch()?;
+            }
         }
-        Some(info)
-    } else {
-        None
-    };
 
-    let wal_segment_check = if archive_check {
-        Some(db.current_wal_segment()?)
-    } else {
-        None
-    };
+        crate_log::log_info(
+            "command/backup/db",
+            "backupStart",
+            &format!(
+                "backup start archive = {}, lsn = {}",
+                start_result.wal_segment_name, start_result.lsn
+            ),
+        )?;
 
-    let start = db.backup_start(&label, start_fast)?;
-
-    // If the checkpoint did not switch WAL, force a switch so the segment can prove that
-    // archiving is working before the backup proceeds.
-    if let Some(check) = wal_segment_check.as_ref() {
-        if *check == start.wal_segment_name {
-            db.wal_switch()?;
+        if let (Some(info), Some(check)) = (archive.as_ref(), wal_segment_check.as_ref()) {
+            let archive_id = info.archive_id().log_text();
+            crate_log::log_info(
+                "command/backup/db",
+                "backupStart",
+                &format!(
+                    "check archive for {}segment {}",
+                    if start_result.wal_segment_name == *check {
+                        ""
+                    } else {
+                        "prior "
+                    },
+                    check
+                ),
+            )?;
+            wal_segment_find(&repo_path, &stanza, &archive_id, check, archive_timeout)?;
         }
-    }
 
-    if let (Some(info), Some(check)) = (archive.as_ref(), wal_segment_check.as_ref()) {
-        let archive_id = info.archive_id().log_text();
-        wal_segment_find(&repo_path, &stanza, &archive_id, check, archive_timeout)?;
-    }
+        tablespace_list = session
+            .tablespaces()?
+            .into_iter()
+            .map(|(id, name)| (id, PgString::from_bytes(name.as_bytes())))
+            .collect();
+        db_list = session
+            .databases_with_last_system_id()?
+            .into_iter()
+            .map(|(id, name, last_system_id)| {
+                (id, PgString::from_bytes(name.as_bytes()), last_system_id)
+            })
+            .collect();
 
-    let tablespace_list: Vec<(u32, PgString)> = db
-        .tablespaces()?
-        .into_iter()
-        .map(|(id, name)| (id, PgString::from_bytes(name.as_bytes())))
-        .collect();
-    let db_list: Vec<(u32, PgString, u32)> = db
-        .databases_with_last_system_id()?
-        .into_iter()
-        .map(|(id, name, last_system_id)| {
-            (id, PgString::from_bytes(name.as_bytes()), last_system_id)
-        })
-        .collect();
+        start = Some(start_result);
+        db = Some(session);
+    } else {
+        // An offline backup refuses to run against a cluster that still looks running unless
+        // `--force` is given (`db.c.inc:103-120`). The test is on `postmaster.pid` in the
+        // PostgreSQL path, before the manifest is built, exactly where upstream reads it.
+        if pg_storage.exists(PG_FILE_POSTMTRPID)? {
+            if cfg_option_bool(ConfigOption::Force) {
+                crate_log::log_warn(
+                    "command/backup/db",
+                    "backupStart",
+                    &format!(
+                        "--no-online passed and {PG_FILE_POSTMTRPID} exists but --force was passed so backup will continue \
+though it looks like {PG_NAME} is running and the backup will probably not be consistent"
+                    ),
+                )?;
+            } else {
+                return Err(Error::throw(
+                    error_type("pg-running"),
+                    format!(
+                        "--no-online passed but {PG_FILE_POSTMTRPID} exists - looks like {PG_NAME} is running. Shut down \
+{PG_NAME} and try again, or use --force."
+                    ),
+                ));
+            }
+        }
+
+        archive = None;
+        tablespace_list = Vec::new();
+        db_list = Vec::new();
+    }
 
     let mut checksum_page = if cfg_option_test(ConfigOption::ChecksumPage) {
         cfg_option_bool(ConfigOption::ChecksumPage)
@@ -365,10 +462,13 @@ HINT: this may be a symptom of repository corruption!",
     );
 
     // Build the diff/incr manifest from the prior manifest before assigning the new label. The
-    // label set call appends the current backup to the reference list.
+    // label set call appends the current backup to the reference list. An offline backup has no
+    // start WAL segment, so it passes none (`backup.c:243-244`).
     if let Some(prior) = prior.as_ref() {
-        let start_wal = PgString::from_bytes(start.wal_segment_name.as_bytes());
-        manifest_build_incr(&mut manifest, prior, backup_type, Some(&start_wal));
+        let start_wal = start
+            .as_ref()
+            .map(|value| PgString::from_bytes(value.wal_segment_name.as_bytes()));
+        manifest_build_incr(&mut manifest, prior, backup_type, start_wal.as_ref());
     }
 
     // Cipher for the backup data files. A new backup set gets a fresh key; a resumed backup replaces
@@ -505,47 +605,82 @@ HINT: this may be a symptom of repository corruption!",
         )?;
     }
 
-    let stop = db.backup_stop()?;
+    // Stop the backup. An offline backup has no backup point to stop, so it records only the local
+    // stop time; `backup_label`/`tablespace_map` are produced by the online stop (`db.c.inc:283-300`).
+    let stop: Option<BackupStopResult> = if let Some(session) = db.as_mut() {
+        crate_log::log_info(
+            "command/backup/db",
+            "backupStop",
+            "execute backup stop and wait for all WAL segments to archive",
+        )?;
+        let stop = session.backup_stop()?;
+        crate_log::log_info(
+            "command/backup/db",
+            "backupStop",
+            &format!(
+                "backup stop archive = {}, lsn = {}",
+                stop.wal_segment_name, stop.lsn
+            ),
+        )?;
+        Some(stop)
+    } else {
+        None
+    };
 
-    backup_file_put(
-        &mut manifest,
-        BackupFilePut {
-            storage: &storage,
-            backup_path: &format!("{backup_dir}/{label}"),
-            name: "pg_data/backup_label",
-            content: &stop.backup_label,
-            timestamp: stop_timestamp(),
-            compress,
-            compress_level,
-            cipher: &file_cipher,
-        },
-    )?;
-    if let Some(tablespace_map) = stop.tablespace_map.as_deref() {
+    if let Some(stop) = stop.as_ref() {
         backup_file_put(
             &mut manifest,
             BackupFilePut {
                 storage: &storage,
                 backup_path: &format!("{backup_dir}/{label}"),
-                name: "pg_data/tablespace_map",
-                content: tablespace_map,
+                name: "pg_data/backup_label",
+                content: &stop.backup_label,
                 timestamp: stop_timestamp(),
                 compress,
                 compress_level,
                 cipher: &file_cipher,
             },
         )?;
+        if let Some(tablespace_map) = stop.tablespace_map.as_deref() {
+            backup_file_put(
+                &mut manifest,
+                BackupFilePut {
+                    storage: &storage,
+                    backup_path: &format!("{backup_dir}/{label}"),
+                    name: "pg_data/tablespace_map",
+                    content: tablespace_map,
+                    timestamp: stop_timestamp(),
+                    compress,
+                    compress_level,
+                    cipher: &file_cipher,
+                },
+            )?;
+        }
     }
+
+    let start_lsn = start
+        .as_ref()
+        .map(|value| PgString::from_bytes(value.lsn.to_string().as_bytes()));
+    let start_wal = start
+        .as_ref()
+        .map(|value| PgString::from_bytes(value.wal_segment_name.as_bytes()));
+    let stop_lsn = stop
+        .as_ref()
+        .map(|value| PgString::from_bytes(value.lsn.to_string().as_bytes()));
+    let stop_wal = stop
+        .as_ref()
+        .map(|value| PgString::from_bytes(value.wal_segment_name.as_bytes()));
 
     manifest_build_complete(
         &mut manifest,
-        Some(&PgString::from_bytes(start.lsn.to_string().as_bytes())),
-        Some(&PgString::from_bytes(start.wal_segment_name.as_bytes())),
+        start_lsn.as_ref(),
+        start_wal.as_ref(),
         stop_timestamp(),
-        Some(&PgString::from_bytes(stop.lsn.to_string().as_bytes())),
-        Some(&PgString::from_bytes(stop.wal_segment_name.as_bytes())),
+        stop_lsn.as_ref(),
+        stop_wal.as_ref(),
         info_pg.id,
         info_pg.system_id,
-        Some(&db_list),
+        if online { Some(&db_list) } else { None },
         archive_check,
         archive_copy,
         cfg_option_uint64(ConfigOption::BufferSize),
@@ -558,18 +693,31 @@ HINT: this may be a symptom of repository corruption!",
     );
 
     // If archive checking is enabled, every WAL segment needed to make the backup consistent
-    // must already be present. The backup cannot be trusted otherwise.
+    // must already be present. The backup cannot be trusted otherwise. Offline `archive-check`
+    // resolves to false (its config dependency is `online`), so `archive` is `None` there and the
+    // range is never walked.
     if let Some(info) = archive.as_ref() {
         check_archive_range(
             &repo_path,
             &stanza,
             &info.archive_id().log_text(),
-            &start,
-            &stop,
+            start
+                .as_ref()
+                .expect("an archive check requires the online start result"),
+            stop.as_ref()
+                .expect("an archive check requires the online stop result"),
             archive_timeout,
             pg_control.wal_segment_size,
         )?;
     }
+
+    // `LOG_INFO_FMT("new backup label = %s", ...)` (`backup.c:314`), logged before the manifest is
+    // finalised exactly as upstream does.
+    crate_log::log_info(
+        "command/backup/backup",
+        "cmdBackup",
+        &format!("new backup label = {label}"),
+    )?;
 
     finish_manifest(
         &storage,
@@ -591,6 +739,20 @@ HINT: this may be a symptom of repository corruption!",
             compress,
             repo_cipher: &repo_spec,
         },
+    )?;
+
+    // `LOG_INFO_FMT("%s backup size = %s, file total = %u", ...)` (`backup.c:318-321`). The size is
+    // the delta size the info entry just recorded.
+    let entry = info_backup.backup_data((info_backup.backup_data_total() - 1) as u32);
+    crate_log::log_info(
+        "command/backup/backup",
+        "cmdBackup",
+        &format!(
+            "{} backup size = {}, file total = {}",
+            backup_type_name(manifest.data.backup_type),
+            crate::archive::size_format(entry.backup_info_size_delta),
+            manifest.file_total()
+        ),
     )?;
 
     // Saving archive.info refreshes its timestamps so lifecycle rules do not remove it early.
@@ -808,6 +970,22 @@ fn select_prior_backup(
     // format >= 6, the shared key before that, none when the repository is unencrypted.
     let manifest_key = info_backup_cipher_spec_manifest(info_backup, &prior_label.log_text())?;
     let mut manifest = manifest_load_file_cipher(&path, &manifest_key)?;
+
+    // `LOG_INFO_FMT("last backup label = %s, version = %s", ...)` (`incr.c.inc:52-54`).
+    crate_log::log_info(
+        "command/backup/incr",
+        "backupBuildIncrPrior",
+        &format!(
+            "last backup label = {}, version = {}",
+            manifest
+                .data
+                .backup_label
+                .as_ref()
+                .map(|value| value.log_text())
+                .unwrap_or_default(),
+            manifest.data.backrest_version.log_text()
+        ),
+    )?;
 
     // Older manifests may not carry a reference list; the loaded prior still belongs to its own
     // backup set, so make sure its label is present before it is copied into the new manifest.

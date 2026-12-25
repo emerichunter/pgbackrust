@@ -878,21 +878,28 @@ pub fn stanza_cipher_pass_check_repo(
 /// reads the file (see the round brief): no SQL session is needed for it.
 ///
 /// # Errors
-/// `file-open` when `global/pg_control` cannot be read, or the upstream `pg_control` errors when
-/// the contents are not a supported control file.
+/// `file-missing` when `global/pg_control` does not exist (upstream's `storageGetP` throws
+/// `FileMissingError` for ENOENT), `file-open` when it exists but cannot be read, or the upstream
+/// `pg_control` errors when the contents are not a supported control file.
 pub fn pg_control_from_path(pg_path: &str) -> Result<PgControl> {
     let control_path = Path::new(pg_path).join("global").join("pg_control");
     let data = std::fs::read(&control_path).map_err(|error| {
         let err_no = error.raw_os_error().unwrap_or(0);
-        let message = if err_no == 2 {
-            format!(
-                "unable to open missing file '{}' for read",
-                control_path.display()
+        if err_no == 2 {
+            Error::throw(
+                error_type("file-missing"),
+                format!(
+                    "unable to open missing file '{}' for read",
+                    control_path.display()
+                ),
             )
         } else {
-            format!("unable to open file '{}' for read", control_path.display())
-        };
-        Error::throw_sys(error_type("file-open"), err_no, message)
+            Error::throw_sys(
+                error_type("file-open"),
+                err_no,
+                format!("unable to open file '{}' for read", control_path.display()),
+            )
+        }
     })?;
 
     let control_len = data.len().min(512);
