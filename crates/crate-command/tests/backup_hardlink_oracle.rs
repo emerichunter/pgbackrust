@@ -16,7 +16,7 @@ use crate_command::stanza::{RepoCipher, pg_control_from_path, stanza_create_repo
 use crate_crypto::spec::CipherSpec;
 use crate_postgres::client::PgClient;
 
-const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle-65a32af7";
+const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle-8a411902";
 const STANZA: &str = "test";
 const REPO_FORMAT: u32 = 5;
 

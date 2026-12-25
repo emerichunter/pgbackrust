@@ -18,6 +18,7 @@
 //! bytes stored in the repository (after compression/encryption). This module does the same; the
 //! oracle `verify` command recomputes both.
 
+use std::cmp::Ordering;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,6 +52,7 @@ use crate_storage::storage::{
     MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageFeature, StorageLinkType,
     storage_link_create, storage_path_exists, write_options_default,
 };
+use crate_storage::write::StorageWrite;
 use crate_types::String as PgString;
 use crate_types::buffer::Buffer;
 use crate_types::list::SortOrder;
@@ -124,9 +126,22 @@ pub fn cmd_backup() -> Result<()> {
         None
     };
 
-    // Bundling is out of scope for this round, but the option still gates the path-create branch
-    // exactly as upstream's `jobData.bundle` does (`process.c.inc:853`).
+    // Bundling (`--repo-bundle`, `process.c.inc:833-840`). `bundleSize` closes a bundle once the
+    // cumulative original size reaches it and `bundleLimit` is the largest file that may live in a
+    // bundle; a larger file is stored on its own repository path. The limit inherits the size type
+    // from `repo-bundle-size` but the generated option metadata carries no type for it, so it is
+    // parsed here like the other inherited size option.
     let bundle = cfg_option_bool(ConfigOption::RepoBundle);
+    let bundle_size = if bundle {
+        cfg_option_uint64(ConfigOption::RepoBundleSize)
+    } else {
+        0
+    };
+    let bundle_limit = if bundle {
+        cfg_option_uint64(ConfigOption::RepoBundleLimit)
+    } else {
+        0
+    };
 
     // Repository cipher, `cfgCipherSpecMainIdx()`. Its digest is unset because the format of the
     // file it opens decides the digest; the info files it encrypts supply their own. An unset
@@ -326,7 +341,7 @@ HINT: this may be a symptom of repository corruption!",
         timestamp_start,
         online,
         checksum_page,
-        false,
+        bundle,
         block_incr,
         block_incr_map.as_ref(),
         if exclude.is_empty() {
@@ -391,7 +406,10 @@ HINT: this may be a symptom of repository corruption!",
     let block_incr_size_super = if !block_incr {
         0
     } else if backup_type == BackupType::Full {
-        parse_size_option(&cfg_option_str(ConfigOption::RepoBlockSizeSuperFull))?
+        parse_size_option(
+            &cfg_option_str(ConfigOption::RepoBlockSizeSuperFull),
+            "repo-block-size-super-full",
+        )?
     } else {
         cfg_option_uint64(ConfigOption::RepoBlockSizeSuper)
     };
@@ -410,6 +428,9 @@ HINT: this may be a symptom of repository corruption!",
             cipher: &file_cipher,
             block_incr,
             block_incr_size_super,
+            bundle,
+            bundle_size,
+            bundle_limit,
             page_size: PgPageSize::from_u32(pg_control.block_size).ok_or_else(|| {
                 Error::throw(
                     error_type("format"),
@@ -650,7 +671,7 @@ fn backup_type_suffix(backup_type: BackupType) -> char {
 ///
 /// # Errors
 /// `option-invalid-value` when the value is not a number followed by a valid unit.
-fn parse_size_option(value: &str) -> Result<u64> {
+fn parse_size_option(value: &str, option_name: &str) -> Result<u64> {
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let size = bytes.len();
@@ -658,7 +679,7 @@ fn parse_size_option(value: &str) -> Result<u64> {
     let invalid = || {
         Error::throw(
             error_type("option-invalid-value"),
-            format!("'{value}' is not valid for 'repo-block-size-super-full' option"),
+            format!("'{value}' is not valid for '{option_name}' option"),
         )
     };
 
@@ -1164,11 +1185,10 @@ struct CopiedFile {
     page_checksum_result: Option<Vec<u8>>,
 }
 
-/// Inputs for [`copy_file`].
+/// Inputs for [`copy_file`]. The destination writer is passed separately so the same function
+/// serves a standalone repository file and one file inside a bundle.
 struct PlainCopy<'a> {
-    storage: &'a PosixStorage,
     source: &'a str,
-    repo_relative: &'a str,
     compress: CompressType,
     compress_level: i32,
     buffer_size: usize,
@@ -1177,13 +1197,11 @@ struct PlainCopy<'a> {
     page_checksum: Option<Box<dyn Filter>>,
 }
 
-fn copy_file(context: PlainCopy<'_>) -> Result<CopiedFile> {
+fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedFile> {
     use std::io::Read as _;
 
     let PlainCopy {
-        storage,
         source,
-        repo_relative,
         compress,
         compress_level,
         buffer_size,
@@ -1198,11 +1216,6 @@ fn copy_file(context: PlainCopy<'_>) -> Result<CopiedFile> {
             format!("unable to open file '{source}' for read"),
         )
     })?;
-
-    let opts = write_options_default();
-    let mut write = storage.new_write(repo_relative, &opts);
-    write.set_compression(None);
-    write.open()?;
 
     let encrypted = cipher.cipher_type() != CIPHER_TYPE_NONE;
 
@@ -1336,8 +1349,6 @@ fn copy_file(context: PlainCopy<'_>) -> Result<CopiedFile> {
         }
     }
 
-    write.close()?;
-
     // The page checksum filter produces its result pack only after every byte has been processed
     // (`pageChecksumResult`, file.c.inc:519-524).
     let page_checksum_result = page_checksum.as_mut().and_then(|filter| filter.result());
@@ -1368,6 +1379,14 @@ struct CopyManifestFiles<'a> {
     cipher: &'a CipherSpec,
     block_incr: bool,
     block_incr_size_super: u64,
+    /// `jobData.bundle` — is bundling enabled (`process.c.inc:825`)?
+    bundle: bool,
+    /// `jobData.bundleSize` — close a bundle once the cumulative original size reaches it
+    /// (`process.c.inc:826`).
+    bundle_size: u64,
+    /// `jobData.bundleLimit` — the largest original size a file may have to be bundled
+    /// (`process.c.inc:827`).
+    bundle_limit: u64,
     /// Page size from `pg_control`, the filter's `pageSize` argument (`backup.c:141`).
     page_size: PgPageSize,
     /// `pg_control.segmentPageTotal`, the filter's `segmentPageTotal` argument.
@@ -1391,6 +1410,9 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         cipher,
         block_incr,
         block_incr_size_super,
+        bundle,
+        bundle_size,
+        bundle_limit,
         page_size,
         segment_page_total,
         page_header_check,
@@ -1403,6 +1425,11 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
     // stores fresh in this backup is tagged with it.
     let reference = manifest.reference_list.size().saturating_sub(1);
 
+    // Schedule every file that will be copied, in manifest (name) order. Missing files are removed
+    // from the manifest at the end and are never scheduled. Whether a file is copied is decided
+    // once here so the ordering comparators and the copy itself see the same set.
+    let mut jobs: Vec<CopyJob> = Vec::new();
+    let mut size_total = 0u64;
     for idx in 0..manifest.file_total() {
         let file = manifest.file(idx as u32).clone();
         if !file.copy {
@@ -1432,136 +1459,89 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             }
         }
 
-        // A block-incremental file is copied through the block-incremental filter into a `.pgbi`
-        // file: the super block list followed by the block map. The map of the prior backup, when
-        // the file has one, is read from the prior backup's `.pgbi` file so unchanged blocks can
-        // be stored as references instead of being copied again.
-        if block_incr && file.block_incr_size > 0 {
-            let prior_map = match file.reference.as_ref() {
-                Some(prior_label) if file.block_incr_map_size > 0 => {
-                    let prior_relative = format!(
-                        "{backup_dir}/{}/{}{}",
-                        prior_label.log_text(),
-                        file.name.log_text(),
-                        BACKUP_BLOCK_INCR_EXT
-                    );
-                    let offset = file.size_repo - file.block_incr_map_size;
-                    Some(read_repo_range(
-                        storage,
-                        &prior_relative,
-                        offset,
-                        file.block_incr_map_size,
-                        cipher,
-                    )?)
-                }
-                _ => None,
-            };
+        // A file is bundled when bundling is enabled, the file is not block incremental and its
+        // original size fits the bundle limit (`process.c.inc:400-410`). Block incremental files
+        // are written on their own in this round; the combined block-incremental + bundle write
+        // path is a separate round.
+        let block_incr_file = block_incr && file.block_incr_size > 0;
+        let bundled = bundle && !block_incr_file && file.size_original <= bundle_limit;
 
-            let repo_relative = format!(
-                "{backup_path}/{}{}",
-                file.name.log_text(),
-                BACKUP_BLOCK_INCR_EXT
-            );
-            let copied = copy_file_block_incr(BlockIncrCopy {
-                storage,
-                source: &source,
-                repo_relative: &repo_relative,
-                compress,
-                compress_level,
-                cipher,
-                block_size: file.block_incr_size as usize,
-                checksum_size: file.block_incr_checksum_size as usize,
-                super_size: block_incr_size_super,
-                reference,
-                prior_map,
-                buffer_size,
-                page_checksum: file.checksum_page.then(|| {
-                    page_checksum_new(
-                        segment_number(&manifest_path_pg(&file.name).log_text()),
-                        segment_page_total,
-                        page_size,
-                        page_header_check,
-                        source.as_bytes(),
-                    )
-                }),
-            })?;
+        size_total += file.size_original;
+        jobs.push(CopyJob {
+            idx,
+            name: file.name.bytes().to_vec(),
+            size: file.size,
+            size_original: file.size_original,
+            timestamp: file.timestamp,
+            reference: file.reference.as_ref().map(|r| r.bytes().to_vec()),
+            prior_bundle_id: file.bundle_id,
+            prior_bundle_offset: file.bundle_offset,
+            block_incr: block_incr_file,
+            bundled,
+        });
+    }
 
-            let mut updated = file.clone();
-            updated.size = copied.raw_size;
-            updated.size_original = copied.raw_size;
-            updated.size_repo = copied.repo_size;
-            updated.checksum_sha1 = Some(copied.raw_checksum);
-            updated.checksum_repo_sha1 = Some(copied.repo_checksum);
-            updated.reference = None;
-            updated.block_incr_map_size = copied.map_size;
+    // Distribute the jobs over the processing queues, one per target (`backupProcessQueue`): the
+    // pg_data target first, then each tablespace. Bundles never span queues. Upstream draws jobs
+    // round-robin from the queues; with the default `process-max=1` it drains them in order, which
+    // this single-process port reproduces.
+    let prefixes = queue_prefixes(manifest);
+    let mut queues: Vec<Vec<CopyJob>> = (0..prefixes.len().max(1)).map(|_| Vec::new()).collect();
+    for job in jobs {
+        let queue = prefixes
+            .iter()
+            .position(|prefix| job.name.starts_with(prefix))
+            .unwrap_or(0);
+        queues[queue].push(job);
+    }
 
-            let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
-                &source,
-                copied.raw_size,
-                page_size,
-                copied.page_checksum_result.as_deref(),
-                checksum_page_error,
-                &mut warning_total,
-            )?;
-            updated.checksum_page_error = checksum_page_error_flag;
-            updated.checksum_page_error_list = checksum_page_error_list;
+    let context = FileCopyCtx {
+        storage,
+        pg_base: pg_storage.base_path(),
+        backup_path,
+        backup_dir,
+        compress,
+        compress_level,
+        buffer_size,
+        cipher,
+        block_incr,
+        block_incr_size_super,
+        bundle,
+        page_size,
+        segment_page_total,
+        page_header_check,
+        checksum_page_error,
+    };
 
-            manifest.file_update(&updated);
-            continue;
+    let mut bundle_id = 1u64;
+    let mut size_progress = 0u64;
+    for queue in queues.iter_mut() {
+        // The queue comparator orders the files and groups the bundled ones into bundles
+        // (`backupProcessQueueComparator` + `backupJobCallback`, process.c.inc:378-575).
+        for group in plan_queue(queue, bundle_size) {
+            if group[0].bundled {
+                copy_bundle(
+                    manifest,
+                    bundle_id,
+                    &group,
+                    &context,
+                    &mut warning_total,
+                    size_total,
+                    &mut size_progress,
+                )?;
+                bundle_id += 1;
+            } else {
+                copy_standalone_file(
+                    manifest,
+                    &group[0],
+                    &context,
+                    reference,
+                    &mut warning_total,
+                    size_total,
+                    &mut size_progress,
+                )?;
+            }
         }
-
-        let repo_relative = format!(
-            "{backup_path}/{}{}",
-            file.name.log_text(),
-            compress_ext(compress)
-        );
-
-        // Add the page checksum filter when the manifest flagged this relation file
-        // (`file.c.inc:356-363`). The filter sees the raw source bytes as they are read.
-        let page_checksum = if file.checksum_page {
-            Some(page_checksum_new(
-                segment_number(&manifest_path_pg(&file.name).log_text()),
-                segment_page_total,
-                page_size,
-                page_header_check,
-                source.as_bytes(),
-            ))
-        } else {
-            None
-        };
-
-        let copied = copy_file(PlainCopy {
-            storage,
-            source: &source,
-            repo_relative: &repo_relative,
-            compress,
-            compress_level,
-            buffer_size,
-            cipher,
-            page_checksum,
-        })?;
-
-        let mut updated = file.clone();
-        updated.size = copied.raw_size;
-        updated.size_original = copied.raw_size;
-        updated.size_repo = copied.repo_size;
-        updated.checksum_sha1 = Some(copied.raw_checksum);
-        updated.checksum_repo_sha1 = copied.repo_checksum;
-        updated.reference = None;
-
-        // Record the filter's result in the manifest and warn (or abort), `process.c.inc:223-309`.
-        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
-            &source,
-            copied.raw_size,
-            page_size,
-            copied.page_checksum_result.as_deref(),
-            checksum_page_error,
-            &mut warning_total,
-        )?;
-        updated.checksum_page_error = checksum_page_error_flag;
-        updated.checksum_page_error_list = checksum_page_error_list;
-
-        manifest.file_update(&updated);
     }
 
     for name in missing {
@@ -1579,6 +1559,472 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         )?;
     }
 
+    Ok(())
+}
+
+/// `MANIFEST_PATH_BUNDLE` — the directory bundled files are stored under
+/// (`info/manifest/manifest.h`).
+const MANIFEST_PATH_BUNDLE: &str = "bundle";
+
+/// One file scheduled for copy. Holds the fields both ordering comparators need so neither has to
+/// unpack the manifest repeatedly.
+#[derive(Clone)]
+struct CopyJob {
+    idx: usize,
+    name: Vec<u8>,
+    size: u64,
+    size_original: u64,
+    timestamp: i64,
+    reference: Option<Vec<u8>>,
+    prior_bundle_id: u64,
+    prior_bundle_offset: u64,
+    block_incr: bool,
+    bundled: bool,
+}
+
+/// Parameters shared by the standalone and bundled copies.
+struct FileCopyCtx<'a> {
+    storage: &'a PosixStorage,
+    pg_base: &'a str,
+    backup_path: &'a str,
+    backup_dir: &'a str,
+    compress: CompressType,
+    compress_level: i32,
+    buffer_size: usize,
+    cipher: &'a CipherSpec,
+    block_incr: bool,
+    block_incr_size_super: u64,
+    bundle: bool,
+    page_size: PgPageSize,
+    segment_page_total: u32,
+    page_header_check: bool,
+    checksum_page_error: bool,
+}
+
+/// The processing queue target prefixes. `backupProcessQueue` builds them as `pg_data/` followed
+/// by `<tablespace-target>/` for every target with a tablespace id (`process.c.inc:465-478`).
+fn queue_prefixes(manifest: &Manifest) -> Vec<Vec<u8>> {
+    let mut prefixes: Vec<Vec<u8>> = vec![b"pg_data/".to_vec()];
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.tablespace_id != 0 {
+            let mut prefix = target.name.bytes().to_vec();
+            prefix.push(b'/');
+            prefixes.push(prefix);
+        }
+    }
+    prefixes
+}
+
+/// `backupProcessQueueComparator()` (`process.c.inc:378-460`): unbundled files first (largest
+/// first, then name); bundled files by the prior backup they reference and its bundle location,
+/// then by age, then by name. A full backup has no references so its bundled files use the age
+/// ordering.
+fn queue_compare(a: &CopyJob, b: &CopyJob) -> Ordering {
+    // Order unbundled files (each copied as its own job) before bundled files.
+    if a.bundled != b.bundled {
+        return if a.bundled {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+
+    // Unbundled files by size descending, then name (deterministic; names are unique).
+    if !a.bundled {
+        return b
+            .size_original
+            .cmp(&a.size_original)
+            .then_with(|| a.name.cmp(&b.name));
+    }
+
+    // Bundled files that reference a prior backup group by reference, then prior bundle id, then
+    // prior offset. New files have no reference and sort last.
+    match (a.reference.as_deref(), b.reference.as_deref()) {
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (Some(x), Some(y)) => match x.cmp(y) {
+            Ordering::Equal => {}
+            other => return other,
+        },
+        (None, None) => {}
+    }
+
+    // Files based on the same prior backup: group by prior bundle id, then prior offset, so the
+    // reads the multi-read makes are in the order they are stored (`process.c.inc:421-437`).
+    if a.reference.is_some() {
+        match a.prior_bundle_id.cmp(&b.prior_bundle_id) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+        match a.prior_bundle_offset.cmp(&b.prior_bundle_offset) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+
+    // New files by age ascending, then name.
+    a.timestamp
+        .cmp(&b.timestamp)
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+/// `backupFileComparator()` (`protocol.c:40-104`): order the files within a bundle by block
+/// incremental first, then size ascending, then name. Block incremental files are not bundled in
+/// this round so the first term is constant, but it is kept so the order matches upstream once
+/// that path lands.
+fn bundle_compare(a: &CopyJob, b: &CopyJob) -> Ordering {
+    if a.block_incr != b.block_incr {
+        return if a.block_incr {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    a.size.cmp(&b.size).then_with(|| a.name.cmp(&b.name))
+}
+
+/// Order the files of one processing queue and group the bundled ones into bundles. Returns one
+/// group per copy job: a single element for an unbundled file, several for a bundle. Each bundle is
+/// closed once the cumulative original size reaches `bundle_size` (`process.c.inc:489-500`).
+fn plan_queue(queue: &[CopyJob], bundle_size: u64) -> Vec<Vec<CopyJob>> {
+    let mut ordered: Vec<CopyJob> = queue.to_vec();
+    ordered.sort_by(queue_compare);
+
+    let mut plan: Vec<Vec<CopyJob>> = Vec::new();
+    let mut idx = 0;
+    while idx < ordered.len() {
+        if !ordered[idx].bundled {
+            plan.push(vec![ordered[idx].clone()]);
+            idx += 1;
+        } else {
+            let mut members: Vec<CopyJob> = Vec::new();
+            let mut total = 0u64;
+            while idx < ordered.len() && ordered[idx].bundled {
+                total += ordered[idx].size_original;
+                members.push(ordered[idx].clone());
+                idx += 1;
+                if total >= bundle_size {
+                    break;
+                }
+            }
+            plan.push(members);
+        }
+    }
+    plan
+}
+
+/// Emit `backupJobResult`'s per-file detail line (`process.c.inc:60-72`) when bundling is on. The
+/// bundle id and offset are the part this round adds; the rest of the line matches upstream's
+/// `backup file <path> (bundle <id>/<offset>, <size>, <pct>%) checksum <sha1>`.
+fn log_file_copied(
+    context: &FileCopyCtx<'_>,
+    source: &str,
+    bundle: Option<(u64, u64)>,
+    copy_size: u64,
+    copy_checksum: &[u8],
+    size_progress: u64,
+    size_total: u64,
+) -> Result<()> {
+    if !context.bundle {
+        return Ok(());
+    }
+
+    let bundle_part = match bundle {
+        Some((id, offset)) => format!("bundle {id}/{offset}, "),
+        None => String::new(),
+    };
+
+    let mut buffer = [0u8; 32];
+    let used = crate_types::cvt_pct_to_z(size_progress, size_total.max(1), &mut buffer, 32);
+    let pct = String::from_utf8_lossy(&buffer[..used]);
+
+    crate_log::log_detail(
+        "command/backup/file",
+        "backupFile",
+        &format!(
+            "backup file {source} ({bundle_part}{}, {pct}%) checksum {}",
+            crate::archive::size_format(copy_size),
+            crate_types::encode_hex(copy_checksum).log_text()
+        ),
+    )
+}
+
+/// Copy one file to its own repository path, the block-incremental single-file path included.
+fn copy_standalone_file(
+    manifest: &mut Manifest,
+    job: &CopyJob,
+    context: &FileCopyCtx<'_>,
+    reference: u32,
+    warning_total: &mut usize,
+    size_total: u64,
+    size_progress: &mut u64,
+) -> Result<()> {
+    let file = manifest.file(job.idx as u32).clone();
+    let source = manifest_source_path(context.pg_base, &file.name);
+
+    // A block-incremental file is copied through the block-incremental filter into a `.pgbi` file:
+    // the super block list followed by the block map. The map of the prior backup, when the file
+    // has one, is read from the prior backup's file so unchanged blocks can be stored as references
+    // instead of being copied again.
+    if context.block_incr && file.block_incr_size > 0 {
+        let prior_map = match file.reference.as_ref() {
+            Some(prior_label) if file.block_incr_map_size > 0 => {
+                let prior_relative = format!(
+                    "{}/{}/{}{}",
+                    context.backup_dir,
+                    prior_label.log_text(),
+                    file.name.log_text(),
+                    BACKUP_BLOCK_INCR_EXT
+                );
+                let offset = file.size_repo - file.block_incr_map_size;
+                Some(read_repo_range(
+                    context.storage,
+                    &prior_relative,
+                    offset,
+                    file.block_incr_map_size,
+                    context.cipher,
+                )?)
+            }
+            _ => None,
+        };
+
+        let repo_relative = format!(
+            "{}/{}{}",
+            context.backup_path,
+            file.name.log_text(),
+            BACKUP_BLOCK_INCR_EXT
+        );
+        let copied = copy_file_block_incr(BlockIncrCopy {
+            storage: context.storage,
+            source: &source,
+            repo_relative: &repo_relative,
+            compress: context.compress,
+            compress_level: context.compress_level,
+            cipher: context.cipher,
+            block_size: file.block_incr_size as usize,
+            checksum_size: file.block_incr_checksum_size as usize,
+            super_size: context.block_incr_size_super,
+            reference,
+            prior_map,
+            buffer_size: context.buffer_size,
+            page_checksum: file.checksum_page.then(|| {
+                page_checksum_new(
+                    segment_number(&manifest_path_pg(&file.name).log_text()),
+                    context.segment_page_total,
+                    context.page_size,
+                    context.page_header_check,
+                    source.as_bytes(),
+                )
+            }),
+        })?;
+
+        let mut updated = file.clone();
+        updated.size = copied.raw_size;
+        updated.size_original = copied.raw_size;
+        updated.size_repo = copied.repo_size;
+        updated.checksum_sha1 = Some(copied.raw_checksum);
+        updated.checksum_repo_sha1 = Some(copied.repo_checksum);
+        updated.reference = None;
+        updated.block_incr_map_size = copied.map_size;
+
+        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+            &source,
+            copied.raw_size,
+            context.page_size,
+            copied.page_checksum_result.as_deref(),
+            context.checksum_page_error,
+            warning_total,
+        )?;
+        updated.checksum_page_error = checksum_page_error_flag;
+        updated.checksum_page_error_list = checksum_page_error_list;
+
+        let checksum = updated
+            .checksum_sha1
+            .clone()
+            .expect("a copied file has a checksum");
+        *size_progress += file.size_original;
+        log_file_copied(
+            context,
+            &source,
+            None,
+            copied.raw_size,
+            &checksum,
+            *size_progress,
+            size_total,
+        )?;
+        manifest.file_update(&updated);
+        return Ok(());
+    }
+
+    let repo_relative = format!(
+        "{}/{}{}",
+        context.backup_path,
+        file.name.log_text(),
+        compress_ext(context.compress)
+    );
+
+    // Add the page checksum filter when the manifest flagged this relation file
+    // (`file.c.inc:356-363`). The filter sees the raw source bytes as they are read.
+    let page_checksum = if file.checksum_page {
+        Some(page_checksum_new(
+            segment_number(&manifest_path_pg(&file.name).log_text()),
+            context.segment_page_total,
+            context.page_size,
+            context.page_header_check,
+            source.as_bytes(),
+        ))
+    } else {
+        None
+    };
+
+    let opts = write_options_default();
+    let mut write = context.storage.new_write(&repo_relative, &opts);
+    write.set_compression(None);
+    write.open()?;
+    let copied = copy_file(
+        &mut write,
+        PlainCopy {
+            source: &source,
+            compress: context.compress,
+            compress_level: context.compress_level,
+            buffer_size: context.buffer_size,
+            cipher: context.cipher,
+            page_checksum,
+        },
+    )?;
+    write.close()?;
+
+    // Record the filter's result in the manifest and warn (or abort), `process.c.inc:223-309`.
+    let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+        &source,
+        copied.raw_size,
+        context.page_size,
+        copied.page_checksum_result.as_deref(),
+        context.checksum_page_error,
+        warning_total,
+    )?;
+
+    *size_progress += file.size_original;
+    log_file_copied(
+        context,
+        &source,
+        None,
+        copied.raw_size,
+        &copied.raw_checksum,
+        *size_progress,
+        size_total,
+    )?;
+
+    let mut updated = file;
+    updated.size = copied.raw_size;
+    updated.size_original = copied.raw_size;
+    updated.size_repo = copied.repo_size;
+    updated.checksum_sha1 = Some(copied.raw_checksum);
+    updated.checksum_repo_sha1 = copied.repo_checksum;
+    updated.reference = None;
+    updated.checksum_page_error = checksum_page_error_flag;
+    updated.checksum_page_error_list = checksum_page_error_list;
+
+    manifest.file_update(&updated);
+    Ok(())
+}
+
+/// Write several files into one bundle (`<backup path>/bundle/<id>`), recording each file's offset
+/// in the manifest. The files are ordered by `backupFileComparator` first, so the offsets match
+/// upstream's even though the queue order is a different ordering (`process.c.inc:400-500`,
+/// `file.c.inc:495-560`).
+fn copy_bundle(
+    manifest: &mut Manifest,
+    bundle_id: u64,
+    members: &[CopyJob],
+    context: &FileCopyCtx<'_>,
+    warning_total: &mut usize,
+    size_total: u64,
+    size_progress: &mut u64,
+) -> Result<()> {
+    let mut ordered: Vec<CopyJob> = members.to_vec();
+    ordered.sort_by(bundle_compare);
+
+    // A bundle is a single repository file, stored without the per-file compression/cipher header
+    // of a standalone file only when the backup is block-incremental (`bundleRaw`). Whole-file
+    // bundles keep the gzip wrapper and the `Salted__` magic, exactly as `file.c.inc:390-410`
+    // decides from `bundleRaw || blockIncrSize != 0`.
+    let bundle_path = format!(
+        "{}/{}/{}",
+        context.backup_path, MANIFEST_PATH_BUNDLE, bundle_id
+    );
+    let opts = write_options_default();
+    let mut write = context.storage.new_write(&bundle_path, &opts);
+    write.set_compression(None);
+    write.open()?;
+
+    let mut offset = 0u64;
+    for job in &ordered {
+        let file = manifest.file(job.idx as u32).clone();
+        let source = manifest_source_path(context.pg_base, &file.name);
+        let page_checksum = if file.checksum_page {
+            Some(page_checksum_new(
+                segment_number(&manifest_path_pg(&file.name).log_text()),
+                context.segment_page_total,
+                context.page_size,
+                context.page_header_check,
+                source.as_bytes(),
+            ))
+        } else {
+            None
+        };
+
+        let copied = copy_file(
+            &mut write,
+            PlainCopy {
+                source: &source,
+                compress: context.compress,
+                compress_level: context.compress_level,
+                buffer_size: context.buffer_size,
+                cipher: context.cipher,
+                page_checksum,
+            },
+        )?;
+
+        *size_progress += file.size_original;
+        log_file_copied(
+            context,
+            &source,
+            Some((bundle_id, offset)),
+            copied.raw_size,
+            &copied.raw_checksum,
+            *size_progress,
+            size_total,
+        )?;
+
+        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+            &source,
+            copied.raw_size,
+            context.page_size,
+            copied.page_checksum_result.as_deref(),
+            context.checksum_page_error,
+            warning_total,
+        )?;
+
+        let mut updated = file;
+        updated.size = copied.raw_size;
+        updated.size_original = copied.raw_size;
+        updated.size_repo = copied.repo_size;
+        updated.checksum_sha1 = Some(copied.raw_checksum);
+        updated.checksum_repo_sha1 = copied.repo_checksum;
+        updated.reference = None;
+        updated.bundle_id = bundle_id;
+        updated.bundle_offset = offset;
+        updated.checksum_page_error = checksum_page_error_flag;
+        updated.checksum_page_error_list = checksum_page_error_list;
+
+        manifest.file_update(&updated);
+        offset += copied.repo_size;
+    }
+
+    write.close()?;
     Ok(())
 }
 
@@ -2414,6 +2860,82 @@ mod tests {
     use super::*;
     use crate_postgres::page::pg_page_checksum;
 
+    /// Build a copy job for the bundle-ordering fixture. The manifest index is irrelevant for the
+    /// ordering, so it is left at zero.
+    fn job(name: &str, size: u64, timestamp: i64, limit: u64) -> CopyJob {
+        CopyJob {
+            idx: 0,
+            name: name.as_bytes().to_vec(),
+            size,
+            size_original: size,
+            timestamp,
+            reference: None,
+            prior_bundle_id: 0,
+            prior_bundle_offset: 0,
+            block_incr: false,
+            bundled: size <= limit,
+        }
+    }
+
+    /// The bundle assignment of `backupTest.c`'s "online 11 full backup with tablespaces, bundles,
+    /// annotations" fixture (`testBackupValidate` / `TEST_RESULT_LOG`): with `repo-bundle-size` and
+    /// `repo-bundle-limit` both set to one page, the small files are grouped two bundles and the
+    /// two files larger than the limit stay unbundled. The fixture's copy log lists bundle 1 as
+    /// `postgresql.auto.conf`, `stuff.conf`, `bigish.dat` and bundle 2 as `PG_VERSION`,
+    /// `postgresql.conf`, `global/pg_control`.
+    #[test]
+    fn bundle_plan_matches_upstream_fixture() {
+        let limit = 8192u64;
+        let queue = vec![
+            job("pg_data/postgresql.auto.conf", 12, -72_400_000, limit),
+            job("pg_data/stuff.conf", 12, -72_400_000, limit),
+            job("pg_data/bigish.dat", 8191, -72_399_999, limit),
+            job("pg_data/PG_VERSION", 2, -200_000, limit),
+            job("pg_data/postgresql.conf", 11, -2_400_000, limit),
+            job("pg_data/global/pg_control", 8192, 0, limit),
+            // Larger than the limit: each is its own unbundled job, largest first.
+            job("pg_data/base/1/2", 24_576, -1_000_000, limit),
+            job("pg_data/base/1/1", 8207, -1_000_000, limit),
+        ];
+
+        let plan = plan_queue(&queue, 8192);
+
+        // Unbundled files first, largest first.
+        assert_eq!(plan.len(), 4, "two unbundled files and two bundles");
+        assert!(!plan[0][0].bundled);
+        assert_eq!(plan[0][0].name, b"pg_data/base/1/2");
+        assert!(!plan[1][0].bundled);
+        assert_eq!(plan[1][0].name, b"pg_data/base/1/1");
+
+        // Bundle 1: the two oldest small files, then bigish.dat which reaches the bundle size
+        // (12 + 12 + 8191 >= 8192). Within the bundle the offsets follow the file comparator.
+        let mut bundle1 = plan[2].clone();
+        assert!(bundle1.iter().all(|j| j.bundled));
+        bundle1.sort_by(bundle_compare);
+        assert_eq!(
+            bundle1.iter().map(|j| j.name.clone()).collect::<Vec<_>>(),
+            vec![
+                b"pg_data/postgresql.auto.conf".to_vec(),
+                b"pg_data/stuff.conf".to_vec(),
+                b"pg_data/bigish.dat".to_vec(),
+            ],
+        );
+
+        // Bundle 2: the three remaining small files, size ascending.
+        let mut bundle2 = plan[3].clone();
+        assert!(bundle2.iter().all(|j| j.bundled));
+        bundle2.sort_by(bundle_compare);
+        assert_eq!(
+            bundle2.iter().map(|j| j.name.clone()).collect::<Vec<_>>(),
+            vec![
+                b"pg_data/PG_VERSION".to_vec(),
+                b"pg_data/postgresql.conf".to_vec(),
+                b"pg_data/global/pg_control".to_vec(),
+            ],
+            "within a bundle, files sort by size ascending then name"
+        );
+    }
+
     #[test]
     fn lz4_compress_level_is_rejected_outside_upstream_range() {
         for level in [-6, 13] {
@@ -2533,6 +3055,9 @@ mod tests {
                 cipher: &CipherSpec::none(),
                 block_incr: false,
                 block_incr_size_super: 0,
+                bundle: false,
+                bundle_size: 0,
+                bundle_limit: 0,
                 page_size: PgPageSize::Size8KiB,
                 segment_page_total: 131_072,
                 page_header_check: true,
@@ -2650,6 +3175,9 @@ mod tests {
                 cipher: &CipherSpec::none(),
                 block_incr: false,
                 block_incr_size_super: 0,
+                bundle: false,
+                bundle_size: 0,
+                bundle_limit: 0,
                 page_size: PgPageSize::Size8KiB,
                 segment_page_total: 131_072,
                 page_header_check: true,
@@ -2723,6 +3251,9 @@ mod tests {
                 cipher: &CipherSpec::none(),
                 block_incr: false,
                 block_incr_size_super: 0,
+                bundle: false,
+                bundle_size: 0,
+                bundle_limit: 0,
                 page_size: PgPageSize::Size8KiB,
                 segment_page_total: 131_072,
                 page_header_check: true,
