@@ -226,6 +226,10 @@ fn remote_ssh_loopback_round_trip() {
     ];
     crate_config::load::cfg_load(&args);
 
+    // The protocol helper builds the SSH invocation but does not execute it; this is the production
+    // executor, the same one the `pgbackrust` binary installs (AGENTS.md round 76-repair).
+    crate_command::async_exec::install_remote_transport_spawner();
+
     match protocol_remote_get(ProtocolStorageType::Repo, 0, true) {
         Ok(Some(_client)) => {
             // The noop handshake was answered across a real SSH connection.

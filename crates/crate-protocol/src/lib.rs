@@ -49,10 +49,11 @@ pub mod server;
 
 pub use client::{ProtocolClient, ProtocolClientSession, pack_new};
 pub use helper::{
-    ProtocolIoServer, ProtocolLocalWorker, ProtocolSocketServer, ProtocolSocketSession,
-    pg_is_local, pg_is_local_verify, protocol_free, protocol_helper_free, protocol_keep_alive,
+    CommandSpec, ProtocolIoServer, ProtocolLocalWorker, ProtocolSocketServer,
+    ProtocolSocketSession, RemoteTransportSpawner, TransportProcess, pg_is_local,
+    pg_is_local_verify, protocol_free, protocol_helper_free, protocol_keep_alive,
     protocol_local_get, protocol_local_worker_set, protocol_remote_get, protocol_remote_param,
-    protocol_remote_param_ssh, protocol_server, repo_is_local,
+    protocol_remote_param_ssh, protocol_server, remote_transport_spawner_set, repo_is_local,
 };
 pub use parallel::{
     ProtocolParallel, ProtocolParallelJobProvider, protocol_parallel_client_add,

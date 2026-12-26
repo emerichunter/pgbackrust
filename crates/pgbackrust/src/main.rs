@@ -75,6 +75,12 @@ fn main() {
 /// its failure reaches the shared error formatter. A command with no handler yet produces the
 /// upstream error for an unsupported command (`invalid command '<name>'`, code 48).
 fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
+    // The protocol helper builds the remote SSH invocation but does not execute it: process
+    // execution belongs to the command layer (`crate-command::async_exec`, AGENTS.md round
+    // 76-repair). Install the executor on the thread that drives every command, so a remote
+    // repository or PostgreSQL host can be reached exactly as upstream reaches it.
+    crate_command::async_exec::install_remote_transport_spawner();
+
     // Loading the configuration initializes logging and opens the command's log file
     // (`cfgLoad()` in load.c). Then the begin row is emitted, and on every exit path the end row
     // follows (`cmdBegin()`/`cmdEnd()`). `help` and `version` load the configuration too: the

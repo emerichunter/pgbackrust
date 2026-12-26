@@ -9,11 +9,13 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use crate_format::format::{PROJECT_NAME, PROJECT_VERSION};
 use crate_protocol::{
-    ProtocolStorageType, protocol_free, protocol_remote_get, protocol_remote_param_ssh,
+    CommandSpec, ProtocolStorageType, TransportProcess, protocol_free, protocol_remote_get,
+    protocol_remote_param_ssh, remote_transport_spawner_set,
 };
 
 /// Serialises the tests that publish the global configuration.
@@ -36,6 +38,10 @@ fn temp_root(name: &str) -> PathBuf {
 
 /// Load a `backup` main-role config with the given extra arguments.
 fn load_conf(root: &Path, extra: &[String]) {
+    // Every test that loads a config may start a transport; the shim is per-thread, so install it
+    // on the calling test's thread.
+    install_test_spawner();
+
     let conf = root.join("pgbackrest.conf");
     std::fs::write(
         &conf,
@@ -68,6 +74,34 @@ fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
 /// Whether a pid is still alive (`/proc` on Linux).
 fn pid_alive(pid: i32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Install a spawner that really starts the transport, exactly as the command layer does in
+/// production (`crate_command::async_exec::install_remote_transport_spawner`). Upstream's
+/// `protocolRemoteExec` is "a separate function solely so that it can be shimmed during testing"
+/// (`src/protocol/helper.c:655`); this test owns the shim, and it spawns a real process so the
+/// failure and cleanup paths below are exercised rather than simulated.
+fn install_test_spawner() {
+    remote_transport_spawner_set(std::sync::Arc::new(|spec| {
+        let mut builder = std::process::Command::new(&spec.command);
+        builder.args(&spec.param);
+        builder
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = builder.spawn()?;
+        let stdin = child.stdin.take().expect("child stdin is piped");
+        let stdout = child.stdout.take().expect("child stdout is piped");
+        let stderr = child.stderr.take();
+
+        Ok(TransportProcess {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +197,65 @@ fn ssh_invocation_omits_port_when_unset() {
 
     assert_eq!(param[6], "pgbackrest@repo.example.com");
     assert!(!param.contains(&"-p".to_string()));
+}
+
+/// The helper hands the *exact* command line it built to the spawner: the configured `cmd-ssh` and
+/// the argument list `protocol_remote_param_ssh` returns. Without this, the parameter-builder test
+/// could stay green while `remote_ssh_open` passed a drifted command to the executor.
+#[test]
+fn remote_helper_hands_the_exact_ssh_command_to_the_spawner() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    protocol_free();
+    let root = temp_root("handoff");
+
+    load_conf(
+        &root,
+        &[
+            "--stanza=test".to_string(),
+            "--repo-host=repo.example.com".to_string(),
+            "--repo-host-user=pgbackrest".to_string(),
+            "--repo-host-port=2222".to_string(),
+            "--cmd-ssh=/usr/bin/pgbackrest-ssh".to_string(),
+        ],
+    );
+
+    let expected_param = protocol_remote_param_ssh(ProtocolStorageType::Repo, 0);
+
+    // Replace the default shim with one that records the description and starts a real (but
+    // short-lived) process, so the helper's handoff happens on a real spawn path.
+    let captured: Arc<Mutex<Option<CommandSpec>>> = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&captured);
+    remote_transport_spawner_set(Arc::new(move |spec: &CommandSpec| {
+        *sink.lock().unwrap() = Some(spec.clone());
+
+        let mut builder = std::process::Command::new("/bin/true");
+        builder
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = builder.spawn()?;
+
+        Ok(TransportProcess {
+            stdin: child.stdin.take().expect("child stdin is piped"),
+            stdout: child.stdout.take().expect("child stdout is piped"),
+            stderr: child.stderr.take(),
+            child,
+        })
+    }));
+
+    // The greeting handshake fails (the child writes nothing), but the helper must have built and
+    // handed over the exact command first.
+    let _ = protocol_remote_get(ProtocolStorageType::Repo, 0, true);
+
+    let spec = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the spawner was called with the command");
+    assert_eq!(spec.command, "/usr/bin/pgbackrest-ssh");
+    assert_eq!(spec.param, expected_param);
+
+    protocol_free();
 }
 
 // ---------------------------------------------------------------------------

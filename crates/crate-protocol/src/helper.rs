@@ -20,8 +20,10 @@
 //! The local half — [`protocol_local_get`], the local branch of [`protocol_helper_free`] and the
 //! local worker pair — is complete and tested. The remote half (`protocolRemoteGet`, the remote
 //! branch of the free and keep-alive paths, and the SSH/TLS transport in `src/protocol/helper.c`)
-//! is ported here too: [`protocol_remote_get`] builds the SSH invocation upstream builds, spawns
-//! the transport, drives the protocol over its standard input/output, and caches one client per
+//! is ported here too: [`protocol_remote_get`] builds the SSH invocation upstream builds, hands it
+//! to a registered [`RemoteTransportSpawner`] (process execution belongs to the command layer;
+//! upstream's `protocolRemoteExec` is "a separate function solely so that it can be shimmed during
+//! testing"), drives the protocol over the child's standard input/output, and caches one client per
 //! `(storage type, host, process)`. The remote process is a real child process (upstream `ssh`
 //! running the same binary in the `remote` command role), so a repository on another host works
 //! exactly as it does upstream.
@@ -32,7 +34,7 @@ use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -526,6 +528,56 @@ impl RemoteHostType {
     }
 }
 
+/// The description of the transport process the helper wants executed (`execNew()`).
+///
+/// Upstream `protocolRemoteExec` builds this — the executable and its parameter list — and hands it
+/// to `execOpen()`. PgBackRust keeps the description here and hands it to a registered
+/// [`RemoteTransportSpawner`], because process execution belongs to the command layer (AGENTS.md
+/// round 76-repair): this crate speaks the protocol, it does not spawn. The pipes are always the
+/// child's standard input, output and error, exactly the descriptors `execOpen()` opens
+/// (`exec.c:333-382`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// The executable to run (`cmd-ssh` for the SSH remote).
+    pub command: String,
+    /// The argument list (`protocolRemoteParamSsh` for the SSH remote).
+    pub param: Vec<String>,
+}
+
+/// A live transport process and the pipes the protocol runs over (`Exec` after `execOpen()`).
+#[derive(Debug)]
+pub struct TransportProcess {
+    /// The spawned child process.
+    pub child: Child,
+    /// The child's standard input (the client writes the protocol here).
+    pub stdin: ChildStdin,
+    /// The child's standard output (the client reads the protocol here).
+    pub stdout: ChildStdout,
+    /// The child's standard error, read for the error text when it exits.
+    pub stderr: Option<ChildStderr>,
+}
+
+/// Spawn the transport described by a [`CommandSpec`].
+///
+/// The real implementation lives in the command layer (`crate_command::async_exec`), the one place
+/// process execution is permitted; tests register a double. This is the Rust equivalent of upstream
+/// `protocolRemoteExec`, which is "a separate function solely so that it can be shimmed during
+/// testing" (`src/protocol/helper.c:655`).
+pub type RemoteTransportSpawner =
+    dyn Fn(&CommandSpec) -> std::io::Result<TransportProcess> + Send + Sync;
+
+thread_local! {
+    /// Spawner used to start a remote transport (`protocolRemoteExec` shim). Thread-local for the
+    /// same reason the client cache is: a command drives the helper from one thread.
+    static REMOTE_SPAWNER: RefCell<Option<Arc<RemoteTransportSpawner>>> = const { RefCell::new(None) };
+}
+
+/// Register the spawner used by [`protocol_remote_get`] to start a remote transport
+/// (`protocolRemoteExec` shim).
+pub fn remote_transport_spawner_set(spawner: Arc<RemoteTransportSpawner>) {
+    REMOTE_SPAWNER.with(|slot| *slot.borrow_mut() = Some(spawner));
+}
+
 /// A value placed in the option replacement map (`cfgExecParam`'s `optionReplace`).
 #[derive(Clone, Debug)]
 enum ReplaceValue {
@@ -724,16 +776,33 @@ type RemoteIo = (Rc<RefCell<RemoteChild>>, Box<dyn IoRead>, Box<dyn IoWrite>);
 ///
 /// The command is `cmd-ssh` (`ssh` by default) with the option list from
 /// [`protocol_remote_param_ssh`]; the protocol runs over the child's standard input/output exactly
-/// as upstream runs it over the exec'd process.
+/// as upstream runs it over the exec'd process. The command description is handed to the registered
+/// [`RemoteTransportSpawner`]; this crate builds it but does not execute it.
+///
+/// # Errors
+/// `assert` when no spawner is registered, and the upstream execute/102 error when the transport
+/// cannot be executed.
 fn remote_ssh_open(command: &str, param: &[String], name: &str) -> crate_error::Result<RemoteIo> {
-    let mut builder = Command::new(command);
-    builder.args(param);
-    builder
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let spawner = REMOTE_SPAWNER
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| {
+            Error::throw(
+                error_type(name::ASSERT),
+                "remote transport spawner is not set",
+            )
+        })?;
 
-    let mut child = builder.spawn().map_err(|error| {
+    let spec = CommandSpec {
+        command: command.to_string(),
+        param: param.to_vec(),
+    };
+
+    let TransportProcess {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    } = spawner(&spec).map_err(|error| {
         // Upstream forks and execs; a failed exec prints to stderr and exits with the execute
         // error code. Reproduce both halves without a fork.
         let errno = error.raw_os_error().unwrap_or(0);
@@ -745,10 +814,6 @@ fn remote_ssh_open(command: &str, param: &[String], name: &str) -> crate_error::
             ),
         )
     })?;
-
-    let stdout = child.stdout.take().expect("child stdout is piped");
-    let stdin = child.stdin.take().expect("child stdin is piped");
-    let stderr = child.stderr.take();
 
     let process = Rc::new(RefCell::new(RemoteChild {
         child,
