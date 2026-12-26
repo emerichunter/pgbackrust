@@ -89,7 +89,16 @@ fn main() {
     let mut args = vec!["pgbackrust".to_string()];
     args.extend(std::env::args().skip(1));
     crate_config::load::cfg_load(&args);
+    // The role process owns no command lock by default, but `cmdRemote` (process 0 of a
+    // remote-required command) acquires one through `cmdLockAcquireP`, which needs the module
+    // initialized from `lock-path`/`exec-id`.
+    crate_command::lock::cmd_lock_init();
     if let Err(error) = crate_command::command::cmd_begin_try() {
+        let _ = crate_command::command::cmd_exit_error(&error);
+        process::exit(error.to_exit_status());
+    }
+    // `cfgLoadUpdateOption()`'s warnings run after the begin row (`config/load.c:551-560`).
+    if let Err(error) = crate_command::command::cmd_load_warnings() {
         let _ = crate_command::command::cmd_exit_error(&error);
         process::exit(error.to_exit_status());
     }
@@ -138,6 +147,9 @@ fn main() {
 
     // `protocolFree()`: drop the cached protocol clients so the worker threads join.
     crate_protocol::protocol_free();
+
+    // Release any lock the remote role acquired (`exitSafe()`, `command/exit.c:170-173`).
+    let _ = crate_command::lock::cmd_lock_release_p(true);
 
     if let Err(error) = result {
         let _ = crate_command::command::cmd_exit_error(&error);

@@ -55,6 +55,14 @@ pub fn cmd_init() {
     *TIME_BEGIN.lock().unwrap() = crate_log::time::time_msec();
 }
 
+/// Initialize the statistics collector (`statInit()`, `main.c:84`).
+///
+/// Called at process start before the configuration loads, so [`cmd_end_try`] can render the
+/// `statistics:` detail line when any counters were incremented.
+pub fn cmd_stat_init() {
+    crate_common::stat::stat_init();
+}
+
 // ──── cmdBegin ─────────────────────────────────────────────────────────
 
 /// Begin the command: log the command name, version, and options.
@@ -98,8 +106,8 @@ pub fn cmd_begin_try() -> Result<()> {
         )?;
     }
 
-    cmd_load_warnings()?;
-
+    // `cfgLoadUpdateOption()`'s warnings run from [`cmd_load_warnings`] after the command lock is
+    // acquired (`config/load.c:551-560`), so a run that fails to take the lock never emits them.
     Ok(())
 }
 
@@ -334,6 +342,15 @@ pub fn cmd_end_try(error_message: Option<&str>) -> Result<()> {
 
     // Skip this log message if it won't be output
     if crate_log::log_any(level) {
+        // Output statistics if there are any (`cmdEnd()`, `command.c:207-214`).
+        if let Some(stat_json) = crate_common::stat::stat_to_json() {
+            crate_log::log_detail(
+                "command/command.c",
+                "cmdEnd",
+                &format!("statistics: {}", stat_json.log_text()),
+            )?;
+        }
+
         let role_name = config::cfg_command_role_name();
 
         let message = if let Some(msg) = error_message {

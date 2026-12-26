@@ -14,9 +14,11 @@
 
 use std::cell::Cell;
 
+use crate_common::lock as common_lock;
 use crate_config::config::{
-    LockType, cfg_lock_type, cfg_option_group_idx_default, cfg_option_group_idx_to_key,
-    cfg_option_group_idx_total, cfg_option_lst, cfg_option_str, cfg_option_test,
+    LockType, cfg_command_help, cfg_lock_required, cfg_lock_type, cfg_option_group_idx_default,
+    cfg_option_group_idx_to_key, cfg_option_group_idx_total, cfg_option_lst, cfg_option_str,
+    cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type};
@@ -124,61 +126,55 @@ pub fn cmd_lock_list() -> Vec<String> {
     result
 }
 
-/// The lock-file backend seam (`lockAcquire`/`lockRelease`, `common/lock.c`).
-struct CmdLockFileOps {
-    /// Lock directory (`lock-path`).
-    lock_path: String,
-    /// Files this process created and must remove on release.
-    files: Vec<String>,
+/// The lock backend: the real `common/lock.c` primitive in `crate-common`. This is the seam that
+/// makes the command lock interoperable with the reference pgBackRest binary — the `flock(2)` on
+/// the shared `.lock` file, not an `O_CREAT|O_EXCL` file that only our own runs respect.
+pub(crate) struct CommonLockOps;
+
+impl LockOps for CommonLockOps {
+    fn acquire(&mut self, lock_name: &str, return_on_no_lock: bool) -> Result<bool> {
+        if !common_lock::lock_is_initialized() {
+            cmd_lock_init();
+        }
+        common_lock::lock_acquire(lock_name, return_on_no_lock)
+    }
+
+    fn release(&mut self, return_on_no_lock: bool) -> Result<bool> {
+        common_lock::lock_release(return_on_no_lock)
+    }
 }
 
-impl LockOps for CmdLockFileOps {
-    fn acquire(&mut self, lock_name: &str, return_on_no_lock: bool) -> Result<bool> {
-        // `lockAcquire()` resolves the lock file through the lock storage, which creates the lock
-        // path. A failure there is the upstream `PathCreateError`.
-        if let Err(error) = std::fs::create_dir_all(&self.lock_path) {
-            return Err(Error::throw_sys(
-                error_type("path-create"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to create path '{}'", self.lock_path),
-            ));
-        }
+/// Initialize the lock module for this process (`lockInit()`, `cfgLoad()` calls it,
+/// `config/load.c:551-553`).
+///
+/// `lock-path` and the process `exec-id` are read from the loaded configuration. main (and the
+/// role-command server) call this once per command, before any lock is acquired. `lock-path` is
+/// only valid for commands that can lock, so a command without it (e.g. `repo-get`) skips
+/// initialization, matching `cfgOptionTest(cfgOptLockPath)`.
+pub fn cmd_lock_init() {
+    if cfg_option_test(ConfigOption::LockPath) {
+        common_lock::lock_init(
+            &cfg_option_str(ConfigOption::LockPath),
+            &cfg_option_str(ConfigOption::ExecId),
+        );
+    }
+}
 
-        let path = format!("{}/{lock_name}", self.lock_path);
-
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => {
-                self.files.push(path);
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if return_on_no_lock {
-                    Ok(false)
-                } else {
-                    Err(Error::throw(
-                        error_type("lock-acquire"),
-                        format!("lock file '{path}' already exists"),
-                    ))
-                }
-            }
-            Err(error) => Err(Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open lock file '{path}'"),
-            )),
-        }
+/// Acquire the command lock when the command requires one (`cfgLoad()`, `config/load.c:556-557`).
+///
+/// Upstream gates this on `cfgLockType() != lockTypeNone && !cfgCommandHelp() && cfgLockRequired()`,
+/// so a command with no lock — or a `help` invocation — never takes one. The lock is acquired
+/// after `cmdBegin()` and before the command runs, and released on every exit path by
+/// [`cmd_lock_release_p`].
+///
+/// # Errors
+/// Any [`cmd_lock_acquire_p`] error (`lock-acquire` on contention).
+pub fn cmd_lock_begin() -> Result<()> {
+    if cfg_lock_type() != LockType::None && !cfg_command_help() && cfg_lock_required() {
+        cmd_lock_acquire_p()?;
     }
 
-    fn release(&mut self, _return_on_no_lock: bool) -> Result<bool> {
-        for file in self.files.drain(..) {
-            let _ = std::fs::remove_file(file);
-        }
-        Ok(true)
-    }
+    Ok(())
 }
 
 /// Acquire a command lock (`cmdLockAcquireP()`, `command/lock.c:91-128`).
@@ -186,6 +182,12 @@ impl LockOps for CmdLockFileOps {
 /// # Errors
 /// `AssertError` when a lock is already held by this process, and any error from the lock backend.
 pub fn cmd_lock_acquire_p() -> Result<bool> {
+    // Guarantee the lock module is initialized even when a caller (a spawned role process, a test)
+    // reaches this without the startup path having done it.
+    if !common_lock::lock_is_initialized() {
+        cmd_lock_init();
+    }
+
     let already_held = LOCK_HELD.with(Cell::get);
 
     let lock_list = if cfg_option_test(ConfigOption::Lock) {
@@ -194,13 +196,50 @@ pub fn cmd_lock_acquire_p() -> Result<bool> {
         cmd_lock_list()
     };
 
-    let mut ops = CmdLockFileOps {
-        lock_path: cfg_option_str(ConfigOption::LockPath),
-        files: Vec::new(),
-    };
+    let mut ops = CommonLockOps;
 
     let result = cmd_lock_acquire(&mut ops, &lock_list, false, already_held)?;
     LOCK_HELD.with(|held| held.set(result));
 
     Ok(result)
+}
+
+/// Release the command lock(s) (`cmdLockRelease()` / `exitSafe()`, `command/exit.c:170-173`).
+///
+/// # Errors
+/// `AssertError` when no lock is held and `return_on_no_lock` is not set.
+pub fn cmd_lock_release_p(return_on_no_lock: bool) -> Result<bool> {
+    let held = LOCK_HELD.with(Cell::get);
+
+    let result = if held {
+        let result = common_lock::lock_release(return_on_no_lock);
+        LOCK_HELD.with(|flag| flag.set(false));
+        result?
+    } else if return_on_no_lock {
+        false
+    } else {
+        return Err(Error::throw(
+            error_type("assert"),
+            "no lock is held by this process",
+        ));
+    };
+
+    Ok(result)
+}
+
+/// Write progress into the command's lock file (`cmdLockWrite()`, `command/lock.c:120-137`).
+///
+/// # Errors
+/// `AssertError` when the lock is not held by this process.
+pub fn cmd_lock_write(param: common_lock::LockWriteParam) -> Result<()> {
+    let lock_file_name = cmd_lock_file_name(
+        &cfg_option_str(ConfigOption::Stanza),
+        cfg_lock_type(),
+        cfg_option_group_idx_to_key(
+            ConfigOptionGroup::Repo,
+            cfg_option_group_idx_default(ConfigOptionGroup::Repo),
+        ) as u32,
+    );
+
+    common_lock::lock_write(&lock_file_name, param)
 }

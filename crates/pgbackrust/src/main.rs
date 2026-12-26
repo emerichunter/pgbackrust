@@ -17,6 +17,8 @@ fn main() {
 
     // Capture the start time before anything else (`cmdInit()`, main.c:77).
     crate_command::command::cmd_init();
+    // Initialize the statistics collector (`statInit()`, main.c:84).
+    crate_command::command::cmd_stat_init();
 
     // Parse the command line to determine the command. A parse failure predates the dispatcher
     // and keeps its own reporting (upstream runs `logInit()` partway through `cfgLoad()`, so its
@@ -79,6 +81,12 @@ fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
     crate_config::load::cfg_load(args);
     crate_command::command::cmd_begin_try()?;
 
+    // Initialize the lock module and acquire the command lock (`cfgLoad()`,
+    // `config/load.c:551-557`). A command that requires no lock, or a `help` invocation, takes
+    // none; a failure to acquire is reported through the shared handler with the `lock-acquire`
+    // exit code.
+    crate_command::lock::cmd_lock_init();
+
     // A command parsed after `help` (e.g. `help backup`) sets the help flag; the command that runs
     // is then `help`, not the parsed command (`main.c:105`: `cfgCommandHelp() ? cfgCmdHelp :
     // cfgCommand()`).
@@ -88,7 +96,18 @@ fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
         command
     };
 
-    match dispatch_command(effective) {
+    let outcome = (|| {
+        crate_command::lock::cmd_lock_begin()?;
+        crate_command::command::cmd_load_warnings()?;
+        dispatch_command(effective)
+    })();
+
+    // Release any locks but ignore errors, as `exitSafe()` does (`command/exit.c:170-173`). A
+    // process killed by a signal never reaches here; the kernel drops its `flock` on exit, so the
+    // stale file is locked again by the next run instead of being permanently blocked.
+    let _ = crate_command::lock::cmd_lock_release_p(true);
+
+    match outcome {
         Ok(code) => {
             crate_command::command::cmd_end_try(None)?;
             Ok(code)

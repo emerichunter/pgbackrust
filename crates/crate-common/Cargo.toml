@@ -1,0 +1,20 @@
+[package]
+name = "crate-common"
+description = "Rust port of pgBackRest src/common/{lock,wait,stat}.c plus the time re-export. Sync-first."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crate-error = { workspace = true }
+crate-types = { workspace = true }
+# `timeMSec`/`sleepMSec` (wait.c) and the `flock(2)` primitive (lock.c) live in crate-system; the
+# syscall is confined to `crate-system::os`, the one designated `unsafe` module (AGENTS.md R7,
+# docs/DECISION_LEDGER.md D1), so this crate keeps `unsafe_code = forbid`.
+crate-system = { workspace = true }
+
+[lints]
+workspace = true

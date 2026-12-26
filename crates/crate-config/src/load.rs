@@ -576,8 +576,10 @@ pub fn cfg_load(arg_list: &[String]) {
         );
     }
 
-    // cmdBegin() (stub)
-    // lockInit + lockAcquire (stub)
+    // cmdBegin() and lockInit + lockAcquire() (`config/load.c:545-557`) run from the command layer
+    // (main / the role-command server) in the port: this module cannot call crate-command's
+    // cmdLockAcquireP without a dependency cycle, so the startup path in main does it right after
+    // this function returns.
 
     // Update options with complex rules
     cfg_load_update_option();

@@ -19,6 +19,7 @@ crate-types = { workspace = true }
 crate-log = { workspace = true }
 crate-io = { workspace = true }
 crate-system = { workspace = true }
+crate-common = { workspace = true }
 crate-crypto = { workspace = true }
 # The async archive-push half drives the protocol parallel executor over one local client per
 # worker (`cmdArchivePushAsync`, `archive/push/push.c`). The executor and the local protocol pair

@@ -144,6 +144,7 @@ fn run_ours(conf: &Path, extra: &[&str]) -> crate_error::Result<()> {
     args.extend(extra.iter().map(|value| (*value).to_string()));
     crate_config::load::cfg_load(&args);
     crate_command::command::cmd_begin_try()?;
+    crate_command::command::cmd_load_warnings()?;
 
     let result = if extra.last().copied() == Some("restore") {
         crate_command::restore::cmd_restore()

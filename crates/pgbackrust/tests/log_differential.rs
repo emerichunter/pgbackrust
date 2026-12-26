@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
 
 const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle-65a32af7";
 const STANZA: &str = "test";
@@ -1084,6 +1085,120 @@ fn config_warning_control_valid_config_is_silent() {
     assert!(
         !ours.stdout.contains("WARN: configuration file contains"),
         "a valid config must not warn:\n{}",
+        ours.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The lock-conflict differential: a repository lock is held by the reference binary, and both
+/// this binary and the reference binary run against it. Both must fail with the same `lock-acquire`
+/// message and exit code 50, and produce the same console output and log file once timestamp,
+/// process id, exec id and elapsed milliseconds are normalised (the round-50 rule).
+#[test]
+fn lock_conflict_console_and_log_match_oracle() {
+    let Some(oracle) = oracle() else {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    };
+
+    let root = temp_root("lock-conflict");
+    let repo = root.join("repo");
+    let lock = root.join("lock");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::create_dir_all(&lock).expect("lock dir");
+
+    // Block the holder on a FIFO it reads after taking the lock.
+    let fifo_dir = repo.join("backup/test");
+    std::fs::create_dir_all(&fifo_dir).expect("backup dir");
+    let status = Command::new("mkfifo")
+        .arg(fifo_dir.join("backup.info"))
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo succeeded");
+
+    let conf = root.join("pgbackrest.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nlock-path={}\nlog-path={}\n\
+             log-level-console=info\nlog-level-file=off\nlog-level-stderr=off\n\n\
+             [{STANZA}]\npg1-path={}\n",
+            repo.display(),
+            lock.display(),
+            root.join("log-holder").display(),
+            root.join("pgdata").display(),
+        ),
+    )
+    .expect("write config");
+
+    let holder: Child = Command::new(oracle)
+        .arg(format!("--config={}", conf.display()))
+        .arg(format!("--stanza={STANZA}"))
+        .arg("--allow-root")
+        .arg("backup")
+        .spawn()
+        .expect("spawn reference holder");
+
+    // Kill and reap the holder on every exit path, including a failed assertion.
+    struct HolderGuard(Child);
+    impl Drop for HolderGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _holder = HolderGuard(holder);
+
+    let lock_file = lock.join("test-backup-1.lock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !lock_file.exists() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(lock_file.exists(), "reference binary took the lock");
+
+    let run = |bin: &str| -> Run {
+        let output: Output = Command::new(bin)
+            .arg(format!("--config={}", conf.display()))
+            .arg(format!("--stanza={STANZA}"))
+            .arg("--allow-root")
+            .arg("backup")
+            .output()
+            .unwrap_or_else(|error| panic!("run {bin}: {error}"));
+
+        let log_dir = root.join("log-holder");
+        let mut log_files = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    log_files.insert(
+                        entry.file_name().to_string_lossy().to_string(),
+                        std::fs::read_to_string(&path).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+
+        Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            log_files,
+        }
+    };
+
+    let theirs = run(oracle);
+    let ours = run(pgbackrust());
+
+    assert_same("lock conflict", &theirs, &ours);
+    assert_eq!(ours.status, Some(50), "lock conflict exit code");
+    assert!(
+        ours.stdout.contains("unable to acquire lock on file")
+            && ours
+                .stdout
+                .contains("HINT: is another pgBackRest process running?"),
+        "lock-conflict console:\n{}",
         ours.stdout
     );
 

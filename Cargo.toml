@@ -16,6 +16,7 @@ members = [
     "crates/crate-io",
     "crates/crate-format",
     "crates/crate-system",
+    "crates/crate-common",
     "crates/crate-storage",
     "crates/crate-storage-s3",
     "crates/crate-storage-gcs",
@@ -74,6 +75,7 @@ crate-pack = { path = "crates/crate-pack" }
 crate-crypto = { path = "crates/crate-crypto" }
 crate-io = { path = "crates/crate-io" }
 crate-system = { path = "crates/crate-system" }
+crate-common = { path = "crates/crate-common" }
 crate-postgres = { path = "crates/crate-postgres" }
 
 # Approved crypto dependencies for Round 3 crate-crypto port (AGENTS.md R8 exception).

@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use crate_common::wait::Wait;
 use crate_config::config::{
     LockType, cfg_bin, cfg_command, cfg_command_name, cfg_command_param, cfg_command_role,
     cfg_lock_type, cfg_option_bool, cfg_option_display, cfg_option_group_idx_to_key,
@@ -101,94 +102,10 @@ const STATUS_FILE_GLOBAL: &str = "global";
 /// `STATUS_FILE_GLOBAL_ERROR` (`archive/common.c:37`).
 const STATUS_FILE_GLOBAL_ERROR: &str = "global.error";
 
-/// `MSEC_PER_SEC` (`common/time.h`).
-const MSEC_PER_SEC: u64 = 1000;
-
 // ── Wait (`common/wait.c`) ──────────────────────────────────────────────────
-
-/// The wait handler (`Wait`, `common/wait.c`): a Fibonacci backoff used by the archive status
-/// loops. `wait_more` returns true while time or the two guaranteed retries remain.
-struct Wait {
-    /// Total time to wait, in milliseconds (`waitTime`).
-    wait_time: u64,
-    /// Next sleep time (`sleepTime`).
-    sleep_time: u64,
-    /// Previous sleep time, the other half of the Fibonacci step (`sleepPrevTime`).
-    sleep_prev_time: u64,
-    /// The time the wait began (`beginTime`).
-    begin_time: std::time::Instant,
-    /// Retries remaining (`retry`).
-    retry: u32,
-}
-
-impl Wait {
-    /// A new wait handler (`waitNew()`).
-    ///
-    /// # Panics
-    /// If `wait_time` exceeds `999999000`, matching the upstream assert.
-    #[must_use]
-    fn new(wait_time: u64) -> Self {
-        assert!(
-            wait_time <= 999_999_000,
-            "assertion 'waitTime <= 999999000' failed"
-        );
-
-        // First sleep is 1/10s for waits of a second or more, else a tenth of the wait.
-        let sleep_time = if wait_time >= MSEC_PER_SEC {
-            MSEC_PER_SEC / 10
-        } else {
-            wait_time / 10
-        };
-
-        Self {
-            wait_time,
-            sleep_time,
-            sleep_prev_time: 0,
-            begin_time: std::time::Instant::now(),
-            retry: 2,
-        }
-    }
-
-    /// Time left for the next wait (`waitRemains()`).
-    fn remains(&mut self) -> u64 {
-        let mut result = 0;
-
-        if self.sleep_time > 0 {
-            let elapsed = self.begin_time.elapsed().as_millis() as u64;
-
-            if elapsed < self.wait_time {
-                result = self.wait_time - elapsed;
-
-                let mut sleep = self.sleep_time + self.sleep_prev_time;
-                if sleep > result {
-                    sleep = result;
-                }
-                self.sleep_prev_time = self.sleep_time;
-                self.sleep_time = sleep;
-            } else if self.retry != 0 {
-                result = self.sleep_time;
-            } else {
-                self.sleep_time = 0;
-            }
-
-            if self.retry > 0 {
-                self.retry -= 1;
-            }
-        }
-
-        result
-    }
-
-    /// Wait and return true if the caller has more time or retries left (`waitMore()`).
-    fn more(&mut self) -> bool {
-        if self.remains() > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(self.sleep_time));
-            true
-        } else {
-            false
-        }
-    }
-}
+// The wait handler now lives in `crate-common` ([`crate_common::wait::Wait`]), the shared module
+// the ledger names, so the Fibonacci backoff and its `timeMSec` clock come from one place instead
+// of being re-derived here.
 
 // ── archive/common.c ────────────────────────────────────────────────────────
 
@@ -1666,69 +1583,9 @@ const LOCK_FILE_EXT: &str = ".lock";
 /// (`archive/push/protocol.h:15`).
 const PROTOCOL_COMMAND_ARCHIVE_PUSH_FILE: u64 = 0x36e010;
 
-/// Lock primitives the async branch needs while it forks its worker (`cmdLockAcquireP`).
-///
-/// The real backend is `common/lock.c`'s `flock` on a persistent lock file, which lives in
-/// `crate-system::os` and is not ported yet. This implementation takes an exclusive lock file
-/// (`O_CREAT|O_EXCL`) for the brief window between acquiring and forking, so two foreground
-/// processes still cannot both launch a worker. It is a documented stand-in; the flock semantics
-/// (advisory, crash-safe, and shared with the rest of the command layer) arrive with the lock
-/// primitive round.
-struct ArchiveLockFileOps {
-    /// Lock directory (`lock-path`).
-    lock_path: String,
-    /// Files this process created and must remove on release.
-    files: Vec<String>,
-}
-
-impl ArchiveLockFileOps {
-    /// A new lock set for the current config.
-    fn new() -> Self {
-        Self {
-            lock_path: cfg_option_str(ConfigOption::LockPath),
-            files: Vec::new(),
-        }
-    }
-}
-
-impl LockOps for ArchiveLockFileOps {
-    fn acquire(&mut self, lock_name: &str, return_on_no_lock: bool) -> Result<bool> {
-        let path = format!("{}/{lock_name}", self.lock_path);
-
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => {
-                self.files.push(path);
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if return_on_no_lock {
-                    Ok(false)
-                } else {
-                    Err(Error::throw(
-                        error_type("lock-acquire"),
-                        format!("lock file '{path}' already exists"),
-                    ))
-                }
-            }
-            Err(error) => Err(Error::throw_sys(
-                error_type("file-open"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to open lock file '{path}'"),
-            )),
-        }
-    }
-
-    fn release(&mut self, _return_on_no_lock: bool) -> Result<bool> {
-        for file in self.files.drain(..) {
-            let _ = std::fs::remove_file(file);
-        }
-        Ok(true)
-    }
-}
+// The async branch acquires its archive lock through the real `common/lock.c` primitive in
+// `crate-common` (`crate::lock::CommonLockOps`), which is the same `flock(2)` the reference binary
+// takes, so two foreground processes — ours and the oracle's — cannot both launch a worker.
 
 /// The archive lock file names (`cmdLockList()`, `command/lock.c:44-74`).
 fn archive_lock_list() -> Vec<String> {
@@ -1773,7 +1630,7 @@ fn cmd_archive_push_async_branch(wal_file: &str, archive_file: &str) -> Result<(
 
         // Start the async worker the first time the segment is not already pushed.
         if !pushed && !forked {
-            let mut lock_ops = ArchiveLockFileOps::new();
+            let mut lock_ops = crate::lock::CommonLockOps;
             let lock_list = archive_lock_list();
 
             if cmd_lock_acquire(&mut lock_ops, &lock_list, true, false)? {
