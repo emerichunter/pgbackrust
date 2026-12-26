@@ -293,7 +293,13 @@ pub fn cfg_load_update_option() {
     if cfg_option_valid(ConfigOption::Compress) {
         if cfg_option_source(ConfigOption::Compress) != ConfigSource::Default {
             if cfg_option_source(ConfigOption::CompressType) != ConfigSource::Default {
-                // LOG_WARN: both set
+                // `load.c:302-305`: both set is allowed for compatibility but deprecated.
+                let _ = crate_log::log_warn(
+                    "config/load",
+                    "cfgLoadUpdateOption",
+                    "'compress' and 'compress-type' options should not both be set\n\
+                     HINT: 'compress-type' is preferred and 'compress' is deprecated.",
+                );
             }
 
             if !cfg_option_bool(ConfigOption::Compress)
@@ -302,7 +308,7 @@ pub fn cfg_load_update_option() {
                 cfg_option_set(
                     ConfigOption::CompressType,
                     ConfigSource::Param,
-                    Some(CfgValue::Int(COMPRESS_TYPE_NONE_ID as i64)),
+                    Some(CfgValue::StringId(u64::from(COMPRESS_TYPE_NONE_ID))),
                 );
                 cfg_option_set(
                     ConfigOption::CompressLevel,
@@ -665,7 +671,8 @@ pub fn cfg_load_stanza(stanza: &str, arg_list: &[String]) {
 mod tests {
     use super::*;
     use crate::config::{
-        self, CfgValue, ConfigSource, LockType, cfg_command_set, cfg_option_set, cfg_option_test,
+        self, CfgValue, ConfigSource, LockType, cfg_command_set, cfg_option_set, cfg_option_str_id,
+        cfg_option_test,
     };
     use crate::parse::ConfigOptionDataType;
 
@@ -917,6 +924,11 @@ mod tests {
         assert!(!cfg_option_valid(ConfigOption::Compress));
         // compress-type should be set to none
         assert!(cfg_option_test(ConfigOption::CompressType));
+        assert_eq!(
+            cfg_option_str_id(ConfigOption::CompressType),
+            u64::from(COMPRESS_TYPE_NONE_ID),
+            "the deprecated --compress=n alias must resolve compress-type to none"
+        );
     }
 
     #[test]
