@@ -1319,3 +1319,50 @@ fn diff_retention_counts_full_backups_but_does_not_expire_them() {
     assert!(!has_dir(&repo, "20181119-152800F_20181119-152152D"));
     assert!(!has_dir(&repo, "20181119-152800F_20181119-152155I"));
 }
+
+#[test]
+fn set_with_a_missing_backup_warns_and_removes_nothing() {
+    let _guard = config_lock();
+    let root = temp_root("set-missing");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let repo = build_repo(
+        &root,
+        &[backup_data(
+            f1,
+            BackupType::Full,
+            None,
+            1,
+            1_700_000_000,
+            1_700_000_100,
+        )],
+    );
+
+    // `cfgLoad` opens `<log-path>/<stanza>-expire.log`; set the same path so the warning is
+    // captured (`expire.c:1524-1529`).
+    let log_file = log.join("test-expire.log");
+    crate_log::handler::init(
+        LogLevel::Off,
+        LogLevel::Off,
+        LogLevel::Info,
+        false,
+        0,
+        1,
+        false,
+    )
+    .expect("log init");
+    crate_log::handler::set_file(log_file.to_str().unwrap()).expect("log file");
+
+    load_expire_config(&repo, &log, &["--set=20240101-000000F_20240101-010000D"]);
+    cmd_expire().expect("a missing --set backup is a warning, not an error");
+    crate_log::handler::close_file().expect("close log");
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains("backup 20240101-000000F_20240101-010000D does not exist"),
+        "the warning must name the missing backup: {text}"
+    );
+    assert!(has_dir(&repo, f1), "nothing may be removed");
+}
