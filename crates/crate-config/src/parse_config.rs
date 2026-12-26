@@ -633,21 +633,20 @@ fn check_range(opt: ConfigOption, parsed: i64, raw: &str) -> Result<(), String> 
         }
     };
 
-    if let Some(min) = bound(meta.min) {
-        if parsed < min {
-            return Err(format!(
-                "'{raw}' is out of range for '{}' option",
-                option_key_name(opt, 0)
-            ));
-        }
-    }
-    if let Some(max) = bound(meta.max) {
-        if parsed > max {
-            return Err(format!(
-                "'{raw}' is out of range for '{}' option",
-                option_key_name(opt, 0)
-            ));
-        }
+    let below_min = bound(meta.min).is_some_and(|min| parsed < min);
+    let above_max = bound(meta.max).is_some_and(|max| parsed > max);
+
+    if below_min || above_max {
+        // Upstream renders the bound through `cfgParseOptionValueStr()` (`parse.c:2655-2656`), which
+        // for each range type is the literal the rule was declared with (`parseRuleValueSizeStrMap`,
+        // `parseRuleValueTimeStrMap`, `parseRuleValueIntStrMap`). The generated metadata carries that
+        // literal verbatim (`build.rs::range_val`), so it is rendered unchanged.
+        return Err(format!(
+            "'{raw}' is out of range for '{}' option\nHINT: allowed range is {} to {} inclusive",
+            option_key_name(opt, 0),
+            meta.min.unwrap_or_default(),
+            meta.max.unwrap_or_default()
+        ));
     }
     Ok(())
 }
@@ -1804,6 +1803,71 @@ mod tests {
                 &CfgParseParam::default(),
             )
             .is_ok()
+        );
+    }
+
+    /// An out-of-range value carries upstream's hint, not just the first line. Vectors from
+    /// `parseTest.c:1073,1379-1454`: `'0' is out of range for 'process-max' option\nHINT: allowed
+    /// range is 1 to 999 inclusive`, and the size/time bounds render their declared literals
+    /// (`manifest-save-threshold` `1B`/`1TiB`, `protocol-timeout` `100ms`/`7d`).
+    #[test]
+    fn test_range_error_carries_upstream_hint() {
+        let err = |opt: ConfigOption, parsed: i64, raw: &str| {
+            check_range(opt, parsed, raw).expect_err("an out-of-range value must error")
+        };
+
+        // Integer range (`--process-max`), both ends.
+        assert_eq!(
+            err(ConfigOption::ProcessMax, 0, "0"),
+            "'0' is out of range for 'process-max' option\n\
+             HINT: allowed range is 1 to 999 inclusive"
+        );
+        assert_eq!(
+            err(ConfigOption::ProcessMax, 65_536, "65536"),
+            "'65536' is out of range for 'process-max' option\n\
+             HINT: allowed range is 1 to 999 inclusive"
+        );
+        // Values inside the range never error.
+        assert!(check_range(ConfigOption::ProcessMax, 1, "1").is_ok());
+        assert!(check_range(ConfigOption::ProcessMax, 999, "999").is_ok());
+
+        // Size range (`--manifest-save-threshold`).
+        let one_tib = 1024i64 * 1024 * 1024 * 1024;
+        assert_eq!(
+            err(
+                ConfigOption::ManifestSaveThreshold,
+                one_tib + 1,
+                "1099511627777"
+            ),
+            "'1099511627777' is out of range for 'manifest-save-threshold' option\n\
+             HINT: allowed range is 1B to 1TiB inclusive"
+        );
+
+        // Time range (`--protocol-timeout`).
+        let seven_days_ms = 7i64 * 24 * 60 * 60 * 1000;
+        assert_eq!(
+            err(
+                ConfigOption::ProtocolTimeout,
+                seven_days_ms + 1,
+                "604800001"
+            ),
+            "'604800001' is out of range for 'protocol-timeout' option\n\
+             HINT: allowed range is 100ms to 7d inclusive"
+        );
+    }
+
+    /// The hint reaches the caller through `build_config`, not only through the helper.
+    #[test]
+    fn test_build_config_reports_range_hint() {
+        let error = build_config(
+            &args(&["restore", "--stanza=db", "--pg1-path=/x", "--process-max=0"]),
+            &CfgParseParam::default(),
+        )
+        .expect_err("process-max=0 must be refused");
+        assert_eq!(
+            error,
+            "'0' is out of range for 'process-max' option\n\
+             HINT: allowed range is 1 to 999 inclusive"
         );
     }
 }
