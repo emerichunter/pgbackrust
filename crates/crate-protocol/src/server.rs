@@ -17,7 +17,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate_error::{Error, ErrorTypeDef, error_type, name};
 use crate_format::format::{PROJECT_NAME, PROJECT_VERSION};
@@ -46,12 +46,9 @@ fn format_error(message: impl Into<String>) -> Error {
     Error::throw(error_type(name::FORMAT), message)
 }
 
-/// Current epoch time in milliseconds (`timeMSec()`).
+/// Current epoch time in milliseconds (`timeMSec()`), from the shared `crate-system` port.
 fn now_msec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    crate_system::time::time_m_sec()
 }
 
 /// Render a `StringId` as its text (`zNewStrId`), for error messages.

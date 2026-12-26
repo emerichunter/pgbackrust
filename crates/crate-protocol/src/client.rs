@@ -21,7 +21,6 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::{Rc, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_error::{Error, error_type, error_type_from_code, name};
 use crate_format::format::{PROJECT_NAME, PROJECT_VERSION};
@@ -191,12 +190,9 @@ fn json_format_error(message: impl Into<String>) -> Error {
     Error::throw(error_type(name::JSON_FORMAT), message)
 }
 
-/// Current epoch time in milliseconds (`timeMSec()`).
+/// Current epoch time in milliseconds (`timeMSec()`), from the shared `crate-system` port.
 fn now_msec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    crate_system::time::time_m_sec()
 }
 
 // ---------------------------------------------------------------------------

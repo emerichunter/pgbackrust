@@ -20,6 +20,9 @@ crate-types = { workspace = true }
 # src/common/io/http/common.c). crate-system owns the time port and does not depend on crate-io,
 # so this is an internal workspace dependency, not a new external one.
 crate-system = { workspace = true }
+# The socket connect/bind retry loop is upstream `common/wait.c`; crate-common owns that port, so
+# the driver uses the shared `Wait` rather than a local copy (AGENTS.md R3, round 75).
+crate-common = { workspace = true }
 # TLS transport (approved dependency exception, AGENTS.md section 3): upstream drives OpenSSL
 # directly (SSL_CTX_*/SSL_*/X509_*), and the openssl crate is the same stack, so the cipher and
 # minimum-version selection and the certificate handling stay byte-compatible. Confined to
