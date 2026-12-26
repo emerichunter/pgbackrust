@@ -69,6 +69,7 @@ use crate_format::format::REPOSITORY_FORMAT_6;
 use crate_system::time::epoch_to_parts;
 
 use crate::block_incr::{BlockIncrNew, block_incr_new};
+use crate::db::db_get;
 use crate::page_checksum::{page_checksum_new, page_checksum_result_parse};
 use crate::stanza::{cipher_spec_gen, pg_control_from_path};
 
@@ -93,12 +94,186 @@ const COMPRESS_GZ: u32 = 2;
 
 /// `CFGOPTVAL_BACKUP_STANDBY_N` — `backup-standby=n` (`config.auto.h:161`).
 const BACKUP_STANDBY_N: u64 = 0;
+/// `CFGOPTVAL_BACKUP_STANDBY_PREFER` — `backup-standby=prefer` (`config.auto.h:164`).
+const BACKUP_STANDBY_PREFER: u64 = 1;
+/// `CFGOPTVAL_BACKUP_STANDBY_Y` — `backup-standby=y` (`config.auto.h:167`).
+const BACKUP_STANDBY_Y: u64 = 2;
 
 /// `PG_FILE_POSTMTRPID` — the file whose presence means the cluster looks running
 /// (`postgres/interface.h:30`).
 const PG_FILE_POSTMTRPID: &str = "postmaster.pid";
 /// `PG_NAME` (`postgres/version.h:12`).
 const PG_NAME: &str = "PostgreSQL";
+
+/// `PG_PATH_BASE` (`postgres/interface.h:43`).
+const PG_PATH_BASE: &str = "base";
+/// `PG_PATH_GLOBAL` (`postgres/interface.h:44`).
+const PG_PATH_GLOBAL: &str = "global";
+/// `PG_PATH_PGMULTIXACT` (`postgres/interface.h:46`).
+const PG_PATH_PGMULTIXACT: &str = "pg_multixact";
+/// `PG_PATH_PGXACT` / `PG_PATH_PGCLOG` (`postgres/interface.h:48-49`): the transaction-status
+/// directory, renamed at PostgreSQL 10.
+const PG_PATH_PGXACT: &str = "pg_xact";
+const PG_PATH_PGCLOG: &str = "pg_clog";
+/// `MANIFEST_TARGET_PGTBLSPC` (`info/manifest/manifest.h:27`).
+const MANIFEST_TARGET_PGTBLSPC: &str = "pg_tblspc";
+/// `PG_FILE_PGCONTROL` (`postgres/interface.h:28`).
+const PG_FILE_PGCONTROL: &str = "pg_control";
+/// `PG_VERSION_WAL_RENAME` (`postgres/version.h:18`): the version at which `pg_clog`/`pg_xlog`
+/// were renamed to `pg_xact`/`pg_wal`.
+const PG_VERSION_WAL_RENAME: u32 = 10;
+
+/// `pgXactPath()` (`postgres/interface.c:717-725`): `pg_xact` at PostgreSQL 10 and later,
+/// `pg_clog` before that.
+fn pg_xact_path(pg_version: u32) -> &'static str {
+    if pg_version >= PG_VERSION_WAL_RENAME {
+        PG_PATH_PGXACT
+    } else {
+        PG_PATH_PGCLOG
+    }
+}
+
+/// The backup-from-standby path expression, built exactly as `backupProcess()` does
+/// (`process.c.inc:814-819`).
+///
+/// It is the single source of truth for which paths may be read from a standby:
+/// `^((pg_data/(base|global|pg_xact|pg_multixact))|pg_tblspc)/` (with `pg_clog` in place of
+/// `pg_xact` before PostgreSQL 10). The covered directories are exactly the ones the standby is
+/// expected to have replayed: relations (`base`), the `global` catalogue (minus `pg_control`, which
+/// is always read from the primary), transaction status (`pg_xact`/`pg_clog`), multitransaction
+/// (`pg_multixact`) and every tablespace target (`pg_tblspc`). Everything else — `pg_wal`/`pg_xlog`,
+/// `pg_subtrans`, `pg_dynshmem`, the configuration files, `backup_label` — is deliberately excluded
+/// because it differs between primary and standby.
+fn backup_standby_expression(pg_version: u32) -> String {
+    format!(
+        "^(({0}/({1}|{2}|{3}|{4}))|{5})/",
+        MANIFEST_TARGET_PGDATA,
+        PG_PATH_BASE,
+        PG_PATH_GLOBAL,
+        pg_xact_path(pg_version),
+        PG_PATH_PGMULTIXACT,
+        MANIFEST_TARGET_PGTBLSPC,
+    )
+}
+
+/// The compiled form of [`backup_standby_expression`].
+///
+/// `crate_system::reg_exp` implements the subset upstream uses elsewhere but not the alternation
+/// this expression is built from, so the expression is compiled here into the concrete set of
+/// literal prefixes it denotes. The grammar is exactly the one the builder emits — `^`, `(...)`
+/// groups, `|` alternation and literal bytes — and nothing else; the compiled form is built from the
+/// expression text, so the text stays the single source of truth.
+struct BackupStandbyExp {
+    prefixes: Vec<String>,
+}
+
+impl BackupStandbyExp {
+    fn new(pg_version: u32) -> Self {
+        let expression = backup_standby_expression(pg_version);
+        // The `^` anchor is dropped: the expression is only ever used as a prefix test.
+        let body = expression.strip_prefix('^').unwrap_or(expression.as_str());
+        Self {
+            prefixes: expand_standby_alternation(body),
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_str()))
+    }
+}
+
+/// Split `input` on `sep` at parenthesis depth zero.
+fn standby_split_top(input: &str, sep: u8) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if byte == sep && depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+/// The index of the `)` matching the `(` at `open`.
+fn standby_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, &byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Expand an alternation (`seq ('|' seq)*`) into the literal strings it denotes.
+fn expand_standby_alternation(expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for branch in standby_split_top(expr, b'|') {
+        out.extend(expand_standby_sequence(branch));
+    }
+    out
+}
+
+/// Expand a concatenation of literals and parenthesized sub-alternations.
+fn expand_standby_sequence(seq: &str) -> Vec<String> {
+    let bytes = seq.as_bytes();
+    let mut results = vec![String::new()];
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'(' => {
+                let end = standby_matching_paren(bytes, idx)
+                    .expect("standby expression has a balanced group");
+                let alternatives = expand_standby_alternation(&seq[idx + 1..end]);
+                let mut combined = Vec::new();
+                for base in &results {
+                    for alternative in &alternatives {
+                        combined.push(format!("{base}{alternative}"));
+                    }
+                }
+                results = combined;
+                idx = end + 1;
+            }
+            b')' => panic!("standby expression has an unbalanced ')'"),
+            byte => {
+                for result in &mut results {
+                    result.push(byte as char);
+                }
+                idx += 1;
+            }
+        }
+    }
+    results
+}
+
+/// `backupProcessFilePrimary()` (`process.c.inc:357-370`): must this manifest path be read from the
+/// primary?
+///
+/// `pg_data/global/pg_control` always is — its checkpoint/LSN are the primary's, and the standby's
+/// copy lags. Every other path is taken from the standby only when the standby expression covers
+/// it; anything the expression does not cover comes from the primary.
+fn backup_process_file_primary(exp: &BackupStandbyExp, name: &str) -> bool {
+    let pg_control = format!("{MANIFEST_TARGET_PGDATA}/{PG_PATH_GLOBAL}/{PG_FILE_PGCONTROL}");
+    name == pg_control || !exp.matches(name)
+}
 
 /// Execute `backup --type=full` using the loaded configuration.
 ///
@@ -107,7 +282,6 @@ const PG_NAME: &str = "PostgreSQL";
 /// is acquired still releases it: [`Db`]'s drop guard stops an open backup.
 pub fn cmd_backup() -> Result<()> {
     let stanza = cfg_option_str(ConfigOption::Stanza);
-    let pg_path = cfg_option_str(ConfigOption::PgPath);
     let repo_idx = cfg_option_group_idx_default(ConfigOptionGroup::Repo);
     let repo_path = cfg_option_idx_str(ConfigOption::RepoPath, repo_idx);
     let online = cfg_option_bool(ConfigOption::Online);
@@ -172,13 +346,17 @@ pub fn cmd_backup() -> Result<()> {
 
     // `backup-standby` cannot be combined with an offline backup (`backup.c:88-96`). Upstream warns
     // with the option name and proceeds from the primary; the requested standby is dropped before
-    // any connection could be made, which is why the warning precedes the control-file read.
-    if !online && cfg_option_str_id(ConfigOption::BackupStandby) != BACKUP_STANDBY_N {
+    // any connection could be made, which is why the warning precedes the control-file read. The
+    // reset to `n` matters beyond the warning: it keeps the completed manifest's
+    // `option-backup-standby` false, which is what upstream records when the request was dropped.
+    let mut backup_standby = cfg_option_str_id(ConfigOption::BackupStandby);
+    if !online && backup_standby != BACKUP_STANDBY_N {
         crate_log::log_warn(
             "command/backup/backup",
             "backupInit",
             "option backup-standby is enabled but backup is offline - backups will be performed from the primary",
         )?;
+        backup_standby = BACKUP_STANDBY_N;
     }
 
     let backup_type = match cfg_option_str_id(ConfigOption::Type) as u32 {
@@ -205,6 +383,36 @@ pub fn cmd_backup() -> Result<()> {
     };
     let mut info_backup = info_backup_load_file(&info_backup_path, info_pass)?;
     let format = info_backup.format;
+
+    // Resolve the primary cluster. Normally it is the default `pg` group; with `backup-standby` a
+    // standby is discovered by connecting to every configured cluster, and the primary may be a
+    // different one (`backupInit()`, backup.c:98-125; `dbGet()`, db/helper.c:76-172). `prefer`
+    // tolerates a missing standby with a warning; `y` makes `db_get` fail when none is found.
+    let mut primary_idx = cfg_option_group_idx_default(ConfigOptionGroup::Pg);
+    let mut db_primary: Option<Db> = None;
+    let mut db_standby: Option<Db> = None;
+    let mut standby_idx: Option<usize> = None;
+    if online && backup_standby != BACKUP_STANDBY_N {
+        let info = db_get(false, true, backup_standby == BACKUP_STANDBY_Y)?;
+        if backup_standby == BACKUP_STANDBY_PREFER && info.standby.is_none() {
+            crate_log::log_warn(
+                "command/backup/backup",
+                "backupInit",
+                "unable to find a standby to perform the backup, using primary instead",
+            )?;
+        }
+        primary_idx = info.primary_idx;
+        db_primary = info.primary;
+        standby_idx = info.standby.as_ref().map(|_| info.standby_idx);
+        db_standby = info.standby;
+    }
+    // The primary's data directory is the one the manifest is built from and the control file is
+    // read from, regardless of which cluster served the file bytes.
+    let pg_path = cfg_option_idx_str(ConfigOption::PgPath, primary_idx);
+    let backup_from_standby = db_standby.is_some();
+    // The standby's data directory, read instead of the primary's for the paths the expression
+    // covers.
+    let standby_base = standby_idx.map(|idx| cfg_option_idx_str(ConfigOption::PgPath, idx));
 
     let pg_control = pg_control_from_path(&pg_path)?;
     let info_pg = info_backup.current_pg_data().clone();
@@ -266,7 +474,7 @@ HINT: is this the correct stanza?",
     // point is never taken, so there is no LSN range, no database/tablespace list and no archive
     // check (`backup.c:100-104`, `db.c.inc:100-125`). The lists the online path reads from the
     // database are simply empty, which is what the completed manifest records.
-    let pg_idx = cfg_option_group_idx_default(ConfigOptionGroup::Pg);
+    let pg_idx = primary_idx;
     let pg_port = cfg_option_idx_uint(ConfigOption::PgPort, pg_idx) as u16;
     let mut db: Option<Db> = None;
     let mut start: Option<BackupStartResult> = None;
@@ -275,7 +483,12 @@ HINT: is this the correct stanza?",
     let db_list: Vec<(u32, PgString, u32)>;
 
     if online {
-        let mut session = Db::open_with_port(Path::new(&pg_path), "postgres", &os_user(), pg_port)?;
+        // A `backup-standby` run already holds the discovered primary session; every other run
+        // opens the primary directly.
+        let mut session = match db_primary.take() {
+            Some(session) => session,
+            None => Db::open_with_port(Path::new(&pg_path), "postgres", &os_user(), pg_port)?,
+        };
 
         if archive_check {
             check_archive_config(&mut session)?;
@@ -334,6 +547,24 @@ HINT: this may be a symptom of repository corruption!",
                 start_result.wal_segment_name, start_result.lsn
             ),
         )?;
+
+        // Wait for replay on the standby to catch up to the backup start LSN before any bytes are
+        // read from it (`db.c.inc:146-152`). Without this the standby could still be applying WAL
+        // for the backup's start point and the copied relations would not be consistent.
+        if let Some(standby) = db_standby.as_mut() {
+            let start_lsn = start_result.lsn.to_string();
+            crate_log::log_info(
+                "command/backup/db",
+                "backupStart",
+                &format!("wait for replay on the standby to reach {start_lsn}"),
+            )?;
+            standby.replay_wait(&start_lsn, pg_control.timeline, archive_timeout)?;
+            crate_log::log_info(
+                "command/backup/db",
+                "backupStart",
+                &format!("replay on the standby reached {start_lsn}"),
+            )?;
+        }
 
         if let (Some(info), Some(check)) = (archive.as_ref(), wal_segment_check.as_ref()) {
             let archive_id = info.archive_id().log_text();
@@ -578,8 +809,24 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
             segment_page_total: pg_control.segment_page_total,
             page_header_check: cfg_option_bool(ConfigOption::PageHeaderCheck),
             checksum_page_error: cfg_option_bool(ConfigOption::ChecksumPageError),
+            backup_standby: backup_from_standby,
+            standby_base: standby_base.as_deref(),
+            pg_version: info_pg.version,
         },
     )?;
+
+    // Check that the clusters are alive and correctly configured after the copy
+    // (`backupDbPing(backupData, true)`, backup.c:268). Only a backup-from-standby run reaches this:
+    // the check exists to catch a standby that was promoted while the backup was copying, and the
+    // port's non-standby path has never pinged after the copy.
+    if backup_from_standby {
+        if let Some(session) = db.as_mut() {
+            session.ping(true)?;
+        }
+        if let Some(standby) = db_standby.as_mut() {
+            standby.ping(true)?;
+        }
+    }
 
     // Log references or create hardlinks for all files (`process.c.inc:972-1014`). This runs after
     // the copy loop so a reference that `--delta` dropped (because the file had to be re-copied) is
@@ -688,7 +935,7 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         compress_level_network as u32,
         cfg_option_bool(ConfigOption::RepoHardlink),
         cfg_option_uint64(ConfigOption::ProcessMax) as u32,
-        false,
+        backup_from_standby,
         None,
     );
 
@@ -1411,6 +1658,10 @@ struct PlainCopy<'a> {
     cipher: &'a CipherSpec,
     /// Page checksum filter, applied to the raw source bytes (`file.c.inc:356-363`).
     page_checksum: Option<Box<dyn Filter>>,
+    /// Upper bound on raw source bytes read, upstream's `pgFileCopyExactSize` (`file.c.inc:341-347`).
+    /// `Some` only when a standby is the source and only the size the primary manifest recorded may
+    /// be copied; `None` reads to EOF.
+    limit: Option<u64>,
 }
 
 fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedFile> {
@@ -1423,6 +1674,7 @@ fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedF
         buffer_size,
         cipher,
         mut page_checksum,
+        limit,
     } = context;
 
     let mut input = std::fs::File::open(source).map_err(|error| {
@@ -1493,7 +1745,19 @@ fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedF
     }
 
     loop {
-        let read = input.read(&mut chunk).map_err(|error| {
+        // Stop at the limit when one is set: only the bytes the primary manifest recorded are read
+        // from a standby (`file.c.inc:341-347`, the `pgFileCopyExactSize` limit).
+        let want = match limit {
+            Some(bound) => {
+                if raw_size >= bound {
+                    break;
+                }
+                (bound - raw_size).min(chunk.len() as u64) as usize
+            }
+            None => chunk.len(),
+        };
+
+        let read = input.read(&mut chunk[..want]).map_err(|error| {
             Error::throw_sys(
                 error_type("file-read"),
                 error.raw_os_error().unwrap_or(0),
@@ -2020,6 +2284,12 @@ struct CopyManifestFiles<'a> {
     /// `--checksum-page-error`: when set, a page checksum error aborts the backup with
     /// `ChecksumError` instead of recording a warning (`process.c.inc:292-295`).
     checksum_page_error: bool,
+    /// `jobData.backupStandby` — is a standby in use (`process.c.inc:804`)?
+    backup_standby: bool,
+    /// The standby's data directory. `None` unless `backup_standby` is true.
+    standby_base: Option<&'a str>,
+    /// PostgreSQL version, selecting `pg_xact`/`pg_clog` in the standby expression.
+    pg_version: u32,
 }
 
 fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) -> Result<()> {
@@ -2043,13 +2313,43 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         segment_page_total,
         page_header_check,
         checksum_page_error,
+        backup_standby,
+        standby_base,
+        pg_version,
     } = context;
     let mut missing: Vec<String> = Vec::new();
     let mut warning_total = 0usize;
 
+    // The standby path expression decides, per manifest path, which storage the bytes come from
+    // (`process.c.inc:814-819`). It is built even when no standby is in use so the same code path
+    // is exercised; `backup_standby` gates whether it is consulted.
+    let standby_exp = BackupStandbyExp::new(pg_version);
+
     // The current backup's index in the reference list. Every block a block-incremental file
     // stores fresh in this backup is tagged with it.
     let reference = manifest.reference_list.size().saturating_sub(1);
+
+    // Built once and shared by the existence check and both copy paths so the selected source is
+    // the same everywhere.
+    let context = FileCopyCtx {
+        storage,
+        pg_base: pg_storage.base_path(),
+        backup_path,
+        backup_dir,
+        compress,
+        compress_level,
+        buffer_size,
+        cipher,
+        block_incr,
+        block_incr_size_super,
+        page_size,
+        segment_page_total,
+        page_header_check,
+        checksum_page_error,
+        backup_standby,
+        standby_base,
+        standby_exp: &standby_exp,
+    };
 
     // Schedule every file that will be copied, in manifest (name) order. Missing files are removed
     // from the manifest at the end and are never scheduled. Whether a file is copied is decided
@@ -2062,7 +2362,7 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             continue;
         }
 
-        let source = manifest_source_path(pg_storage.base_path(), &file.name);
+        let source = copy_source(&context, &file.name);
         if !Path::new(&source).is_file() {
             // A resumed file that the database removed must also be removed from the repository;
             // `backupJobResult()` then drops it from the manifest (`file.c.inc:257-261`).
@@ -2141,23 +2441,6 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             .unwrap_or(0);
         queues[queue].push(job);
     }
-
-    let context = FileCopyCtx {
-        storage,
-        pg_base: pg_storage.base_path(),
-        backup_path,
-        backup_dir,
-        compress,
-        compress_level,
-        buffer_size,
-        cipher,
-        block_incr,
-        block_incr_size_super,
-        page_size,
-        segment_page_total,
-        page_header_check,
-        checksum_page_error,
-    };
 
     let mut bundle_id = 1u64;
     let mut size_progress = 0u64;
@@ -2263,6 +2546,47 @@ struct FileCopyCtx<'a> {
     segment_page_total: u32,
     page_header_check: bool,
     checksum_page_error: bool,
+    /// Is the backup reading relation bytes from a standby (`jobData.backupStandby`)?
+    backup_standby: bool,
+    /// The standby's data directory, read instead of `pg_base` for paths the expression covers.
+    standby_base: Option<&'a str>,
+    /// The compiled standby expression (`jobData.standbyExp`).
+    standby_exp: &'a BackupStandbyExp,
+}
+
+/// Select the source path for one manifest file — `backupJobCallback()`'s
+/// `backupProcessFilePrimary(jobData->standbyExp, file.name)` decision (`process.c.inc:703`),
+/// applied to the filesystem.
+///
+/// With a standby in use, a path the expression covers (relations, the non-`pg_control` catalogue,
+/// transaction status, multitransaction, tablespace targets) is read from the standby's data
+/// directory; `pg_control` and everything the expression excludes come from the primary. Without a
+/// standby every path reads from the primary, byte for byte as before.
+fn copy_source(ctx: &FileCopyCtx<'_>, name: &PgString) -> String {
+    if ctx.backup_standby && !backup_process_file_primary(ctx.standby_exp, &name.log_text()) {
+        if let Some(standby_base) = ctx.standby_base {
+            return manifest_source_path(standby_base, name);
+        }
+    }
+    manifest_source_path(ctx.pg_base, name)
+}
+
+/// The raw-read bound for one file, upstream's `pgFileCopyExactSize` (`process.c.inc:703-709` and
+/// `file.c.inc:341-347`).
+///
+/// A file read from a standby is limited to the size the primary manifest recorded, so a relation
+/// that grew or shrank on the standby cannot change the bytes stored. `pg_control` is never
+/// limited because it is always read from the primary in full. Without a standby there is no limit,
+/// which leaves the non-standby byte stream unchanged (the port's non-standby path already read to
+/// EOF).
+fn standby_copy_limit(
+    backup_standby: bool,
+    standby_exp: &BackupStandbyExp,
+    name: &PgString,
+    size_original: u64,
+) -> Option<u64> {
+    (backup_standby && !backup_process_file_primary(standby_exp, &name.log_text()))
+        .then_some(size_original)
 }
 
 /// The processing queue target prefixes. `backupProcessQueue` builds them as `pg_data/` followed
@@ -2454,7 +2778,14 @@ fn copy_standalone_file(
     size_progress: &mut u64,
 ) -> Result<()> {
     let file = manifest.file(job.idx as u32).clone();
-    let source = manifest_source_path(context.pg_base, &file.name);
+    let source = copy_source(context, &file.name);
+    // A standby file is read only up to the primary manifest's size (`pgFileCopyExactSize`).
+    let copy_limit = standby_copy_limit(
+        context.backup_standby,
+        context.standby_exp,
+        &file.name,
+        file.size_original,
+    );
 
     // A resumed file is not copied when the repository copy still matches the checksum the resumed
     // manifest recorded. That checksum is trusted because `backupResumeClean()` has established the
@@ -2654,6 +2985,7 @@ fn copy_standalone_file(
             buffer_size: context.buffer_size,
             cipher: context.cipher,
             page_checksum,
+            limit: copy_limit,
         },
     )?;
     write.close()?;
@@ -2724,7 +3056,7 @@ fn copy_bundle(
     let mut offset = 0u64;
     for job in &ordered {
         let file = manifest.file(job.idx as u32).clone();
-        let source = manifest_source_path(context.pg_base, &file.name);
+        let source = copy_source(context, &file.name);
         let page_checksum = if file.checksum_page {
             Some(page_checksum_new(
                 segment_number(&manifest_path_pg(&file.name).log_text()),
@@ -2746,6 +3078,12 @@ fn copy_bundle(
                 buffer_size: context.buffer_size,
                 cipher: context.cipher,
                 page_checksum,
+                limit: standby_copy_limit(
+                    context.backup_standby,
+                    context.standby_exp,
+                    &file.name,
+                    file.size_original,
+                ),
             },
         )?;
 
@@ -3730,6 +4068,317 @@ mod tests {
         assert_eq!(segment_number("pg_data/base/1/1234.0"), 0);
     }
 
+    /// The standby expression text is exactly what `process.c.inc:814-819` builds, for both sides
+    /// of the `pg_xact`/`pg_clog` rename.
+    #[test]
+    fn standby_expression_text_matches_upstream() {
+        assert_eq!(
+            backup_standby_expression(9),
+            "^((pg_data/(base|global|pg_clog|pg_multixact))|pg_tblspc)/"
+        );
+        assert_eq!(
+            backup_standby_expression(16),
+            "^((pg_data/(base|global|pg_xact|pg_multixact))|pg_tblspc)/"
+        );
+    }
+
+    /// `backupProcessFilePrimary()` decides per manifest path whether the bytes come from the
+    /// standby or the primary. These vectors mirror the paths upstream's own backup-standby tests
+    /// place in the manifest: `base` relations, the `global` catalogue (with `pg_control` always on
+    /// the primary), transaction status, multitransaction, a tablespace target, and paths that must
+    /// not match.
+    #[test]
+    fn standby_routing_matches_upstream_vectors() {
+        let exp = BackupStandbyExp::new(16);
+        let standby = [
+            "pg_data/base/1/1",
+            "pg_data/base/16384/2601",
+            "pg_data/global/1262",
+            "pg_data/pg_xact/0000",
+            "pg_data/pg_multixact/offsets/0000",
+            "pg_data/pg_multixact/members/0000",
+            "pg_tblspc/32768/PG_11_201809051/1/5",
+        ];
+        for name in standby {
+            assert!(
+                !backup_process_file_primary(&exp, name),
+                "{name} must be read from the standby"
+            );
+        }
+
+        let primary = [
+            // pg_control is explicitly excluded even though the expression covers its directory.
+            "pg_data/global/pg_control",
+            // WAL is not replayed on the standby.
+            "pg_data/pg_wal/000000010000000000000001",
+            // Directories outside base/global/pg_xact/pg_multixact are the primary's.
+            "pg_data/pg_subtrans/0000",
+            "pg_data/pg_dynshmem/mmap.pid",
+            "pg_data/pg_replslot/slot",
+            // Cluster-level files at the root of pg_data.
+            "pg_data/PG_VERSION",
+            "pg_data/postgresql.conf",
+            "pg_data/backup_label",
+            "pg_data/tablespace_map",
+            // A prefix that merely starts with similar bytes does not match.
+            "pg_data/base",
+            "pg_data/global",
+            "pg_tblspc",
+            "pg_datastore/1/1",
+        ];
+        for name in primary {
+            assert!(
+                backup_process_file_primary(&exp, name),
+                "{name} must be read from the primary"
+            );
+        }
+    }
+
+    /// The transaction-status directory is `pg_clog` before PostgreSQL 10, so a `pg_clog` path is a
+    /// standby path then and a primary path at 10+ (where the directory no longer exists).
+    #[test]
+    fn standby_routing_follows_the_pg_clog_pg_xact_rename() {
+        let exp_9 = BackupStandbyExp::new(9);
+        assert!(!backup_process_file_primary(&exp_9, "pg_data/pg_clog/0000"));
+        assert!(backup_process_file_primary(&exp_9, "pg_data/pg_xact/0000"));
+
+        let exp_10 = BackupStandbyExp::new(10);
+        assert!(backup_process_file_primary(&exp_10, "pg_data/pg_clog/0000"));
+        assert!(!backup_process_file_primary(
+            &exp_10,
+            "pg_data/pg_xact/0000"
+        ));
+    }
+
+    /// With a standby, the source path for a covered file is under the standby's data directory and
+    /// `pg_control` comes from the primary's; tablespace targets route too.
+    #[test]
+    fn copy_source_picks_the_standby_for_covered_paths() {
+        let root = temp_root("standby-source");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+        let cipher = CipherSpec::none();
+        let exp = BackupStandbyExp::new(16);
+        let ctx = FileCopyCtx {
+            storage: &storage,
+            pg_base: "/primary",
+            backup_path: "backup/test/label",
+            backup_dir: "backup/test",
+            compress: CompressType::None,
+            compress_level: 0,
+            buffer_size: 8192,
+            cipher: &cipher,
+            block_incr: false,
+            block_incr_size_super: 0,
+            page_size: PgPageSize::Size8KiB,
+            segment_page_total: 131_072,
+            page_header_check: false,
+            checksum_page_error: false,
+            backup_standby: true,
+            standby_base: Some("/standby"),
+            standby_exp: &exp,
+        };
+
+        assert_eq!(
+            copy_source(&ctx, &PgString::from_bytes(b"pg_data/base/1/2")),
+            "/standby/base/1/2"
+        );
+        assert_eq!(
+            copy_source(&ctx, &PgString::from_bytes(b"pg_tblspc/32768/PG_11/1/5")),
+            "/standby/pg_tblspc/32768/PG_11/1/5"
+        );
+        assert_eq!(
+            copy_source(&ctx, &PgString::from_bytes(b"pg_data/global/pg_control")),
+            "/primary/global/pg_control",
+            "pg_control is always the primary's"
+        );
+        assert_eq!(
+            copy_source(
+                &ctx,
+                &PgString::from_bytes(b"pg_data/pg_wal/000000010000000000000001")
+            ),
+            "/primary/pg_wal/000000010000000000000001",
+            "WAL is never replayed on the standby"
+        );
+    }
+
+    /// A file read from a standby is bounded by the primary manifest's size; `pg_control` and any
+    /// non-standby run are unbounded.
+    #[test]
+    fn standby_copy_limit_truncates_to_the_primary_size() {
+        let exp = BackupStandbyExp::new(16);
+        let base = PgString::from_bytes(b"pg_data/base/1/2");
+        assert_eq!(standby_copy_limit(true, &exp, &base, 2), Some(2));
+
+        let pg_control = PgString::from_bytes(b"pg_data/global/pg_control");
+        assert_eq!(standby_copy_limit(true, &exp, &pg_control, 8192), None);
+
+        let wal = PgString::from_bytes(b"pg_data/pg_wal/000000010000000000000001");
+        assert_eq!(standby_copy_limit(true, &exp, &wal, 16), None);
+
+        assert_eq!(standby_copy_limit(false, &exp, &base, 2), None);
+    }
+
+    /// `copy_file` reads no more than the limit and stores exactly those bytes.
+    #[test]
+    fn copy_file_honours_the_standby_limit() {
+        let root = temp_root("standby-limit");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let source = root.join("pg/base/1/2");
+        std::fs::create_dir_all(source.parent().expect("parent")).expect("source dir");
+        std::fs::write(&source, b"5678").expect("source");
+
+        let storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+        let cipher = CipherSpec::none();
+        let mut write = storage.new_write("out", &write_options_default());
+        write.open().expect("open");
+        let copied = copy_file(
+            &mut write,
+            PlainCopy {
+                source: source.to_str().unwrap(),
+                compress: CompressType::None,
+                compress_level: 0,
+                buffer_size: 8192,
+                cipher: &cipher,
+                page_checksum: None,
+                limit: Some(2),
+            },
+        )
+        .expect("copy");
+        write.close().expect("close");
+
+        assert_eq!(
+            copied.raw_size, 2,
+            "only the primary-visible bytes are read"
+        );
+        assert_eq!(
+            copied.raw_checksum,
+            hash_one(HASH_TYPE_SHA1, b"56").expect("hash")
+        );
+        assert_eq!(std::fs::read(repo.join("out")).expect("stored"), b"56");
+    }
+
+    /// End-to-end read routing without a live standby: the manifest is built from a primary tree,
+    /// and the copy reads covered paths from a separate standby tree. This is the whole standby read
+    /// path except the database discovery and replay wait, which need a real cluster in recovery.
+    #[test]
+    fn backup_from_standby_reads_covered_paths_from_the_standby_tree() {
+        let root = temp_root("standby-read");
+        let repo = root.join("repo");
+        let primary = root.join("primary");
+        let standby = root.join("standby");
+        std::fs::create_dir_all(repo.join("backup/test/20240101-000000F")).expect("repo dirs");
+        for base in [&primary, &standby] {
+            std::fs::create_dir_all(base.join("base/1")).expect("base dir");
+            std::fs::create_dir_all(base.join("global")).expect("global dir");
+            std::fs::create_dir_all(base.join("pg_xact")).expect("xact dir");
+        }
+        // `base/1/1`, `global/9999` and `pg_xact/0000` are covered by the expression; `PG_VERSION`
+        // and `postgresql.conf` are not and must come from the primary.
+        std::fs::write(primary.join("PG_VERSION"), b"16\n").expect("primary version");
+        std::fs::write(primary.join("postgresql.conf"), b"primary-config").expect("primary config");
+        std::fs::write(primary.join("base/1/1"), b"PRI").expect("primary relation");
+        std::fs::write(primary.join("global/9999"), b"PG").expect("primary global");
+        std::fs::write(primary.join("pg_xact/0000"), b"PX").expect("primary xact");
+        std::fs::write(standby.join("base/1/1"), b"STANDBY").expect("standby relation");
+        std::fs::write(standby.join("global/9999"), b"SG").expect("standby global");
+        std::fs::write(standby.join("pg_xact/0000"), b"SX").expect("standby xact");
+
+        let pg_storage = PosixStorage::new(
+            primary.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+
+        copy_manifest_files(
+            &mut manifest,
+            CopyManifestFiles {
+                storage: &repo_storage,
+                pg_storage: &pg_storage,
+                backup_path: "backup/test/20240101-000000F",
+                backup_dir: "backup/test",
+                compress: CompressType::None,
+                compress_level: 0,
+                buffer_size: 8192,
+                cipher: &CipherSpec::none(),
+                manifest_cipher: &CipherSpec::none(),
+                manifest_save_threshold: u64::MAX,
+                block_incr: false,
+                block_incr_size_super: 0,
+                bundle: false,
+                bundle_size: 0,
+                bundle_limit: 0,
+                page_size: PgPageSize::Size8KiB,
+                segment_page_total: 131_072,
+                page_header_check: true,
+                checksum_page_error: false,
+                backup_standby: true,
+                standby_base: Some(standby.to_str().unwrap()),
+                pg_version: 16,
+            },
+        )
+        .expect("standby copy");
+
+        let backup = repo.join("backup/test/20240101-000000F");
+        // `base/1/1` is covered, read from the standby and truncated to the primary's recorded size.
+        assert_eq!(
+            std::fs::read(backup.join("pg_data/base/1/1")).expect("stored relation"),
+            b"STA"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("pg_data/global/9999")).expect("stored global"),
+            b"SG"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("pg_data/pg_xact/0000")).expect("stored xact"),
+            b"SX"
+        );
+        // Not covered: the primary's bytes are stored.
+        assert_eq!(
+            std::fs::read(backup.join("pg_data/PG_VERSION")).expect("stored version"),
+            b"16\n"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("pg_data/postgresql.conf")).expect("stored config"),
+            b"primary-config"
+        );
+    }
+
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let unique = format!(
             "pgbr-backup-wiring-{tag}-{}-{}",
@@ -3826,6 +4475,9 @@ mod tests {
                 segment_page_total: 131_072,
                 page_header_check: true,
                 checksum_page_error: false,
+                backup_standby: false,
+                standby_base: None,
+                pg_version: 16,
             },
         )
         .expect("copy with page checksums");
@@ -3948,6 +4600,9 @@ mod tests {
                 segment_page_total: 131_072,
                 page_header_check: true,
                 checksum_page_error: false,
+                backup_standby: false,
+                standby_base: None,
+                pg_version: 16,
             },
         )
         .expect("copy without page checksums");
@@ -4026,6 +4681,9 @@ mod tests {
                 segment_page_total: 131_072,
                 page_header_check: true,
                 checksum_page_error: true,
+                backup_standby: false,
+                standby_base: None,
+                pg_version: 16,
             },
         )
         .expect_err("checksum-page-error=y must abort");
