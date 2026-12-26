@@ -40,4 +40,5 @@ pub mod restore;
 pub mod restore_recovery;
 pub mod restore_sync;
 pub mod restore_timeline;
+pub mod role;
 pub mod stanza;

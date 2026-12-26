@@ -94,6 +94,8 @@ pub const PROTOCOL_CLIENT_TYPE_REMOTE: u64 = 0xb47b4b20;
 
 /// Command `config` (`STRID5("config", 0xe9339e30)`).
 pub const PROTOCOL_COMMAND_CONFIG: u64 = 0xe9339e30;
+/// Command `config-option` (`STRID5("opt-g", 0x7dd20f0)`, `config/protocol.h:24`).
+pub const PROTOCOL_COMMAND_CONFIG_OPTION: u64 = 0x7dd20f0;
 /// Command `exit` (`STRID5("exit", 0xa27050)`).
 pub const PROTOCOL_COMMAND_EXIT: u64 = 0xa27050;
 /// Command `noop` (`STRID5("noop", 0x83dee0)`).

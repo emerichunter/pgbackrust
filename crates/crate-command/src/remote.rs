@@ -16,8 +16,9 @@
 
 use crate_config::config::{
     cfg_lock_remote_required, cfg_option_group, cfg_option_group_id, cfg_option_group_idx_to_key,
-    cfg_option_group_idx_total, cfg_option_idx_bool, cfg_option_idx_int64, cfg_option_idx_str,
-    cfg_option_idx_str_id, cfg_option_idx_test, cfg_option_uint,
+    cfg_option_group_idx_total, cfg_option_idx_bool, cfg_option_idx_default_value,
+    cfg_option_idx_int64, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_test,
+    cfg_option_uint,
 };
 use crate_config::parse::{
     CfgParseOptionParam, ConfigOptionDataType, cfg_parse_option, cfg_parse_option_data_type,
@@ -95,11 +96,16 @@ fn cfg_option_key_to_idx(option: ConfigOption, key: u32) -> Result<usize> {
 
 /// Get an option value as a Variant (`cfgOptionIdxVar()`, `config/config.c:703-750`).
 ///
-/// Hash and list options need the Variant key-value/list infrastructure, which is not ported; they
-/// return a null variant, exactly as an unset option does.
+/// An unset option returns its typed default (`cfgOptionIdxVar` reads `cfgOptionIdxDefaultValue`
+/// when the index is not set), so a remote that still carries the default for `repo-cipher-type`
+/// answers with the `none` string id rather than a null. Hash and list options need the Variant
+/// key-value/list infrastructure, which is not ported; they return a null variant.
 fn cfg_option_idx_var(option: ConfigOption, idx: usize) -> Variant {
     if !cfg_option_idx_test(option, idx) {
-        return Variant::Null;
+        return match cfg_option_idx_default_value(option, idx) {
+            Some(default) => cfg_default_var(option, &default),
+            None => Variant::Null,
+        };
     }
 
     match cfg_parse_option_data_type(option) {
@@ -107,6 +113,22 @@ fn cfg_option_idx_var(option: ConfigOption, idx: usize) -> Variant {
         ConfigOptionDataType::Integer => var_new_int64(cfg_option_idx_int64(option, idx)),
         ConfigOptionDataType::StringId => var_new_uint64(cfg_option_idx_str_id(option, idx)),
         ConfigOptionDataType::String => var_new_str_z(cfg_option_idx_str(option, idx).as_bytes()),
+        ConfigOptionDataType::Hash | ConfigOptionDataType::List => Variant::Null,
+    }
+}
+
+/// Convert an option's stored default (the raw display string the parse layer keeps) to a typed
+/// Variant, matching `cfgOptionIdxDefaultValue()`.
+fn cfg_default_var(option: ConfigOption, default: &str) -> Variant {
+    match cfg_parse_option_data_type(option) {
+        ConfigOptionDataType::Boolean => var_new_bool(default == "y" || default == "true"),
+        ConfigOptionDataType::Integer => var_new_int64(default.parse().unwrap_or(0)),
+        ConfigOptionDataType::StringId => var_new_uint64(crate_types::string_id::str_id_from_zn(
+            default.as_bytes(),
+            default.len(),
+            crate_types::string_id::STRING_ID_SEQ_NONE,
+        )),
+        ConfigOptionDataType::String => var_new_str_z(default.as_bytes()),
         ConfigOptionDataType::Hash | ConfigOptionDataType::List => Variant::Null,
     }
 }

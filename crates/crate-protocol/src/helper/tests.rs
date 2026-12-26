@@ -340,7 +340,7 @@ fn keep_alive_sends_noop_only_when_idle() {
 
     // Fresh client: idle for less than PROTOCOL_KEEP_ALIVE_TIME, so no noop is sent.
     let keep_alive_time = client.keep_alive_time();
-    protocol_keep_alive();
+    client.keep_alive().expect("keep alive");
     assert_eq!(
         noops.load(Ordering::SeqCst),
         1,
@@ -354,7 +354,7 @@ fn keep_alive_sends_noop_only_when_idle() {
 
     // Expire the keep-alive time; the next call sends a noop.
     client.keep_alive_time_set(0);
-    protocol_keep_alive();
+    client.keep_alive().expect("keep alive");
     assert_eq!(
         noops.load(Ordering::SeqCst),
         2,
@@ -371,11 +371,21 @@ fn keep_alive_sends_noop_only_when_idle() {
     let _ = client
         .request(c_simple(), Some(simple_param(1)))
         .expect("request");
-    protocol_keep_alive();
+    client.keep_alive().expect("keep alive");
     assert_eq!(
         noops.load(Ordering::SeqCst),
         2,
         "a request resets the idle timer, so no keep-alive noop is sent"
+    );
+
+    // `protocolKeepAlive()` sends noops only to *remote* clients (`helper.c:866-885`); a local pair
+    // is a thread in the same process, so a stale local client is never pinged.
+    client.keep_alive_time_set(0);
+    protocol_keep_alive();
+    assert_eq!(
+        noops.load(Ordering::SeqCst),
+        2,
+        "protocolKeepAlive ignores local clients"
     );
 
     protocol_free();

@@ -9,6 +9,7 @@
 use std::process;
 
 use crate_config::ConfigCommand;
+use crate_config::ConfigCommandRole;
 use crate_config::parse::{CfgParseParam, cfg_parse};
 use crate_error::{Error, Result, error_type};
 
@@ -99,7 +100,16 @@ fn run_command(args: &[String], command: ConfigCommand) -> Result<i32> {
     let outcome = (|| {
         crate_command::lock::cmd_lock_begin()?;
         crate_command::command::cmd_load_warnings()?;
-        dispatch_command(effective)
+        // A `local`/`remote` role process serves the protocol over its standard streams rather than
+        // running a command of its own (`main.c:262-277`). This is the branch the SSH remote
+        // invocation lands in when the far side runs the same binary.
+        match crate_config::config::cfg_command_role() {
+            ConfigCommandRole::Local | ConfigCommandRole::Remote => {
+                crate_command::role::role_server_run()?;
+                Ok(0)
+            }
+            _ => dispatch_command(effective),
+        }
     })();
 
     // Release any locks but ignore errors, as `exitSafe()` does (`command/exit.c:170-173`). A
