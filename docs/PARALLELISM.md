@@ -317,12 +317,43 @@ command that has it.
 - **The job count is honoured.** N workers on a fixture with more queues than N, and
   `--process-max=1` behaves exactly like today's sequential path.
 
-## 11. Subset, stated plainly
+## 11. Status
 
-Done this round: the option's validation message, the queue-split helpers driven by client 0, this
-design, the ledger row.
+Round 71: the option's validation message, the queue-split helpers driven by client 0, this design,
+the ledger row.
 
-Not done this round: the `bp-f` worker handler, the parallel `backupJobCallback`/`process-max`
-execution for backup (or restore/archive-get-async), the worker-id log surface, and every test in
-section 10. They are the body of the next round and are logged as `design` (not `ported`) in the
-ledger. No repository bytes change from this round.
+Round 72 (this round): the copy phase of a backup runs on `--process-max` workers, and the
+repository it produces is byte-identical to the one-worker repository.
+
+- **The workers run.** `crate-command/src/backup.rs` builds the per-target queues and plans each
+  into jobs (an unbundled file or a bundle) with a bundle id fixed before any worker starts.
+  `BackupJobProvider` implements `ProtocolParallelJobProvider` and hands one job per client with the
+  `backupJobQueueNext` ring scan; `run_copy_workers` registers a local worker (`bp-f`,
+  `backupFileProtocol`) over the port's thread-per-client `UnixStream::pair()` mechanism, adds
+  `process-max` clients and drives `protocol_parallel_process`.
+- **What crosses the wire.** The per-job queue crosses the protocol pack; the job-invariant copy
+  options (storages, compression, cipher, page size, `bundleRaw`, the block-incremental reference)
+  are the worker's own environment held in `WorkerOptions` behind an `Arc`, the port equivalent of
+  the values the upstream worker process re-resolves from its config. The worker returns one result
+  record per file (`backup_file_worker`), the parent's `backup_job_result` records them.
+- **What stays in the parent.** Every manifest write, the periodic `backup.manifest.copy` save, the
+  `size_progress` accounting, file-removal collection and the summary warning. Bundle ids are fixed
+  deterministically (queue order, then plan order) so `bundle/<id>` names are identical for any
+  worker count — the one deliberate deviation from upstream's draw-order allocation, which is
+  deterministic only for a single worker.
+- **Workers carry their identity.** `log_file_copied`/`log_checksum_resumed`/the `skip file` line
+  take the job's `process_id` (`clientIdx + 1`) and log through `log(...pid...)`.
+- **Failure.** A worker error is re-thrown with its code and message; `run_copy_workers` reaps every
+  worker through `protocol_free()` on both paths and **asserts** `workers_active == 0` before it
+  returns; the final manifest is only published by `finish_manifest` after a successful copy.
+- **Tests.** `backup::tests::parallel_copy_matches_one_worker_repository` (one worker vs four,
+  twice: repository bytes and manifest per-file records equal, over a fixture with two queues and
+  several bundles), `parallel_copy_failure_fails_the_run_and_reaps_workers`,
+  `parallel_copy_one_worker_processes_every_queue`.
+
+Not done in this round (kept in the design and the ledger): restore and archive-get-async worker
+execution (separate ledger rows), the standby `queueOffset` (files are routed by source path), and
+the `--process-max=1` *log* comparison against the reference binary's worker lines (the existing
+backup oracle differentials normalise process id and pass with `process-max=1`). No repository bytes
+change for the existing single-worker tests.
+

@@ -23,16 +23,17 @@
 
 use std::cmp::Ordering;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
     CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_display,
     cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_idx_uint,
     cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
-    cfg_option_test, cfg_option_uint64, cfg_option_valid,
+    cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
-use crate_error::{Error, Result, error_type};
+use crate_error::{Error, Result, error_type, throw_code};
 use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{
     BackupType as InfoBackupType, InfoBackup, InfoBackupData, info_backup_cipher_spec_add,
@@ -47,9 +48,22 @@ use crate_info::manifest::{
 };
 use crate_io::compress::CompressType;
 use crate_io::filter::Filter;
-use crate_pack::{PackRead, PackWrite, ReadParam, WriteParam};
+use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_postgres::page::PgPageSize;
+use crate_protocol::helper::{
+    protocol_free, protocol_keep_alive, protocol_local_get, protocol_local_worker_set,
+};
+use crate_protocol::parallel::{
+    ProtocolParallelJobProvider, protocol_parallel_client_add, protocol_parallel_done,
+    protocol_parallel_new, protocol_parallel_process, protocol_parallel_result,
+};
+use crate_protocol::parallel_job::ProtocolParallelJob;
+use crate_protocol::protocol::ProtocolStorageType;
+use crate_protocol::server::{
+    ProtocolServerHandler, ProtocolServerResult, protocol_server_process,
+};
+use crate_protocol::{ProtocolSocketSession, protocol_server};
 use crate_storage::posix::PosixStorage;
 use crate_storage::storage::{
     FileType, InfoLevel, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage, StorageFeature,
@@ -59,7 +73,9 @@ use crate_storage::write::StorageWrite;
 use crate_types::String as PgString;
 use crate_types::buffer::Buffer;
 use crate_types::list::SortOrder;
-use crate_types::variant::{var_bool, var_uint_force};
+use crate_types::variant::{
+    VariantType, var_bool, var_new_str_z, var_new_uint64, var_type, var_uint_force, var_uint64,
+};
 
 use crate_crypto::cipher_block::{CipherBlock, CipherBlockHeader, CipherMode, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1, hash_one};
@@ -94,6 +110,15 @@ const BACKUP_TYPE_DIFF: u32 = 1;
 const BACKUP_TYPE_INCR: u32 = 2;
 const COMPRESS_NONE: u32 = 0;
 const COMPRESS_GZ: u32 = 2;
+
+/// `PROTOCOL_COMMAND_BACKUP_FILE` = `STRID5("bp-f", 0x36e020)` (`command/backup/protocol.h:25`).
+const PROTOCOL_COMMAND_BACKUP_FILE: u64 = 0x36e020;
+
+/// `BackupCopyResult` values (`command/backup/protocol.h:11-18`), in the upstream enum order.
+const BACKUP_COPY_RESULT_CHECKSUM: u32 = 0;
+const BACKUP_COPY_RESULT_COPY: u32 = 1;
+const BACKUP_COPY_RESULT_SKIP: u32 = 2;
+const BACKUP_COPY_RESULT_NOOP: u32 = 3;
 
 /// `CFGOPTVAL_BACKUP_STANDBY_N` — `backup-standby=n` (`config.auto.h:161`).
 const BACKUP_STANDBY_N: u64 = 0;
@@ -812,6 +837,8 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
             backup_standby: backup_from_standby,
             standby_base: standby_base.as_deref(),
             pg_version: info_pg.version,
+            process_max: cfg_option_uint(ConfigOption::ProcessMax),
+            protocol_timeout: cfg_option_uint64(ConfigOption::ProtocolTimeout),
         },
     )?;
 
@@ -2305,6 +2332,12 @@ struct CopyManifestFiles<'a> {
     standby_base: Option<&'a str>,
     /// PostgreSQL version, selecting `pg_xact`/`pg_clog` in the standby expression.
     pg_version: u32,
+    /// `--process-max`: the number of copy workers (`process.c.inc:899-902`). The copy phase runs
+    /// on this many spawned local workers; each takes jobs from the per-target queues.
+    process_max: u32,
+    /// `--protocol-timeout`, used as the parallel executor's wait timeout. It is passed in rather
+    /// than read from config so the copy loop is driveable from a unit test with no loaded config.
+    protocol_timeout: u64,
 }
 
 fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) -> Result<()> {
@@ -2331,6 +2364,8 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         backup_standby,
         standby_base,
         pg_version,
+        process_max,
+        protocol_timeout,
     } = context;
     let mut missing: Vec<String> = Vec::new();
     let mut warning_total = 0usize;
@@ -2431,10 +2466,15 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
 
         size_total += file.size_original;
         jobs.push(CopyJob {
-            idx,
             name: file.name.bytes().to_vec(),
             size: file.size,
             size_original: file.size_original,
+            size_repo: file.size_repo,
+            checksum_sha1: file.checksum_sha1.clone(),
+            checksum_repo_sha1: file.checksum_repo_sha1.clone(),
+            block_incr_size: file.block_incr_size,
+            block_incr_checksum_size: file.block_incr_checksum_size,
+            block_incr_map_size: file.block_incr_map_size,
             timestamp: file.timestamp,
             reference: file.reference.as_ref().map(|r| r.bytes().to_vec()),
             prior_bundle_id: file.bundle_id,
@@ -2443,6 +2483,7 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             bundled,
             resume: file.resume,
             delta: file.delta,
+            checksum_page: file.checksum_page,
         });
     }
 
@@ -2460,65 +2501,70 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         queues[queue].push(job);
     }
 
+    // Plan each queue once (order + bundle grouping) and assign each bundled group its bundle id
+    // in the order a single worker draws the queues (queue 0 first, then 1, ...). See
+    // `docs/PARALLELISM.md` §3: fixing the id before any worker runs is what makes `bundle/<id>`
+    // names identical for N workers and for one worker.
+    let mut planned: Vec<Vec<PlannedJob>> = Vec::with_capacity(queues.len());
     let mut bundle_id = 1u64;
-    let mut size_progress = 0u64;
+    for queue in &queues {
+        let mut queue_jobs: Vec<PlannedJob> = Vec::new();
+        for group in plan_queue(queue, bundle_size) {
+            let id = if group[0].bundled {
+                let id = bundle_id;
+                bundle_id += 1;
+                id
+            } else {
+                0
+            };
+            queue_jobs.push(PlannedJob {
+                files: group,
+                bundle_id: id,
+            });
+        }
+        planned.push(queue_jobs);
+    }
+    drop(queues);
 
     // Save the manifest every 1% of the backup size or `manifest-save-threshold`, whichever is
     // greater (`process.c.inc:909-916,934-939`). This is what makes a resume useful: a run killed
     // during processing leaves a `backup.manifest.copy` that already carries the checksums of the
-    // files copied so far, so they can be reused.
+    // files copied so far, so they can be reused. The periodic save runs in the parent, never in a
+    // worker (`docs/PARALLELISM.md` §3).
     let manifest_save_size = (size_total / 100).max(manifest_save_threshold);
+    let mut size_progress = 0u64;
     let mut manifest_save_last = 0u64;
+    let mut file_remove: Vec<String> = Vec::new();
 
-    // Draw the queues the way `backupJobCallback` draws them for one worker (`process.c.inc:633-771`):
-    // start at `clientIdx % queueTotal` and walk the ring with `backupJobQueueNext`. With a single
-    // worker that is queue 0, 1, ..., n-1 — the same order the sequential loop produced before, which
-    // is what keeps the repository bytes unchanged. Multi-worker execution lands in the next round
-    // (see docs/PARALLELISM.md); these two helpers are the split it will call per client.
-    let queue_total = queues.len();
-    let mut queue_idx = backup_job_queue_start(0, queue_total);
-    let queue_end = queue_idx;
-    loop {
-        let queue = std::mem::take(&mut queues[queue_idx]);
-
-        // The queue comparator orders the files and groups the bundled ones into bundles
-        // (`backupProcessQueueComparator` + `backupJobCallback`, process.c.inc:378-575).
-        for group in plan_queue(&queue, bundle_size) {
-            if group[0].bundled {
-                copy_bundle(
-                    manifest,
-                    bundle_id,
-                    &group,
-                    &context,
-                    &mut warning_total,
-                    size_total,
-                    &mut size_progress,
-                )?;
-                bundle_id += 1;
-            } else {
-                copy_standalone_file(
-                    manifest,
-                    &group[0],
-                    &context,
-                    &mut warning_total,
-                    size_total,
-                    &mut size_progress,
-                )?;
-            }
-
-            if size_progress - manifest_save_last >= manifest_save_size {
-                save_manifest_copy(storage, manifest, backup_path, manifest_cipher)?;
-                manifest_save_last = size_progress;
-            }
-        }
-
-        queue_idx = backup_job_queue_next(0, queue_idx, queue_total);
-        if queue_idx == queue_end {
-            break;
-        }
-    }
+    run_copy_workers(
+        CopyParent {
+            manifest,
+            context: &context,
+            storage,
+            backup_path,
+            manifest_cipher,
+            page_size,
+            size_total,
+            manifest_save_size,
+            size_progress: &mut size_progress,
+            manifest_save_last: &mut manifest_save_last,
+            file_remove: &mut file_remove,
+            warning_total: &mut warning_total,
+        },
+        pg_version,
+        planned,
+        process_max,
+        protocol_timeout,
+    )?;
 
     for name in missing {
+        manifest.file_remove(&PgString::from_bytes(name.as_bytes()));
+    }
+
+    // Files removed by the database during the copy are dropped from the manifest only after all
+    // jobs finish (`process.c.inc:953-956`), because removing them earlier would invalidate the
+    // manifest pointers the workers' results are applied to.
+    for name in file_remove {
         manifest.file_remove(&PgString::from_bytes(name.as_bytes()));
     }
 
@@ -2536,18 +2582,704 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
     Ok(())
 }
 
+// ── Parallel copy workers (`src/command/backup/protocol.c`, `src/protocol/parallel.c`) ──────────
+//
+// The copy phase runs on `--process-max` spawned local workers. The parent builds one queue per
+// backup target and hands each worker one job (an unbundled file or a whole bundle) at a time; a
+// worker copies with its own storage handles and returns per-file results; the parent records every
+// result on the manifest, in the parent, on one thread (`docs/PARALLELISM.md` §3-§5). The mechanism
+// is the port's thread-based local worker over a `UnixStream::pair()` (`protocol_local_get`, the
+// `local` role), the same executor archive-push-async and verify already use (AGENTS.md §3).
+
+/// A copy job after queue planning: one unbundled file or one bundle, with the bundle id the worker
+/// stores it under (`0` for an unbundled file).
+struct PlannedJob {
+    files: Vec<CopyJob>,
+    bundle_id: u64,
+}
+
+/// Per-file copy result (`BackupFileResult`, `file.c.inc`): what the worker computes and the parent
+/// records.
+struct WorkerCopyResult {
+    /// `BackupCopyResult`.
+    copy_result: u32,
+    /// Was a resumed file recopied because the repo copy was corrupt (`repoInvalid`)?
+    repo_invalid: bool,
+    /// Raw source size copied (`copySize`).
+    copy_size: u64,
+    /// Stored size (`repoSize`).
+    repo_size: u64,
+    /// SHA-1 over the raw source bytes (`copyChecksum`).
+    copy_checksum: Vec<u8>,
+    /// SHA-1 over the stored bytes, `None` when compression/encryption did not run.
+    repo_checksum: Option<Vec<u8>>,
+    /// Offset in the bundle (`bundleOffset`); `0` for a standalone file.
+    bundle_offset: u64,
+    /// Stored block-incremental map size (`blockIncrMapSize`); `0` when not block-incremental.
+    block_incr_map_size: u64,
+    /// Page checksum filter result pack (`pageChecksumResult`), `None` when the filter did not run.
+    page_checksum_result: Option<Vec<u8>>,
+}
+
+/// One file's result with the manifest name the parent uses to find it.
+struct WorkerOutcome {
+    name: Vec<u8>,
+    result: WorkerCopyResult,
+}
+
+/// The copy options a worker needs beyond the per-file data, built from [`FileCopyCtx`]. This is the
+/// worker's "connection to what it needs": the storage handles and option values the upstream
+/// worker process re-resolves from its config. It is shared with every worker thread behind an
+/// `Arc`; only the per-job queue crosses the protocol pack.
+struct WorkerOptions {
+    storage: PosixStorage,
+    pg_base: String,
+    backup_path: String,
+    backup_dir: String,
+    compress: CompressType,
+    compress_level: i32,
+    buffer_size: usize,
+    cipher: CipherSpec,
+    bundle_raw: bool,
+    reference: u32,
+    block_incr: bool,
+    block_incr_size_super: u64,
+    page_size: PgPageSize,
+    segment_page_total: u32,
+    page_header_check: bool,
+    checksum_page_error: bool,
+    backup_standby: bool,
+    standby_base: Option<String>,
+    pg_version: u32,
+    /// Count of worker threads currently running the local worker. Every spawned worker increments
+    /// it on entry and decrements it on exit (guard), so the parent can assert — not assume — that
+    /// no worker survives the run.
+    workers_active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Decrements [`WorkerOptions::workers_active`] when a worker thread ends, success or failure.
+struct WorkerActiveGuard(Arc<WorkerOptions>);
+
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        self.0
+            .workers_active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl WorkerOptions {
+    /// Build the worker options from the parent's copy context and the PostgreSQL version (the
+    /// version only rebuilds the standby expression, which the worker likewise derives from config).
+    fn from_context(context: &FileCopyCtx<'_>, pg_version: u32) -> Self {
+        Self {
+            storage: context.storage.clone(),
+            pg_base: context.pg_base.to_string(),
+            backup_path: context.backup_path.to_string(),
+            backup_dir: context.backup_dir.to_string(),
+            compress: context.compress,
+            compress_level: context.compress_level,
+            buffer_size: context.buffer_size,
+            cipher: context.cipher.clone(),
+            bundle_raw: context.bundle_raw,
+            reference: context.reference,
+            block_incr: context.block_incr,
+            block_incr_size_super: context.block_incr_size_super,
+            page_size: context.page_size,
+            segment_page_total: context.segment_page_total,
+            page_header_check: context.page_header_check,
+            checksum_page_error: context.checksum_page_error,
+            backup_standby: context.backup_standby,
+            standby_base: context.standby_base.map(str::to_string),
+            pg_version,
+            workers_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    /// A [`FileCopyCtx`] over these owned options, so the copy functions run unchanged on a worker.
+    fn file_ctx<'a>(&'a self, standby_exp: &'a BackupStandbyExp) -> FileCopyCtx<'a> {
+        FileCopyCtx {
+            storage: &self.storage,
+            pg_base: &self.pg_base,
+            backup_path: &self.backup_path,
+            backup_dir: &self.backup_dir,
+            compress: self.compress,
+            compress_level: self.compress_level,
+            buffer_size: self.buffer_size,
+            cipher: &self.cipher,
+            bundle_raw: self.bundle_raw,
+            reference: self.reference,
+            block_incr: self.block_incr,
+            block_incr_size_super: self.block_incr_size_super,
+            page_size: self.page_size,
+            segment_page_total: self.segment_page_total,
+            page_header_check: self.page_header_check,
+            checksum_page_error: self.checksum_page_error,
+            backup_standby: self.backup_standby,
+            standby_base: self.standby_base.as_deref(),
+            standby_exp,
+        }
+    }
+}
+
+/// The parallel job provider over the planned queues (`backupJobCallback`, `process.c.inc:633-771`).
+///
+/// Each client starts at `clientIdx % queueTotal` and walks the ring with [`backup_job_queue_next`],
+/// taking one job (one planned group) at a time and returning `None` once every queue is drained.
+/// Bundle ids are already fixed on the groups (see [`copy_manifest_files`]), so the repository a
+/// worker produces does not depend on which worker drew the job.
+struct BackupJobProvider {
+    queues: Vec<Vec<PlannedJob>>,
+}
+
+impl ProtocolParallelJobProvider for BackupJobProvider {
+    fn job(&mut self, client_idx: u32) -> Option<ProtocolParallelJob> {
+        let queue_total = self.queues.len();
+        if queue_total == 0 {
+            return None;
+        }
+
+        // Determine where to begin scanning the queue (stop when back here) (`process.c.inc:645-653`).
+        let start = backup_job_queue_start(client_idx, queue_total);
+        let mut queue_idx = start;
+        loop {
+            if !self.queues[queue_idx].is_empty() {
+                let planned = self.queues[queue_idx].remove(0);
+                return Some(planned_job(&planned));
+            }
+
+            queue_idx = backup_job_queue_next(client_idx, queue_idx, queue_total);
+            if queue_idx == start {
+                return None;
+            }
+        }
+    }
+}
+
+/// Build the protocol job for one planned group (`backupJobCallback`'s pack, `process.c.inc:663-745`).
+///
+/// The job key is the bundle id for a bundle and the file name for an unbundled file, exactly as
+/// upstream; the parent reads the bundle id back from the key when it applies the result. Only the
+/// per-job queue crosses the wire — the job-invariant copy options live in [`WorkerOptions`], the
+/// worker's own environment.
+fn planned_job(planned: &PlannedJob) -> ProtocolParallelJob {
+    let mut param = PackWrite::new(0);
+    param
+        .write_u64(planned.bundle_id, WriteParam::Default)
+        .expect("backup-file param bundle id");
+    param
+        .write_array_begin(IdParam::Default)
+        .expect("backup-file param array begin");
+
+    for job in &planned.files {
+        param
+            .write_obj_begin(IdParam::Default)
+            .expect("backup-file param file begin");
+        param
+            .write_str(Some(job.name.as_slice()), WriteParam::Default)
+            .expect("backup-file param file name");
+        param
+            .write_u64(job.size, WriteParam::Default)
+            .expect("backup-file param file size");
+        param
+            .write_u64(job.size_original, WriteParam::Default)
+            .expect("backup-file param original size");
+        param
+            .write_u64(job.size_repo, WriteParam::Default)
+            .expect("backup-file param repo size");
+        let checksum = job.checksum_sha1.as_deref().map(Buffer::from_bytes);
+        param
+            .write_bin(checksum.as_ref(), IdParam::Default)
+            .expect("backup-file param checksum");
+        let repo_checksum = job.checksum_repo_sha1.as_deref().map(Buffer::from_bytes);
+        param
+            .write_bin(repo_checksum.as_ref(), IdParam::Default)
+            .expect("backup-file param repo checksum");
+        param
+            .write_u64(job.block_incr_size, WriteParam::Default)
+            .expect("backup-file param block incr size");
+        if job.block_incr_size > 0 {
+            param
+                .write_u64(job.block_incr_checksum_size, WriteParam::Default)
+                .expect("backup-file param block checksum size");
+            param
+                .write_u64(job.block_incr_map_size, WriteParam::Default)
+                .expect("backup-file param block map size");
+        }
+        param
+            .write_str(job.reference.as_deref(), WriteParam::Default)
+            .expect("backup-file param reference");
+        param
+            .write_u64(job.prior_bundle_id, WriteParam::Default)
+            .expect("backup-file param prior bundle id");
+        param
+            .write_u64(job.prior_bundle_offset, WriteParam::Default)
+            .expect("backup-file param prior bundle offset");
+        param
+            .write_bool(job.resume, WriteParam::Default)
+            .expect("backup-file param resume");
+        param
+            .write_bool(job.delta, WriteParam::Default)
+            .expect("backup-file param delta");
+        param
+            .write_bool(job.checksum_page, WriteParam::Default)
+            .expect("backup-file param checksum page");
+        param.write_obj_end().expect("backup-file param file end");
+    }
+
+    param
+        .write_array_end()
+        .expect("backup-file param array end");
+    param.write_end().expect("backup-file param end");
+
+    let key = if planned.bundle_id != 0 {
+        var_new_uint64(planned.bundle_id)
+    } else {
+        var_new_str_z(&planned.files[0].name)
+    };
+
+    crate_protocol::protocol_parallel_job_new(&key, PROTOCOL_COMMAND_BACKUP_FILE, Some(param))
+}
+
+/// A required string from a pack (the caller asserts the field is present).
+fn required_pack_bytes(bytes: Option<Vec<u8>>) -> Vec<u8> {
+    bytes.unwrap_or_default()
+}
+
+/// The worker half of `backupFileProtocol` (`protocol.c:99-215`): unpack the queue, copy, return the
+/// per-file results. Runs on a worker thread over the local protocol pair.
+fn backup_file_protocol(
+    options: &WorkerOptions,
+    param: Option<PackRead<'_>>,
+) -> Result<Option<ProtocolServerResult>> {
+    let mut param = param.ok_or_else(|| {
+        Error::throw(
+            error_type("format"),
+            "backup-file protocol request requires a parameter pack",
+        )
+    })?;
+
+    let bundle_id = param.read_u64(ReadParam::Default)?;
+
+    let mut files = Vec::new();
+    param.read_array_begin(IdParam::Default)?;
+    while !param.read_null(IdParam::Default)? {
+        param.read_obj_begin(IdParam::Default)?;
+        let name = required_pack_bytes(param.read_str(IdParam::Default)?);
+        let size = param.read_u64(ReadParam::Default)?;
+        let size_original = param.read_u64(ReadParam::Default)?;
+        let size_repo = param.read_u64(ReadParam::Default)?;
+        let checksum_sha1 = param.read_bin(IdParam::Default)?;
+        let checksum_repo_sha1 = param.read_bin(IdParam::Default)?;
+        let block_incr_size = param.read_u64(ReadParam::Default)?;
+        let (block_incr_checksum_size, block_incr_map_size) = if block_incr_size > 0 {
+            (
+                param.read_u64(ReadParam::Default)?,
+                param.read_u64(ReadParam::Default)?,
+            )
+        } else {
+            (0, 0)
+        };
+        let reference = param.read_str(IdParam::Default)?;
+        let prior_bundle_id = param.read_u64(ReadParam::Default)?;
+        let prior_bundle_offset = param.read_u64(ReadParam::Default)?;
+        let resume = param.read_bool(ReadParam::Default)?;
+        let delta = param.read_bool(ReadParam::Default)?;
+        let checksum_page = param.read_bool(ReadParam::Default)?;
+        param.read_obj_end()?;
+
+        files.push(CopyJob {
+            name,
+            size,
+            size_original,
+            size_repo,
+            checksum_sha1,
+            checksum_repo_sha1,
+            block_incr_size,
+            block_incr_checksum_size,
+            block_incr_map_size,
+            timestamp: 0,
+            reference,
+            prior_bundle_id,
+            prior_bundle_offset,
+            block_incr: block_incr_size > 0,
+            bundled: false,
+            resume,
+            delta,
+            checksum_page,
+        });
+    }
+    param.read_array_end()?;
+
+    let outcomes = backup_file_worker(options, bundle_id, &files)?;
+
+    // Return the result records (`protocol.c:189-215`).
+    let mut result = ProtocolServerResult::new(0);
+    {
+        let pack = result.data();
+        pack.write_array_begin(IdParam::Default)?;
+        for outcome in &outcomes {
+            pack.write_obj_begin(IdParam::Default)?;
+            pack.write_str(Some(outcome.name.as_slice()), WriteParam::Default)?;
+            pack.write_u32(outcome.result.copy_result, WriteParam::DefaultWrite)?;
+            pack.write_bool(outcome.result.repo_invalid, WriteParam::Default)?;
+            pack.write_u64(outcome.result.copy_size, WriteParam::Default)?;
+            pack.write_u64(outcome.result.bundle_offset, WriteParam::Default)?;
+            pack.write_u64(outcome.result.block_incr_map_size, WriteParam::Default)?;
+            pack.write_u64(outcome.result.repo_size, WriteParam::Default)?;
+            let copy_checksum = Buffer::from_bytes(&outcome.result.copy_checksum);
+            pack.write_bin(Some(&copy_checksum), IdParam::Default)?;
+            let repo_checksum = outcome
+                .result
+                .repo_checksum
+                .as_deref()
+                .map(Buffer::from_bytes);
+            pack.write_bin(repo_checksum.as_ref(), IdParam::Default)?;
+            pack.write_pack(
+                outcome.result.page_checksum_result.as_deref(),
+                IdParam::Default,
+            )?;
+            pack.write_obj_end()?;
+        }
+        pack.write_array_end()?;
+    }
+
+    Ok(Some(result))
+}
+
+/// The worker body (`backupFile`, `file.c.inc:151-563`): copy the group's files and return one
+/// result each. A group is a bundle when its id is non-zero.
+fn backup_file_worker(
+    options: &WorkerOptions,
+    bundle_id: u64,
+    files: &[CopyJob],
+) -> Result<Vec<WorkerOutcome>> {
+    let standby_exp = BackupStandbyExp::new(options.pg_version);
+    let context = options.file_ctx(&standby_exp);
+
+    if bundle_id != 0 {
+        copy_bundle(bundle_id, files, &context)
+    } else {
+        let result = copy_standalone_file(&files[0], &context)?;
+        Ok(vec![WorkerOutcome {
+            name: files[0].name.clone(),
+            result,
+        }])
+    }
+}
+
+/// Emit a detail line with a process id (`LOG_DETAIL_PID_FMT`).
+fn log_detail_pid(process_id: u32, file: &str, function: &str, message: &str) -> Result<()> {
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Detail,
+        process_id,
+        0,
+        file,
+        function,
+        message,
+    )
+}
+
+/// The parent-side state the copy result loop updates. One thread owns it, so the manifest the
+/// workers never touch is written here and nowhere else (`process.c.inc:101-350`).
+struct CopyParent<'a, 'b> {
+    manifest: &'a mut Manifest,
+    context: &'a FileCopyCtx<'b>,
+    storage: &'a PosixStorage,
+    backup_path: &'a str,
+    manifest_cipher: &'a CipherSpec,
+    page_size: PgPageSize,
+    size_total: u64,
+    manifest_save_size: u64,
+    size_progress: &'a mut u64,
+    manifest_save_last: &'a mut u64,
+    file_remove: &'a mut Vec<String>,
+    warning_total: &'a mut usize,
+}
+
+/// The parent half of the copy (`backupJobResult`, `process.c.inc:101-350`): read each result
+/// record, log it with the worker's process id, update the manifest, advance the progress and save
+/// the resume manifest periodically. This runs on one thread, so the manifest never races.
+fn backup_job_result(
+    parent: &mut CopyParent<'_, '_>,
+    bundle_id: u64,
+    process_id: u32,
+    result: &mut PackRead<'_>,
+) -> Result<()> {
+    result.read_array_begin(IdParam::Default)?;
+    while !result.read_null(IdParam::Default)? {
+        result.read_obj_begin(IdParam::Default)?;
+        let name = required_pack_bytes(result.read_str(IdParam::Default)?);
+        let copy_result = result.read_u32(ReadParam::Default)?;
+        let repo_invalid = result.read_bool(ReadParam::Default)?;
+        let copy_size = result.read_u64(ReadParam::Default)?;
+        let bundle_offset = result.read_u64(ReadParam::Default)?;
+        let block_incr_map_size = result.read_u64(ReadParam::Default)?;
+        let repo_size = result.read_u64(ReadParam::Default)?;
+        let copy_checksum = result.read_bin(IdParam::Default)?.unwrap_or_default();
+        let repo_checksum = result.read_bin(IdParam::Default)?;
+        let page_checksum_result = result.read_pack(IdParam::Default)?;
+        result.read_obj_end()?;
+
+        let name_pg = PgString::from_bytes(&name);
+        let file = parent
+            .manifest
+            .file_find(&name_pg)
+            .cloned()
+            .ok_or_else(|| Error::throw(error_type("assert"), "manifest file not found"))?;
+        let source = copy_source(parent.context, &name_pg);
+
+        // Progress always advances by the original size, `process.c.inc:139-142`.
+        *parent.size_progress += file.size_original;
+
+        if copy_result == BACKUP_COPY_RESULT_NOOP {
+            let mut buffer = [0u8; 32];
+            let used = crate_types::cvt_pct_to_z(
+                *parent.size_progress,
+                parent.size_total.max(1),
+                &mut buffer,
+                32,
+            );
+            let pct = String::from_utf8_lossy(&buffer[..used]);
+            let checksum = if copy_size != 0 {
+                format!(
+                    " checksum {}",
+                    crate_types::encode_hex(&copy_checksum).log_text()
+                )
+            } else {
+                String::new()
+            };
+            log_detail_pid(
+                process_id,
+                "command/backup/file",
+                "backupFile",
+                &format!(
+                    "match file from prior backup {source} ({}->{pct}){checksum}",
+                    crate::archive::size_format(file.size_original)
+                ),
+            )?;
+        } else if copy_result == BACKUP_COPY_RESULT_CHECKSUM {
+            log_checksum_resumed(
+                process_id,
+                &source,
+                file.size_original,
+                copy_size,
+                &copy_checksum,
+                *parent.size_progress,
+                parent.size_total,
+            )?;
+        } else if copy_result == BACKUP_COPY_RESULT_SKIP {
+            log_detail_pid(
+                process_id,
+                "command/backup/file",
+                "backupFile",
+                &format!("skip file removed by database {source}"),
+            )?;
+            parent
+                .file_remove
+                .push(String::from_utf8_lossy(&name).into_owned());
+        } else {
+            // A resumed file recopied because the repo copy was corrupt (`process.c.inc:194-215`).
+            if repo_invalid {
+                crate_log::log_warn(
+                    "command/backup/process",
+                    "backupJobResult",
+                    &format!(
+                        "resumed backup file {} did not have expected checksum {}. The file was recopied and backup will continue \
+                         but this may be an issue unless the resumed backup path in the repository is known to be corrupted.\n\
+                         NOTE: this does not indicate a problem with the PostgreSQL page checksums.",
+                        name_pg.log_text(),
+                        crate_types::encode_hex(file.checksum_sha1.as_deref().unwrap_or_default())
+                            .log_text()
+                    ),
+                )?;
+            }
+
+            let bundle = if bundle_id != 0 {
+                Some((bundle_id, bundle_offset))
+            } else {
+                None
+            };
+            log_file_copied(
+                process_id,
+                &source,
+                bundle,
+                copy_size,
+                &copy_checksum,
+                *parent.size_progress,
+                parent.size_total,
+            )?;
+
+            // Record the page checksum filter's result in the manifest and warn (or abort),
+            // `process.c.inc:223-309`.
+            let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
+                &source,
+                copy_size,
+                parent.page_size,
+                page_checksum_result.as_deref(),
+                parent.context.checksum_page_error,
+                parent.warning_total,
+            )?;
+
+            let mut updated = file;
+            updated.size = copy_size;
+            updated.size_original = copy_size;
+            updated.size_repo = repo_size;
+            updated.checksum_sha1 = Some(copy_checksum);
+            updated.checksum_repo_sha1 = repo_checksum;
+            updated.reference = None;
+            if bundle_id != 0 {
+                updated.bundle_id = bundle_id;
+                updated.bundle_offset = bundle_offset;
+            }
+            if updated.block_incr_size > 0 {
+                updated.block_incr_map_size = block_incr_map_size;
+            }
+            updated.checksum_page_error = checksum_page_error_flag;
+            updated.checksum_page_error_list = checksum_page_error_list;
+            parent.manifest.file_update(&updated);
+        }
+
+        // Save the resume manifest periodically, in the parent (`process.c.inc:934-939`).
+        if *parent.size_progress - *parent.manifest_save_last >= parent.manifest_save_size {
+            save_manifest_copy(
+                parent.storage,
+                parent.manifest,
+                parent.backup_path,
+                parent.manifest_cipher,
+            )?;
+            *parent.manifest_save_last = *parent.size_progress;
+        }
+    }
+    result.read_array_end()?;
+
+    Ok(())
+}
+
+/// Run the copy on the parallel executor (`backupProcess`'s executor block, `process.c.inc:877-944`):
+/// register the local worker, add `process-max` clients, drive the jobs, apply each result in the
+/// parent, then reap every worker. The reap happens whether the run succeeds or fails, so a failed
+/// run leaves no orphaned worker thread (`protocolFree`, `helper.c:902-905`).
+fn run_copy_workers(
+    parent: CopyParent<'_, '_>,
+    pg_version: u32,
+    planned: Vec<Vec<PlannedJob>>,
+    process_max: u32,
+    protocol_timeout: u64,
+) -> Result<()> {
+    // Nothing to copy: return without spawning a worker.
+    if planned.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+
+    let options = Arc::new(WorkerOptions::from_context(parent.context, pg_version));
+
+    // Register the worker the coordinator's local clients run (`protocolLocalExec`). The worker
+    // closure captures the shared options; each connection serves `bp-f` (`commandLocalHandlerList`).
+    let worker_options = Arc::clone(&options);
+    protocol_local_worker_set(Arc::new(
+        move |read: Box<dyn crate_io::IoRead + Send>, write: Box<dyn crate_io::IoWrite + Send>| {
+            worker_options
+                .workers_active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _guard = WorkerActiveGuard(Arc::clone(&worker_options));
+
+            let mut server = protocol_server(None, ProtocolSocketSession::new(read, write))?;
+            let handler_options = Arc::clone(&worker_options);
+            let process: crate_protocol::server::ProtocolServerCommandProcessHandler =
+                Box::new(move |param| backup_file_protocol(handler_options.as_ref(), param));
+            let handlers = vec![ProtocolServerHandler {
+                command: PROTOCOL_COMMAND_BACKUP_FILE,
+                open: None,
+                process: Some(process),
+                process_session: None,
+                close: None,
+            }];
+            protocol_server_process(&mut server, None, &handlers)
+        },
+    ));
+
+    let mut parent = parent;
+    let run = (|| -> Result<()> {
+        // The first client is always process 1 (`protocolParallelClientAdd` + `protocolLocalGet`,
+        // `process.c.inc:881-902`); the count comes from `--process-max`.
+        let provider = BackupJobProvider { queues: planned };
+        let mut parallel = protocol_parallel_new(protocol_timeout / 2, Box::new(provider));
+
+        for process_idx in 1..=process_max {
+            let client = protocol_local_get(ProtocolStorageType::Pg, 0, process_idx)?;
+            protocol_parallel_client_add(&mut parallel, &client)?;
+        }
+
+        loop {
+            let completed = protocol_parallel_process(&mut parallel)?;
+
+            for _ in 0..completed {
+                protocol_keep_alive();
+
+                let job = protocol_parallel_result(&mut parallel)
+                    .expect("a completed job must be returned");
+                let process_id = job.process_id();
+                let bundle_id = if var_type(job.key()) == VariantType::UInt64 {
+                    var_uint64(job.key())
+                } else {
+                    0
+                };
+
+                // A job error is re-thrown with the worker's code and message (`process.c.inc:327`).
+                if job.error_code() != 0 {
+                    return Err(throw_code(
+                        job.error_code(),
+                        job.error_message().unwrap_or_default(),
+                    ));
+                }
+
+                let mut result = job.result().expect("a successful job has a result pack");
+                backup_job_result(&mut parent, bundle_id, process_id, &mut result)?;
+            }
+
+            if protocol_parallel_done(&mut parallel) {
+                break;
+            }
+        }
+
+        Ok(())
+    })();
+
+    // Drop the clients (sending the exit request) and join every worker, success or failure.
+    protocol_free();
+
+    // Assert no worker survives the run: every worker thread decrements `workers_active` as it ends,
+    // and `protocol_free()` above has joined them all. This covers the failure path too — a worker
+    // that errored still exits and is reaped.
+    assert_eq!(
+        options
+            .workers_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "every backup worker must have exited before the run returns"
+    );
+
+    run
+}
+
 /// `MANIFEST_PATH_BUNDLE` — the directory bundled files are stored under
 /// (`info/manifest/manifest.h`).
 const MANIFEST_PATH_BUNDLE: &str = "bundle";
 
-/// One file scheduled for copy. Holds the fields both ordering comparators need so neither has to
-/// unpack the manifest repeatedly.
+/// One file scheduled for copy. Holds every manifest field the copy needs so a worker can copy it
+/// without touching the `Manifest` (only the parent updates the manifest, `process.c.inc:101-350`).
 #[derive(Clone)]
 struct CopyJob {
-    idx: usize,
     name: Vec<u8>,
     size: u64,
     size_original: u64,
+    size_repo: u64,
+    checksum_sha1: Option<Vec<u8>>,
+    checksum_repo_sha1: Option<Vec<u8>>,
+    block_incr_size: u64,
+    block_incr_checksum_size: u64,
+    block_incr_map_size: u64,
     timestamp: i64,
     reference: Option<Vec<u8>>,
     prior_bundle_id: u64,
@@ -2560,6 +3292,8 @@ struct CopyJob {
     /// source and requires it to match the recorded checksum before the repository copy is
     /// trusted.
     delta: bool,
+    /// `ManifestFile.checksum_page` — run the page-checksum filter over the raw source bytes?
+    checksum_page: bool,
 }
 
 /// Parameters shared by the standalone and bundled copies.
@@ -2780,6 +3514,7 @@ fn plan_queue(queue: &[CopyJob], bundle_size: u64) -> Vec<Vec<CopyJob>> {
 /// `backup file <path> (bundle <id>/<offset>, <size>, <pct>) checksum <sha1>`, where the
 /// percentage already carries its `%` (`strNewPct()`, string.c:184-194).
 fn log_file_copied(
+    process_id: u32,
     source: &str,
     bundle: Option<(u64, u64)>,
     copy_size: u64,
@@ -2796,7 +3531,10 @@ fn log_file_copied(
     let used = crate_types::cvt_pct_to_z(size_progress, size_total.max(1), &mut buffer, 32);
     let pct = String::from_utf8_lossy(&buffer[..used]);
 
-    crate_log::log_detail(
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Detail,
+        process_id,
+        0,
         "command/backup/file",
         "backupFile",
         &format!(
@@ -2811,6 +3549,7 @@ fn log_file_copied(
 /// copy matched the checksum the resumed manifest recorded is reused, not copied. The percentage
 /// already carries its `%` (`strNewPct()`, string.c:184-194).
 fn log_checksum_resumed(
+    process_id: u32,
     source: &str,
     size_original: u64,
     copy_size: u64,
@@ -2828,7 +3567,10 @@ fn log_checksum_resumed(
         String::new()
     };
 
-    crate_log::log_detail(
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Detail,
+        process_id,
+        0,
         "command/backup/file",
         "backupFile",
         &format!(
@@ -2839,42 +3581,39 @@ fn log_checksum_resumed(
     )
 }
 
-/// Copy one file to its own repository path, the block-incremental single-file path included.
-fn copy_standalone_file(
-    manifest: &mut Manifest,
-    job: &CopyJob,
-    context: &FileCopyCtx<'_>,
-    warning_total: &mut usize,
-    size_total: u64,
-    size_progress: &mut u64,
-) -> Result<()> {
-    let file = manifest.file(job.idx as u32).clone();
-    let source = copy_source(context, &file.name);
+/// Copy one file to its own repository path on a worker, the block-incremental single-file path
+/// included. Returns the per-file result the parent applies to the manifest; it neither logs nor
+/// touches the manifest (`file.c.inc:260-560` is the same split: the worker computes, the parent at
+/// `process.c.inc:301-350` records).
+fn copy_standalone_file(job: &CopyJob, context: &FileCopyCtx<'_>) -> Result<WorkerCopyResult> {
+    let name = PgString::from_bytes(&job.name);
+    let source = copy_source(context, &name);
     // A standby file is read only up to the primary manifest's size (`pgFileCopyExactSize`).
     let copy_limit = standby_copy_limit(
         context.backup_standby,
         context.standby_exp,
-        &file.name,
-        file.size_original,
+        &name,
+        job.size_original,
     );
 
     // A resumed file is not copied when the repository copy still matches the checksum the resumed
     // manifest recorded. That checksum is trusted because `backupResumeClean()` has established the
     // source file is unchanged (same size, and same timestamp unless delta). A mismatch means the
-    // repository copy is corrupt: warn and recopy (`file.c.inc:243-288`).
+    // repository copy is corrupt: recopy and flag it (`file.c.inc:243-288`).
+    let mut repo_invalid = false;
     if job.resume {
-        let repo_relative = if file.block_incr_size > 0 {
+        let repo_relative = if job.block_incr_size > 0 {
             format!(
                 "{}/{}{}",
                 context.backup_path,
-                file.name.log_text(),
+                name.log_text(),
                 BACKUP_BLOCK_INCR_EXT
             )
         } else {
             format!(
                 "{}/{}{}",
                 context.backup_path,
-                file.name.log_text(),
+                name.log_text(),
                 compress_ext(context.compress)
             )
         };
@@ -2883,7 +3622,7 @@ fn copy_standalone_file(
         // repository copy can be trusted; without delta the manifest build already proved it.
         let pg_match = if job.delta {
             let (digest, size) = hash_file(&source, context.buffer_size)?;
-            file.size == size && file.checksum_sha1.as_deref() == Some(digest.as_slice())
+            job.size == size && job.checksum_sha1.as_deref() == Some(digest.as_slice())
         } else {
             true
         };
@@ -2891,75 +3630,79 @@ fn copy_standalone_file(
         if pg_match {
             let repo_abs = storage_abs(context.storage, &repo_relative);
             let (repo_digest, repo_size) = hash_file(&repo_abs, context.buffer_size)?;
-            let expected = file
+            let expected = job
                 .checksum_repo_sha1
                 .clone()
-                .or_else(|| file.checksum_sha1.clone());
-            if file.size_repo == repo_size && expected.as_deref() == Some(repo_digest.as_slice()) {
-                // The manifest already carries the recorded checksum and sizes; there is nothing to
-                // update, only the reuse to log.
-                *size_progress += file.size_original;
-                let raw_checksum = file
-                    .checksum_sha1
-                    .clone()
-                    .expect("a resumable file has a checksum");
-                log_checksum_resumed(
-                    &source,
-                    file.size_original,
-                    file.size,
-                    &raw_checksum,
-                    *size_progress,
-                    size_total,
-                )?;
-                return Ok(());
+                .or_else(|| job.checksum_sha1.clone());
+            if job.size_repo == repo_size && expected.as_deref() == Some(repo_digest.as_slice()) {
+                // The manifest already carries the recorded checksum and sizes; the parent logs the
+                // reuse and does not touch the manifest (`process.c.inc:174-178`).
+                return Ok(WorkerCopyResult {
+                    copy_result: BACKUP_COPY_RESULT_CHECKSUM,
+                    repo_invalid: false,
+                    copy_size: job.size,
+                    repo_size: job.size_repo,
+                    copy_checksum: job
+                        .checksum_sha1
+                        .clone()
+                        .expect("a resumable file has a checksum"),
+                    repo_checksum: job.checksum_repo_sha1.clone(),
+                    bundle_offset: 0,
+                    block_incr_map_size: 0,
+                    page_checksum_result: None,
+                });
             }
 
-            crate_log::log_warn(
-                "command/backup/process",
-                "backupJobResult",
-                &format!(
-                    "resumed backup file {} did not have expected checksum {}. The file was recopied and backup will continue \
-                     but this may be an issue unless the resumed backup path in the repository is known to be corrupted.\n\
-                     NOTE: this does not indicate a problem with the PostgreSQL page checksums.",
-                    file.name.log_text(),
-                    crate_types::encode_hex(&file.checksum_sha1.clone().unwrap_or_default())
-                        .log_text()
-                ),
-            )?;
+            // The repository copy is corrupt: recopy and let the parent warn.
+            repo_invalid = true;
         }
     }
 
+    copy_standalone_content(job, &name, &source, copy_limit, repo_invalid, context)
+}
+
+/// The copy half of [`copy_standalone_file`], after the resume check: a block-incremental file
+/// through the block-incremental filter into a `.pgbi` file, or a whole file through the
+/// compression/cipher filters into its own repository path.
+fn copy_standalone_content(
+    job: &CopyJob,
+    name: &PgString,
+    source: &str,
+    copy_limit: Option<u64>,
+    repo_invalid: bool,
+    context: &FileCopyCtx<'_>,
+) -> Result<WorkerCopyResult> {
     // A block-incremental file is copied through the block-incremental filter into a `.pgbi` file:
     // the super block list followed by the block map. The map of the prior backup, when the file
     // has one, is read from the prior backup's file so unchanged blocks can be stored as references
     // instead of being copied again.
-    if context.block_incr && file.block_incr_size > 0 {
-        let prior_map = read_prior_block_map(context, &file)?;
+    if context.block_incr && job.block_incr_size > 0 {
+        let prior_map = read_prior_block_map_from(job, context)?;
 
         let repo_relative = format!(
             "{}/{}{}",
             context.backup_path,
-            file.name.log_text(),
+            name.log_text(),
             BACKUP_BLOCK_INCR_EXT
         );
         let copied = copy_file_block_incr(BlockIncrCopy {
             storage: context.storage,
-            source: &source,
+            source,
             repo_relative: &repo_relative,
             compress: context.compress,
             compress_level: context.compress_level,
             cipher: context.cipher,
-            block_size: file.block_incr_size as usize,
-            checksum_size: file.block_incr_checksum_size as usize,
+            block_size: job.block_incr_size as usize,
+            checksum_size: job.block_incr_checksum_size as usize,
             super_size: context.block_incr_size_super,
             reference: context.reference,
             bundle_id: 0,
             bundle_offset: 0,
             prior_map,
             buffer_size: context.buffer_size,
-            page_checksum: file.checksum_page.then(|| {
+            page_checksum: job.checksum_page.then(|| {
                 page_checksum_new(
-                    segment_number(&manifest_path_pg(&file.name).log_text()),
+                    segment_number(&manifest_path_pg(name).log_text()),
                     context.segment_page_total,
                     context.page_size,
                     context.page_header_check,
@@ -2968,55 +3711,31 @@ fn copy_standalone_file(
             }),
         })?;
 
-        let mut updated = file.clone();
-        updated.size = copied.raw_size;
-        updated.size_original = copied.raw_size;
-        updated.size_repo = copied.repo_size;
-        updated.checksum_sha1 = Some(copied.raw_checksum);
-        updated.checksum_repo_sha1 = Some(copied.repo_checksum);
-        updated.reference = None;
-        updated.block_incr_map_size = copied.map_size;
-
-        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
-            &source,
-            copied.raw_size,
-            context.page_size,
-            copied.page_checksum_result.as_deref(),
-            context.checksum_page_error,
-            warning_total,
-        )?;
-        updated.checksum_page_error = checksum_page_error_flag;
-        updated.checksum_page_error_list = checksum_page_error_list;
-
-        let checksum = updated
-            .checksum_sha1
-            .clone()
-            .expect("a copied file has a checksum");
-        *size_progress += file.size_original;
-        log_file_copied(
-            &source,
-            None,
-            copied.raw_size,
-            &checksum,
-            *size_progress,
-            size_total,
-        )?;
-        manifest.file_update(&updated);
-        return Ok(());
+        return Ok(WorkerCopyResult {
+            copy_result: BACKUP_COPY_RESULT_COPY,
+            repo_invalid,
+            copy_size: copied.raw_size,
+            repo_size: copied.repo_size,
+            copy_checksum: copied.raw_checksum,
+            repo_checksum: Some(copied.repo_checksum),
+            bundle_offset: 0,
+            block_incr_map_size: copied.map_size,
+            page_checksum_result: copied.page_checksum_result,
+        });
     }
 
     let repo_relative = format!(
         "{}/{}{}",
         context.backup_path,
-        file.name.log_text(),
+        name.log_text(),
         compress_ext(context.compress)
     );
 
     // Add the page checksum filter when the manifest flagged this relation file
     // (`file.c.inc:356-363`). The filter sees the raw source bytes as they are read.
-    let page_checksum = if file.checksum_page {
+    let page_checksum = if job.checksum_page {
         Some(page_checksum_new(
-            segment_number(&manifest_path_pg(&file.name).log_text()),
+            segment_number(&manifest_path_pg(name).log_text()),
             context.segment_page_total,
             context.page_size,
             context.page_header_check,
@@ -3033,7 +3752,7 @@ fn copy_standalone_file(
     let copied = copy_file(
         &mut write,
         PlainCopy {
-            source: &source,
+            source,
             compress: context.compress,
             compress_level: context.compress_level,
             buffer_size: context.buffer_size,
@@ -3045,53 +3764,28 @@ fn copy_standalone_file(
     )?;
     write.close()?;
 
-    // Record the filter's result in the manifest and warn (or abort), `process.c.inc:223-309`.
-    let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
-        &source,
-        copied.raw_size,
-        context.page_size,
-        copied.page_checksum_result.as_deref(),
-        context.checksum_page_error,
-        warning_total,
-    )?;
-
-    *size_progress += file.size_original;
-    log_file_copied(
-        &source,
-        None,
-        copied.raw_size,
-        &copied.raw_checksum,
-        *size_progress,
-        size_total,
-    )?;
-
-    let mut updated = file;
-    updated.size = copied.raw_size;
-    updated.size_original = copied.raw_size;
-    updated.size_repo = copied.repo_size;
-    updated.checksum_sha1 = Some(copied.raw_checksum);
-    updated.checksum_repo_sha1 = copied.repo_checksum;
-    updated.reference = None;
-    updated.checksum_page_error = checksum_page_error_flag;
-    updated.checksum_page_error_list = checksum_page_error_list;
-
-    manifest.file_update(&updated);
-    Ok(())
+    Ok(WorkerCopyResult {
+        copy_result: BACKUP_COPY_RESULT_COPY,
+        repo_invalid,
+        copy_size: copied.raw_size,
+        repo_size: copied.repo_size,
+        copy_checksum: copied.raw_checksum,
+        repo_checksum: copied.repo_checksum,
+        bundle_offset: 0,
+        block_incr_map_size: 0,
+        page_checksum_result: copied.page_checksum_result,
+    })
 }
 
-/// Write several files into one bundle (`<backup path>/bundle/<id>`), recording each file's offset
-/// in the manifest. The files are ordered by `backupFileComparator` first, so the offsets match
-/// upstream's even though the queue order is a different ordering (`process.c.inc:400-500`,
-/// `file.c.inc:495-560`).
+/// Write several files into one bundle (`<backup path>/bundle/<id>`) on a worker and return one
+/// result per member with its offset in the bundle. The files are ordered by `backupFileComparator`
+/// first, so the offsets match upstream's even though the queue order is a different ordering
+/// (`process.c.inc:400-500`, `file.c.inc:495-560`). The parent records the offsets in the manifest.
 fn copy_bundle(
-    manifest: &mut Manifest,
     bundle_id: u64,
     members: &[CopyJob],
     context: &FileCopyCtx<'_>,
-    warning_total: &mut usize,
-    size_total: u64,
-    size_progress: &mut u64,
-) -> Result<()> {
+) -> Result<Vec<WorkerOutcome>> {
     let mut ordered: Vec<CopyJob> = members.to_vec();
     ordered.sort_by(bundle_compare);
 
@@ -3110,12 +3804,13 @@ fn copy_bundle(
     write.open()?;
 
     let mut offset = 0u64;
+    let mut outcomes = Vec::with_capacity(ordered.len());
     for job in &ordered {
-        let file = manifest.file(job.idx as u32).clone();
-        let source = copy_source(context, &file.name);
-        let page_checksum = if file.checksum_page {
+        let name = PgString::from_bytes(&job.name);
+        let source = copy_source(context, &name);
+        let page_checksum = if job.checksum_page {
             Some(page_checksum_new(
-                segment_number(&manifest_path_pg(&file.name).log_text()),
+                segment_number(&manifest_path_pg(&name).log_text()),
                 context.segment_page_total,
                 context.page_size,
                 context.page_header_check,
@@ -3125,7 +3820,7 @@ fn copy_bundle(
             None
         };
 
-        let block_incr_file = context.block_incr && file.block_incr_size > 0;
+        let block_incr_file = context.block_incr && job.block_incr_size > 0;
 
         // Both branches produce the same result shape; the map size is only meaningful for a
         // block-incremental file (a whole file records the prior map size unchanged).
@@ -3140,13 +3835,13 @@ fn copy_bundle(
                         compress: context.compress,
                         compress_level: context.compress_level,
                         cipher: context.cipher,
-                        block_size: file.block_incr_size as usize,
-                        checksum_size: file.block_incr_checksum_size as usize,
+                        block_size: job.block_incr_size as usize,
+                        checksum_size: job.block_incr_checksum_size as usize,
                         super_size: context.block_incr_size_super,
                         reference: context.reference,
                         bundle_id,
                         bundle_offset: offset,
-                        prior_map: read_prior_block_map(context, &file)?,
+                        prior_map: read_prior_block_map_from(job, context)?,
                         buffer_size: context.buffer_size,
                         page_checksum,
                     },
@@ -3173,8 +3868,8 @@ fn copy_bundle(
                         limit: standby_copy_limit(
                             context.backup_standby,
                             context.standby_exp,
-                            &file.name,
-                            file.size_original,
+                            &name,
+                            job.size_original,
                         ),
                     },
                 )?;
@@ -3188,46 +3883,26 @@ fn copy_bundle(
                 )
             };
 
-        *size_progress += file.size_original;
-        log_file_copied(
-            &source,
-            Some((bundle_id, offset)),
-            raw_size,
-            &raw_checksum,
-            *size_progress,
-            size_total,
-        )?;
+        outcomes.push(WorkerOutcome {
+            name: job.name.clone(),
+            result: WorkerCopyResult {
+                copy_result: BACKUP_COPY_RESULT_COPY,
+                repo_invalid: false,
+                copy_size: raw_size,
+                repo_size,
+                copy_checksum: raw_checksum,
+                repo_checksum,
+                bundle_offset: offset,
+                block_incr_map_size: map_size.unwrap_or(0),
+                page_checksum_result,
+            },
+        });
 
-        let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
-            &source,
-            raw_size,
-            context.page_size,
-            page_checksum_result.as_deref(),
-            context.checksum_page_error,
-            warning_total,
-        )?;
-
-        let mut updated = file;
-        updated.size = raw_size;
-        updated.size_original = raw_size;
-        updated.size_repo = repo_size;
-        updated.checksum_sha1 = Some(raw_checksum);
-        updated.checksum_repo_sha1 = repo_checksum;
-        updated.reference = None;
-        updated.bundle_id = bundle_id;
-        updated.bundle_offset = offset;
-        if let Some(map_size) = map_size {
-            updated.block_incr_map_size = map_size;
-        }
-        updated.checksum_page_error = checksum_page_error_flag;
-        updated.checksum_page_error_list = checksum_page_error_list;
-
-        manifest.file_update(&updated);
         offset += repo_size;
     }
 
     write.close()?;
-    Ok(())
+    Ok(outcomes)
 }
 
 /// Segment number of a relation file — `segmentNumber()` (`file.c.inc:4-13`).
@@ -3476,35 +4151,30 @@ fn read_repo_range(
 ///
 /// # Errors
 /// `file-read` when the referenced file is missing or shorter than the map, and any crypto error.
-fn read_prior_block_map(
-    context: &FileCopyCtx<'_>,
-    file: &crate_info::manifest::ManifestFile,
-) -> Result<Option<Vec<u8>>> {
-    let Some(prior_label) = file.reference.as_ref() else {
+fn read_prior_block_map_from(job: &CopyJob, context: &FileCopyCtx<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(prior_label) = job.reference.as_ref() else {
         return Ok(None);
     };
 
-    if file.block_incr_map_size == 0 {
+    if job.block_incr_map_size == 0 {
         return Ok(None);
     }
 
     // The map is the last `blockIncrMapSize` bytes of the file's stored bytes. For a bundled file
     // those bytes start at the file's bundle offset; for a standalone file the bundle offset is 0.
-    let offset = file.bundle_offset + file.size_repo - file.block_incr_map_size;
-    let prior_relative = if file.bundle_id != 0 {
+    let offset = job.prior_bundle_offset + job.size_repo - job.block_incr_map_size;
+    let prior_label = String::from_utf8_lossy(prior_label);
+    let prior_relative = if job.prior_bundle_id != 0 {
         format!(
             "{}/{}/{}/{}",
-            context.backup_dir,
-            prior_label.log_text(),
-            MANIFEST_PATH_BUNDLE,
-            file.bundle_id
+            context.backup_dir, prior_label, MANIFEST_PATH_BUNDLE, job.prior_bundle_id
         )
     } else {
         format!(
             "{}/{}/{}{}",
             context.backup_dir,
-            prior_label.log_text(),
-            file.name.log_text(),
+            prior_label,
+            String::from_utf8_lossy(&job.name),
             BACKUP_BLOCK_INCR_EXT
         )
     };
@@ -3513,7 +4183,7 @@ fn read_prior_block_map(
         context.storage,
         &prior_relative,
         offset,
-        file.block_incr_map_size,
+        job.block_incr_map_size,
         context.cipher,
     )?))
 }
@@ -4340,17 +5010,25 @@ fn format_wal_segment(timeline: &str, number: u64, segments_per_log: u64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate_info::manifest::{ManifestFile, ManifestTarget, ManifestTargetType};
     use crate_postgres::page::pg_page_checksum;
     use crate_types::encode::encode_hex;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     /// Build a copy job for the bundle-ordering fixture. The manifest index is irrelevant for the
     /// ordering, so it is left at zero.
     fn job(name: &str, size: u64, timestamp: i64, limit: u64) -> CopyJob {
         CopyJob {
-            idx: 0,
             name: name.as_bytes().to_vec(),
             size,
             size_original: size,
+            size_repo: 0,
+            checksum_sha1: None,
+            checksum_repo_sha1: None,
+            block_incr_size: 0,
+            block_incr_checksum_size: 0,
+            block_incr_map_size: 0,
             timestamp,
             reference: None,
             prior_bundle_id: 0,
@@ -4359,6 +5037,7 @@ mod tests {
             bundled: size <= limit,
             resume: false,
             delta: false,
+            checksum_page: false,
         }
     }
 
@@ -4850,6 +5529,8 @@ mod tests {
                 backup_standby: true,
                 standby_base: Some(standby.to_str().unwrap()),
                 pg_version: 16,
+                process_max: 1,
+                protocol_timeout: 1_800_000,
             },
         )
         .expect("standby copy");
@@ -4978,6 +5659,8 @@ mod tests {
                 backup_standby: false,
                 standby_base: None,
                 pg_version: 16,
+                process_max: 1,
+                protocol_timeout: 1_800_000,
             },
         )
         .expect("copy with page checksums");
@@ -5103,6 +5786,8 @@ mod tests {
                 backup_standby: false,
                 standby_base: None,
                 pg_version: 16,
+                process_max: 1,
+                protocol_timeout: 1_800_000,
             },
         )
         .expect("copy without page checksums");
@@ -5184,6 +5869,8 @@ mod tests {
                 backup_standby: false,
                 standby_base: None,
                 pg_version: 16,
+                process_max: 1,
+                protocol_timeout: 1_800_000,
             },
         )
         .expect_err("checksum-page-error=y must abort");
@@ -5581,5 +6268,302 @@ mod tests {
         )
         .expect("decompress");
         assert_eq!(stored, raw);
+    }
+
+    // ── Parallel copy workers (`--process-max`) ──────────────────────────────
+
+    /// Walk a directory into a sorted map of relative path to bytes, so two repositories can be
+    /// compared byte for byte (file names, sizes and contents all at once).
+    fn repo_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("read dir")
+                .map(|entry| entry.expect("dir entry"))
+                .collect();
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(base)
+                        .expect("path under base")
+                        .to_string_lossy()
+                        .into_owned();
+                    out.insert(rel, std::fs::read(&path).expect("read file"));
+                }
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// One manifest file's copy-set fields, for the byte-identity comparison.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ManifestRecord {
+        name: Vec<u8>,
+        size: u64,
+        size_original: u64,
+        size_repo: u64,
+        bundle_id: u64,
+        bundle_offset: u64,
+        checksum_sha1: Option<Vec<u8>>,
+        checksum_repo_sha1: Option<Vec<u8>>,
+    }
+
+    /// The per-file manifest records that the copy sets, in name order: the equality of this list
+    /// between one worker and N is the manifest half of the byte-identity property.
+    fn manifest_records(manifest: &Manifest) -> Vec<ManifestRecord> {
+        let mut records: Vec<_> = (0..manifest.file_total())
+            .map(|idx| {
+                let f = manifest.file(idx as u32);
+                ManifestRecord {
+                    name: f.name.bytes().to_vec(),
+                    size: f.size,
+                    size_original: f.size_original,
+                    size_repo: f.size_repo,
+                    bundle_id: f.bundle_id,
+                    bundle_offset: f.bundle_offset,
+                    checksum_sha1: f.checksum_sha1.clone(),
+                    checksum_repo_sha1: f.checksum_repo_sha1.clone(),
+                }
+            })
+            .collect();
+        records.sort_by(|a, b| a.name.cmp(&b.name));
+        records
+    }
+
+    /// A copy fixture with two processing queues (`pg_data` and a tablespace) and enough files to
+    /// make several bundles. Files larger than the bundle limit stay unbundled and sort first.
+    fn parallel_fixture(tag: &str) -> (PathBuf, Manifest) {
+        let root = temp_root(&format!("parallel-{tag}"));
+        let pg = root.join("pg");
+        let repo = root.join("repo");
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("pg_data/PG_VERSION", b"16\n".to_vec()),
+            ("pg_data/postgresql.conf", b"# conf\n# conf\n".to_vec()),
+            ("pg_data/global/pg_control", vec![7u8; 8192]),
+            ("pg_data/base/1/1", vec![1u8; 20_000]),
+            ("pg_data/base/1/2", vec![2u8; 3_000]),
+            (
+                "pg_tblspc/12345/PG_16_202307071/db/2/16384",
+                vec![3u8; 12_000],
+            ),
+            (
+                "pg_tblspc/12345/PG_16_202307071/db/2/16385",
+                vec![4u8; 1_500],
+            ),
+            (
+                "pg_tblspc/12345/PG_16_202307071/db/2/16386",
+                vec![5u8; 2_500],
+            ),
+        ];
+        for (name, content) in &files {
+            let rel = name.strip_prefix("pg_data/").unwrap_or(name);
+            let path = pg.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("source dirs");
+            std::fs::write(&path, content).expect("source file");
+        }
+        std::fs::create_dir_all(repo.join("backup/test/20240101-000000F")).expect("repo dir");
+
+        let mut manifest = Manifest::new(5);
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+        manifest.data.bundle = true;
+        manifest.target_add(&ManifestTarget {
+            name: PgString::from_bytes(b"pg_data"),
+            type_: ManifestTargetType::Path,
+            path: PgString::from_bytes(b"pg_data"),
+            file: None,
+            tablespace_id: 0,
+            tablespace_name: None,
+        });
+        manifest.target_add(&ManifestTarget {
+            name: PgString::from_bytes(b"pg_tblspc/12345/PG_16_202307071"),
+            type_: ManifestTargetType::Link,
+            path: PgString::from_bytes(b"pg_tblspc/12345/PG_16_202307071"),
+            file: Some(PgString::from_bytes(b"tablespace_map")),
+            tablespace_id: 12_345,
+            tablespace_name: Some(PgString::from_bytes(b"ts")),
+        });
+        for (name, content) in &files {
+            manifest.file_add(&ManifestFile {
+                name: PgString::from_bytes(name.as_bytes()),
+                copy: true,
+                delta: false,
+                resume: false,
+                checksum_page: false,
+                checksum_page_error: false,
+                mode: 0o600,
+                checksum_sha1: None,
+                checksum_repo_sha1: None,
+                checksum_page_error_list: None,
+                user: None,
+                group: None,
+                reference: None,
+                bundle_id: 0,
+                bundle_offset: 0,
+                block_incr_size: 0,
+                block_incr_checksum_size: 6,
+                block_incr_map_size: 0,
+                size: content.len() as u64,
+                size_original: content.len() as u64,
+                size_repo: 0,
+                timestamp: 1,
+            });
+        }
+
+        (root, manifest)
+    }
+
+    /// Run the copy phase for `process_max` workers against the fixture's storages.
+    fn run_parallel_copy(root: &Path, manifest: &mut Manifest, process_max: u32) -> Result<()> {
+        let pg_storage = PosixStorage::new(
+            root.join("pg").to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            root.join("repo").to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        copy_manifest_files(
+            manifest,
+            CopyManifestFiles {
+                storage: &repo_storage,
+                pg_storage: &pg_storage,
+                backup_path: "backup/test/20240101-000000F",
+                backup_dir: "backup/test",
+                compress: CompressType::Gz,
+                compress_level: 6,
+                buffer_size: 8192,
+                cipher: &CipherSpec::none(),
+                manifest_cipher: &CipherSpec::none(),
+                manifest_save_threshold: u64::MAX,
+                block_incr: false,
+                block_incr_size_super: 0,
+                bundle: true,
+                bundle_size: 8192,
+                bundle_limit: 8192,
+                page_size: PgPageSize::Size8KiB,
+                segment_page_total: 131_072,
+                page_header_check: false,
+                checksum_page_error: false,
+                backup_standby: false,
+                standby_base: None,
+                pg_version: 16,
+                process_max,
+                protocol_timeout: 1_800_000,
+            },
+        )
+    }
+
+    /// The decisive property: the same backup with `--process-max=1` and with N workers produces a
+    /// byte-identical repository (`docs/PARALLELISM.md` §10). Run N twice so a race cannot pass by
+    /// luck, and check the manifest per-file records too.
+    #[test]
+    fn parallel_copy_matches_one_worker_repository() {
+        let (root_one, mut manifest_one) = parallel_fixture("single");
+        run_parallel_copy(&root_one, &mut manifest_one, 1).expect("one-worker copy");
+        let backup_path = "backup/test/20240101-000000F";
+        let tree_one = repo_tree(&root_one.join("repo").join(backup_path));
+        let records_one = manifest_records(&manifest_one);
+
+        for tag in ["multi-a", "multi-b"] {
+            let (root_n, mut manifest_n) = parallel_fixture(tag);
+            run_parallel_copy(&root_n, &mut manifest_n, 4).expect("multi-worker copy");
+            assert_eq!(
+                tree_one,
+                repo_tree(&root_n.join("repo").join(backup_path)),
+                "repository bytes must match one worker ({tag})"
+            );
+            assert_eq!(
+                records_one,
+                manifest_records(&manifest_n),
+                "manifest per-file records must match one worker ({tag})"
+            );
+        }
+
+        // Sanity: the fixture really exercised bundles and the tablespace queue.
+        assert!(
+            tree_one.keys().any(|key| key.contains("bundle/")),
+            "fixture must create bundles"
+        );
+        assert!(
+            tree_one.keys().any(|key| key.starts_with("pg_tblspc/")),
+            "fixture must use the tablespace queue"
+        );
+    }
+
+    /// A worker failure fails the run with the worker's message, reaps every worker (asserted in
+    /// [`run_copy_workers`]) and leaves no published manifest for the next backup to trip over.
+    #[test]
+    fn parallel_copy_failure_fails_the_run_and_reaps_workers() {
+        let (root, mut manifest) = parallel_fixture("fail");
+
+        // Mark `pg_data/base/1/2` as resumed with a checksum, but do not create its repository copy,
+        // so the worker fails reading the repo file with the upstream `file-open` message.
+        let content = std::fs::read(root.join("pg/base/1/2")).expect("source");
+        let mut file = manifest
+            .file_find(&PgString::from_bytes(b"pg_data/base/1/2"))
+            .cloned()
+            .expect("file present");
+        file.resume = true;
+        file.checksum_sha1 = Some(hash_sha1(&content).expect("sha1"));
+        manifest.file_update(&file);
+
+        let error = run_parallel_copy(&root, &mut manifest, 4)
+            .expect_err("a worker failure must fail the run");
+        assert_eq!(
+            error.error_type(),
+            error_type("file-open"),
+            "the worker's error code must survive to the parent: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("unable to open file"),
+            "upstream worker message: {}",
+            error.message()
+        );
+
+        // The final manifest is only published by `finish_manifest`, after a successful copy, so a
+        // failed run leaves no manifest that a later backup would misread.
+        assert!(
+            !root
+                .join("repo/backup/test/20240101-000000F/backup.manifest")
+                .exists(),
+            "a failed run must not publish the manifest"
+        );
+    }
+
+    /// `--process-max=1` drains both queues and copies every scheduled file: the queue split is
+    /// honoured even when there are more queues than workers.
+    #[test]
+    fn parallel_copy_one_worker_processes_every_queue() {
+        let (root, mut manifest) = parallel_fixture("one-queue-ring");
+        run_parallel_copy(&root, &mut manifest, 1).expect("one-worker copy");
+
+        // Every non-bundled file is its own repository file; the bundled ones sit in a bundle. The
+        // manifest records prove every file was processed, and the two unbundled files prove both
+        // queues were drained (each lives in a different target).
+        let backup = root.join("repo/backup/test/20240101-000000F");
+        assert!(backup.join("pg_data/base/1/1.gz").exists(), "pg_data queue");
+        assert!(
+            backup
+                .join("pg_tblspc/12345/PG_16_202307071/db/2/16384.gz")
+                .exists(),
+            "tablespace queue"
+        );
+        assert_eq!(
+            manifest_records(&manifest).len(),
+            8,
+            "every scheduled file must have a record"
+        );
     }
 }
