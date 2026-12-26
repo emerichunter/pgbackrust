@@ -106,7 +106,10 @@ fn parse_i64_strict(bytes: &[u8], base: i32) -> Option<(i64, usize)> {
         if value > (i64::MAX as u64) + 1 {
             return None; // overflow for negative
         }
-        Some((-(value as i64), pos))
+        // `wrapping_neg` is required for INT64_MIN: `-(value as i64)` overflows when the magnitude
+        // is 2^63 (upstream's strtoll returns INT64_MIN here), which the JSON reader hits on a doc
+        // containing -9223372036854775808.
+        Some(((value as i64).wrapping_neg(), pos))
     } else {
         if value > i64::MAX as u64 {
             return None;

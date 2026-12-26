@@ -27,6 +27,7 @@ members = [
     "crates/crate-protocol",
     "crates/crate-server",
     "crates/crate-help",
+    "crates/crate-fuzz",
     "crates/pgbackrust",
 ]
 

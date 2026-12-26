@@ -237,7 +237,10 @@ impl<'a> PackRead<'a> {
         // Type map from high nibble
         let mut type_map_id = u32::from(tag_byte >> 4);
         if type_map_id == 0xF {
-            type_map_id = self.source.read_varint()? as u32 + 0xF;
+            // Upstream reads the map id as a 64-bit varint then adds 0xF in a 32-bit `unsigned int`,
+            // so the addition wraps rather than aborting; an id outside the table then fails the
+            // `invalid tag type` check below instead of overflowing.
+            type_map_id = (self.source.read_varint()? as u32).wrapping_add(0xF);
         }
         let type_map = TypeMap::from_id(type_map_id)
             .filter(|tm| tm.pack_type().is_some())
@@ -294,10 +297,12 @@ impl<'a> PackRead<'a> {
             self.tag_next_size = 0;
         }
 
-        // EOF check for memory mode
+        // EOF check for memory mode. Upstream compares the size against `bufferUsed - bufferPos`
+        // (pack.c "A pack read from a buffer cannot have a field larger than the bytes remaining");
+        // computing `pos + size` can overflow for a hostile size and let a huge allocation through.
         if self.tag_next_size > 0 {
             if let Source::Memory { buf, pos } = &self.source {
-                if *pos + self.tag_next_size > buf.len() {
+                if self.tag_next_size > buf.len().saturating_sub(*pos) {
                     return Err(throw_format("unexpected EOF"));
                 }
             }
@@ -567,14 +572,22 @@ impl<'a> PackRead<'a> {
         }
         self.read_tag(&mut id, TypeMap::Pack, false)?;
 
+        // A pack holds at least its end tag, so a zero-size pack is invalid (upstream
+        // pckReadPackReadConst `CHECK(FormatError, tagNextSize > 0, "invalid pack size")`).
+        if self.tag_next_size == 0 {
+            return Err(throw_format("invalid pack size"));
+        }
+
         // Only works with memory-backed readers
         let sub = match &mut self.source {
             Source::Memory { buf, pos } => {
                 let start = *pos;
-                let end = start + self.tag_next_size;
-                if end > buf.len() {
-                    return Err(throw_format("unexpected EOF"));
-                }
+                // `read_tag_next` already bounded the size by the bytes remaining, but compute the
+                // end without the `start + size` overflow a hostile size could otherwise cause.
+                let end = start
+                    .checked_add(self.tag_next_size)
+                    .filter(|end| *end <= buf.len())
+                    .ok_or_else(|| throw_format("unexpected EOF"))?;
                 *pos = end;
                 self.tag_next_size = 0;
                 &buf[start..end]

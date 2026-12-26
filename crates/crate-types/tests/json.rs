@@ -4,7 +4,9 @@ use crate_types::json::{JsonRead, JsonWrite, json_from_var, json_to_var, json_va
 use crate_types::string::String;
 use crate_types::string_id::{STRING_ID_SEQ_NONE, str_id_from_zn};
 use crate_types::string_list::StringList;
-use crate_types::variant::{Variant, var_new_int, var_new_uint, var_str};
+use crate_types::variant::{
+    Variant, VariantType, var_int64, var_new_int, var_new_uint, var_str, var_type,
+};
 
 fn assert_panic_contains<F: FnOnce()>(f: F, expected: &str) {
     let previous = std::panic::take_hook();
@@ -264,6 +266,16 @@ fn json_read_error_invalid_integers() {
         },
         "is out of range for uint64",
     );
+}
+
+#[test]
+fn json_read_int64_min() {
+    // Regression (round 73 fuzz): upstream's test/fuzz/corpus/json/value.json contains
+    // -9223372036854775808. The reader used to reach the negation in cvt_z_sub_n_to_int64 and
+    // panic with "attempt to negate with overflow" instead of returning INT64_MIN.
+    let value = json_to_var(&ss("-9223372036854775808")).expect("valid JSON number");
+    assert_eq!(var_type(&value), VariantType::Int64, "type is int64");
+    assert_eq!(var_int64(&value), i64::MIN, "value is INT64_MIN");
 }
 
 #[test]

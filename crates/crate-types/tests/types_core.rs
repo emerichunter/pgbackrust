@@ -846,6 +846,18 @@ fn convert_cvt_z_to_int64() {
         -9223372036854775807
     );
     assert_eq!(crate_types::cvt_z_to_int64(b"0"), 0);
+
+    // Regression (round 73 fuzz): upstream's test/fuzz/corpus/json/value.json ends in
+    // -9223372036854775808. The parser negated the magnitude and panicked with "attempt to negate
+    // with overflow"; upstream's strtoll returns INT64_MIN here.
+    assert_eq!(
+        crate_types::cvt_z_to_int64(b"-9223372036854775808"),
+        i64::MIN
+    );
+    assert_eq!(
+        crate_types::cvt_z_sub_n_to_int64(b"-9223372036854775808", 0, 20),
+        i64::MIN
+    );
 }
 
 #[test]

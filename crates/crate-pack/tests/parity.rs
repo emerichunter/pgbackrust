@@ -630,3 +630,38 @@ fn malformed_input_returns_error_not_panic() {
     let _ = r.read_type();
     let _ = r.read_u64(ReadParam::Default);
 }
+
+#[test]
+fn oversized_and_invalid_tags_return_error_not_overflow() {
+    // Regression (round 73 fuzz): the reader computed `pos + tagNextSize` and `mapId + 0xF` without
+    // bounds, so a hostile size or map id panicked with "attempt to add with overflow" in a checked
+    // build. Upstream checks the field size against the bytes remaining
+    // (`pckReadTagNext`: "A pack read from a buffer cannot have a field larger than the bytes
+    // remaining") and wraps the map-id add in a 32-bit `unsigned int`, so both must be a FormatError.
+
+    // Bin field (extended map id 16), sized, with a size larger than any buffer (a 10-byte varint).
+    let huge_size = [
+        0xf8, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+    ];
+    let mut r = PackRead::new(&huge_size);
+    let err = r.read_next().expect_err("oversized field must be rejected");
+    assert_eq!(err.message(), "unexpected EOF");
+
+    // Extended type map whose 64-bit varint truncates to 0xFFFFFFFF: +0xF wraps to an unused id 14,
+    // which is "invalid tag type" (not an overflow).
+    let huge_map = [0xf0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    let mut r = PackRead::new(&huge_map);
+    let err = r.read_next().expect_err("huge type map must be rejected");
+    assert_eq!(err.message(), "invalid tag type");
+
+    // A pack holds at least its end tag, so a zero-size nested pack is invalid
+    // (upstream pckReadPackReadConst "invalid pack size").
+    let zero_size_pack = [0xf0, 0x02, 0x00];
+    let mut r = PackRead::new(&zero_size_pack);
+    assert!(r.read_next().unwrap());
+    assert_eq!(r.read_type().unwrap(), PackType::Pack);
+    let err = r
+        .read_pack_read_const(IdParam::Id(1))
+        .expect_err("zero-size pack must be rejected");
+    assert_eq!(err.message(), "invalid pack size");
+}

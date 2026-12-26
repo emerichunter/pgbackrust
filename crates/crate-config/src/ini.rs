@@ -80,10 +80,6 @@ pub fn ini_parse(content: &[u8], strict: bool) -> Result<Ini> {
 
         let mut line = String::from_bytes(&content[line_start..line_end]);
 
-        if line.size() > 0 && line.bytes()[line.size() - 1] == b'\r' {
-            line.truncate(line.size() - 1);
-        }
-
         if !strict {
             line.trim();
         }
@@ -514,5 +510,30 @@ mod tests {
         assert!(result.is_ok());
         let ini = result.ok().unwrap();
         assert!(ini.sections.is_empty());
+    }
+
+    #[test]
+    fn strict_keeps_carriage_return() {
+        // Regression (round 73 fuzz): upstream `ioReadLine()` does not strip a carriage return, so a
+        // strict value keeps it and the non-strict trim removes it. The parser used to strip one
+        // trailing CR in both modes, which made a parsed document differ from a re-read of our own
+        // write for a CRLF input.
+        let result = ini_parse(b"[s]\nk=\"v\"\r\n", true);
+        assert!(result.is_ok(), "strict parse failed");
+        let ini = result.ok().unwrap();
+        assert_eq!(
+            ini_get(&ini, &s("s"), &s("k")).unwrap().bytes(),
+            b"\"v\"\r",
+            "strict must keep the CR"
+        );
+
+        let result = ini_parse(b"[s]\nk=v\r\n", false);
+        assert!(result.is_ok(), "loose parse failed");
+        let ini = result.ok().unwrap();
+        assert_eq!(
+            ini_get(&ini, &s("s"), &s("k")).unwrap().bytes(),
+            b"v",
+            "loose trims the CR"
+        );
     }
 }

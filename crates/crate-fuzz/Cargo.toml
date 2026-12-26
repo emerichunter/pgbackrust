@@ -1,0 +1,27 @@
+[package]
+name = "crate-fuzz"
+description = "Fuzz targets for the PgBackRust parsers that read untrusted bytes: manifest JSON, INI config, and the protocol pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Fuzz targets mirror upstream test/fuzz/{json,ini,pack}.c: each drives the port's own parser
+# (crate-types json, crate-config ini, crate-pack) with the same input construction and the same
+# class of assertion. No external dependency: the shipped binary does not link this crate, and the
+# libFuzzer engine (cargo-fuzz + libfuzzer-sys) is generated on demand by scripts/fuzz.sh instead
+# of being committed, so no dependency enters the workspace graph (AGENTS.md R8, gate deps check).
+[dependencies]
+crate-types = { path = "../crate-types" }
+crate-config = { path = "../crate-config" }
+crate-pack = { path = "../crate-pack" }
+crate-error = { path = "../crate-error" }
+
+[[bin]]
+name = "fuzz-runner"
+path = "src/main.rs"
+
+[lints]
+workspace = true
