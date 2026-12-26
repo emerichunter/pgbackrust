@@ -65,8 +65,11 @@ use crate_crypto::cipher_block::{CipherBlock, CipherBlockHeader, CipherMode, enc
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1, hash_one};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_crypto::{CIPHER_MODE_ENCRYPT, decrypt_one_shot_raw};
+use crate_format::cipher_block_format::cipher_block_format_new;
+use crate_format::cipher_spec_map::CipherSpecMap;
 use crate_format::format::REPOSITORY_FORMAT_6;
 use crate_system::time::epoch_to_parts;
+use crate_types::encode::decode_hex;
 
 use crate::block_incr::{BlockIncrNew, block_incr_new};
 use crate::db::db_get;
@@ -939,19 +942,35 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
     // If archive checking is enabled, every WAL segment needed to make the backup consistent
     // must already be present. The backup cannot be trusted otherwise. Offline `archive-check`
     // resolves to false (its config dependency is `online`), so `archive` is `None` there and the
-    // range is never walked.
+    // range is never walked. `--archive-copy` additionally stores each segment in the backup
+    // (`backupArchiveCheckCopy()`, complete.c.inc:50-165).
     if let Some(info) = archive.as_ref() {
-        check_archive_range(
-            &repo_path,
-            &stanza,
-            &info.archive_id().log_text(),
-            start
-                .as_ref()
-                .expect("an archive check requires the online start result"),
-            stop.as_ref()
-                .expect("an archive check requires the online stop result"),
-            archive_timeout,
-            pg_control.wal_segment_size,
+        let start = start
+            .as_ref()
+            .expect("an archive check requires the online start result");
+        let stop = stop
+            .as_ref()
+            .expect("an archive check requires the online stop result");
+        let archive_id = info.archive_id().log_text();
+        archive_check_copy(
+            &mut manifest,
+            ArchiveCheckCopy {
+                repo_path: &repo_path,
+                stanza: &stanza,
+                archive_id: &archive_id,
+                archive_cipher: &info.cipher_spec_map,
+                start_wal: &start.wal_segment_name,
+                stop_wal: &stop.wal_segment_name,
+                wal_segment_size: pg_control.wal_segment_size,
+                timeout_ms: archive_timeout,
+                archive_copy,
+                storage: &storage,
+                backup_path: &format!("{backup_dir}/{label}"),
+                compress,
+                compress_level,
+                file_cipher: &file_cipher,
+                pg_version: info_pg.version,
+            },
         )?;
     }
 
@@ -3986,23 +4005,234 @@ fn wal_file_matches(name: &str, wal_segment: &str) -> bool {
     matches!(ext, "" | ".gz" | ".bz2" | ".lz4" | ".zst")
 }
 
-fn check_archive_range(
-    repo_path: &str,
-    stanza: &str,
-    archive_id: &str,
-    start: &BackupStartResult,
-    stop: &BackupStopResult,
-    timeout_ms: u64,
-    wal_segment_size: u32,
-) -> Result<()> {
-    for segment in wal_segment_range(
-        &start.wal_segment_name,
-        &stop.wal_segment_name,
-        wal_segment_size,
-    )? {
-        let _ = wal_segment_find(repo_path, stanza, archive_id, &segment, timeout_ms)?;
+/// `pgWalPath()` (`postgres/interface.c`): `pg_wal` at PostgreSQL 10 and later, `pg_xlog` before.
+fn pg_wal_path(pg_version: u32) -> &'static str {
+    if pg_version >= PG_VERSION_WAL_RENAME {
+        "pg_wal"
+    } else {
+        "pg_xlog"
     }
+}
+
+/// Inputs for [`archive_check_copy`] (`backupArchiveCheckCopy()`, `complete.c.inc:50-165`).
+struct ArchiveCheckCopy<'a> {
+    repo_path: &'a str,
+    stanza: &'a str,
+    archive_id: &'a str,
+    /// The archive.info cipher key map (`infoArchiveCipherSpecMap(backupData->archiveInfo)`). The
+    /// WAL segments are decrypted with the key their archive file names carry in its header.
+    archive_cipher: &'a CipherSpecMap,
+    start_wal: &'a str,
+    stop_wal: &'a str,
+    wal_segment_size: u32,
+    timeout_ms: u64,
+    archive_copy: bool,
+    storage: &'a PosixStorage,
+    backup_path: &'a str,
+    compress: CompressType,
+    compress_level: i32,
+    file_cipher: &'a CipherSpec,
+    pg_version: u32,
+}
+
+/// Check (and, with `--archive-copy`, copy) the WAL segments required to make the backup
+/// consistent (`backupArchiveCheckCopy()`, `complete.c.inc:50-165`).
+///
+/// The range is walked from the backup start LSN to the stop LSN. Each segment must already be in
+/// the archive; with `--archive-copy` it is also read back, recompressed/encrypted into the backup
+/// and recorded in the manifest under `pg_data/pg_wal` (`pg_xlog` before PostgreSQL 10).
+fn archive_check_copy(manifest: &mut Manifest, context: ArchiveCheckCopy<'_>) -> Result<()> {
+    // `LOG_INFO_FMT("check archive for segment(s) %s:%s", ...)` (complete.c.inc:62-66). Both ends
+    // are printed even when they are the same segment.
+    crate_log::log_info(
+        "command/backup/complete",
+        "backupArchiveCheckCopy",
+        &format!(
+            "check archive for segment(s) {}:{}",
+            context.start_wal, context.stop_wal
+        ),
+    )?;
+
+    for segment in wal_segment_range(
+        context.start_wal,
+        context.stop_wal,
+        context.wal_segment_size,
+    )? {
+        let archive_file = wal_segment_find(
+            context.repo_path,
+            context.stanza,
+            context.archive_id,
+            &segment,
+            context.timeout_ms,
+        )?
+        .ok_or_else(|| {
+            Error::throw(
+                error_type("archive-timeout"),
+                format!("WAL segment {segment} was not archived before the timeout"),
+            )
+        })?;
+
+        if context.archive_copy {
+            // `LOG_DETAIL_FMT("copy segment %s to backup", ...)` (complete.c.inc:91).
+            crate_log::log_detail(
+                "command/backup/complete",
+                "backupArchiveCheckCopy",
+                &format!("copy segment {segment} to backup"),
+            )?;
+            copy_archive_segment(manifest, &context, &segment, &archive_file)?;
+        }
+    }
+
     Ok(())
+}
+
+/// Copy one archived WAL segment into the backup (`complete.c.inc:88-151`).
+///
+/// The archive file is read back from the repository, decrypted with the archive key and, when the
+/// archive and backup compression differ, recompressed to the backup's compression, then encrypted
+/// with the backup's file key. The manifest entry records the raw segment checksum that the archive
+/// file name carries (positions 25..65) and the size the stored file occupies in the repository; it
+/// deliberately carries no repository checksum, matching upstream.
+fn copy_archive_segment(
+    manifest: &mut Manifest,
+    context: &ArchiveCheckCopy<'_>,
+    segment: &str,
+    archive_file: &str,
+) -> Result<()> {
+    let prefix = segment.get(0..16).unwrap_or(segment);
+    let source = format!(
+        "{}/archive/{}/{}/{}/{}",
+        context.repo_path, context.stanza, context.archive_id, prefix, archive_file
+    );
+
+    let stored = std::fs::read(&source).map_err(|error| {
+        Error::throw_sys(
+            error_type("file-open"),
+            error.raw_os_error().unwrap_or(0),
+            format!("unable to open file '{source}' for read"),
+        )
+    })?;
+
+    let transformed = transform_archive_segment(&stored, archive_file, context)?;
+    let encrypted = encrypt_stored(&transformed, context.file_cipher)?;
+
+    let manifest_name = format!(
+        "{MANIFEST_TARGET_PGDATA}/{}/{segment}",
+        pg_wal_path(context.pg_version)
+    );
+    let repo_relative = format!(
+        "{}/{}{}",
+        context.backup_path,
+        manifest_name,
+        compress_ext(context.compress)
+    );
+    write_repo_file(context.storage, &repo_relative, &encrypted)?;
+
+    // The checksum of the raw segment is the hex digest embedded in the archive file name
+    // (`strSubN(archiveFile, 25, 40)`, complete.c.inc:147).
+    let checksum_hex = archive_file.get(25..65).ok_or_else(|| {
+        Error::throw(
+            error_type("format"),
+            format!("archive file '{archive_file}' does not carry a segment checksum"),
+        )
+    })?;
+    let raw_checksum = decode_hex(checksum_hex.as_bytes())
+        .map_err(|error| Error::throw(error_type("format"), error.message().to_string()))?;
+
+    // The WAL files take the base data directory's mode with the world-readable bits cleared
+    // (`basePath->mode & (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)`, complete.c.inc:143).
+    let base_mode = manifest
+        .path_find(&PgString::from_bytes(MANIFEST_TARGET_PGDATA.as_bytes()))
+        .map(|path| path.mode & 0o644)
+        .unwrap_or(0o600);
+
+    let file = crate_info::manifest::ManifestFile {
+        name: PgString::from_bytes(manifest_name.as_bytes()),
+        copy: false,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        mode: base_mode,
+        checksum_sha1: Some(raw_checksum),
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+        user: None,
+        group: None,
+        reference: None,
+        bundle_id: 0,
+        bundle_offset: 0,
+        block_incr_size: 0,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 0,
+        size: u64::from(context.wal_segment_size),
+        size_original: u64::from(context.wal_segment_size),
+        size_repo: encrypted.len() as u64,
+        timestamp: manifest.data.backup_timestamp_stop,
+    };
+    manifest.file_add(&file);
+
+    Ok(())
+}
+
+/// Decrypt an archive file with the archive key and, when the archive and backup compression differ,
+/// decompress it and recompress it to the backup's compression (`complete.c.inc:94-118`).
+fn transform_archive_segment(
+    stored: &[u8],
+    archive_file: &str,
+    context: &ArchiveCheckCopy<'_>,
+) -> Result<Vec<u8>> {
+    let mut data = stored.to_vec();
+
+    // Decrypt with the archive key if the repository is encrypted. The archive file carries its own
+    // format header, so the key is resolved from the map (`cipherBlockFormatFilterGroupReadAddMap`).
+    if !context.archive_cipher.is_empty() {
+        let mut filter = cipher_block_format_new(context.archive_cipher, 0);
+        data = run_read_filter(&mut filter, &data, data.len().saturating_add(1024));
+    }
+
+    let archive_compress = compress_type_from_ext(archive_file);
+    if archive_compress != context.compress {
+        if archive_compress != CompressType::None {
+            let mut filter = archive_compress.decompress_filter(false)?;
+            data = run_read_filter(&mut filter, &data, 64 * 1024);
+        }
+        if context.compress != CompressType::None {
+            data = compress_bytes(&data, context.compress, context.compress_level)?;
+        }
+    }
+
+    Ok(data)
+}
+
+/// Drive a read filter over a whole buffer, mirroring the read side of `ioCopyP`. The cipher and
+/// decompression filters emit in fixed-size chunks, so the pump is drained until it has no more
+/// pending output.
+fn run_read_filter(filter: &mut Box<dyn Filter>, input: &[u8], capacity: usize) -> Vec<u8> {
+    let mut result: Vec<u8> = Vec::new();
+    let mut out = Buffer::new(capacity);
+    filter.process_in_out(Some(&Buffer::from_bytes(input)), &mut out);
+    result.extend_from_slice(out.bytes());
+
+    while filter.input_same() {
+        let mut more = Buffer::new(capacity);
+        filter.process_in_out(None, &mut more);
+        if more.used() == 0 {
+            break;
+        }
+        result.extend_from_slice(more.bytes());
+    }
+
+    while !filter.done() {
+        let mut more = Buffer::new(capacity);
+        filter.process_in_out(None, &mut more);
+        if more.used() == 0 {
+            break;
+        }
+        result.extend_from_slice(more.bytes());
+    }
+
+    result
 }
 
 /// List WAL segment names from `start` through `stop` inclusive.
@@ -4063,6 +4293,7 @@ fn format_wal_segment(timeline: &str, number: u64, segments_per_log: u64) -> Res
 mod tests {
     use super::*;
     use crate_postgres::page::pg_page_checksum;
+    use crate_types::encode::encode_hex;
 
     /// Build a copy job for the bundle-ordering fixture. The manifest index is irrelevant for the
     /// ordering, so it is left at zero.
@@ -5082,5 +5313,166 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--archive-copy` reads the WAL range back from the archive, stores each segment in the
+    /// backup under `pg_data/pg_wal` recompressed to the backup's compression, and records it in
+    /// the manifest with the raw segment checksum the archive file name carries and no repository
+    /// checksum (`backupArchiveCheckCopy()`, complete.c.inc:50-165).
+    #[test]
+    fn archive_copy_stores_wal_segments_in_the_backup() {
+        let root = temp_root("archive-copy");
+        let repo = root.join("repo");
+        let pg = root.join("pg");
+        std::fs::create_dir_all(pg.join("global")).expect("global");
+        std::fs::write(pg.join("PG_VERSION"), b"16\n").expect("version");
+        std::fs::write(pg.join("global/pg_control"), vec![0u8; 8192]).expect("control");
+
+        let pg_storage = PosixStorage::new(
+            pg.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            false,
+        );
+        let repo_storage = PosixStorage::new(
+            repo.to_str().unwrap(),
+            MODE_FILE_DEFAULT,
+            MODE_PATH_DEFAULT,
+            true,
+        );
+
+        // A deterministic segment whose raw content is smaller than a real 16MiB segment; only the
+        // consistency between the content, the size and the embedded checksum matters here.
+        let segment = "000000010000000000000001";
+        let raw: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let raw_checksum = hash_one(HASH_TYPE_SHA1, &raw).expect("hash");
+        let archive_file = format!("{segment}-{}.gz", encode_hex(&raw_checksum).log_text());
+
+        // The archive copy of the segment is gz-compressed; the backup also uses gz, so the file is
+        // stored as the archive bytes were (after decryption) rather than recompressed.
+        let archive_dir = repo.join("archive/test/1-1").join(&segment[..16]);
+        std::fs::create_dir_all(&archive_dir).expect("archive dir");
+        let archived = compress_bytes(&raw, CompressType::Gz, 6).expect("archive compress");
+        std::fs::write(archive_dir.join(&archive_file), &archived).expect("archive segment");
+
+        let mut manifest = manifest_new_build(
+            &pg_storage,
+            160000,
+            202307071,
+            5,
+            1_700_000_000,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        manifest.data.backup_timestamp_stop = 1_700_000_010;
+
+        let backup_path = "backup/test/20240101-000000F";
+        archive_check_copy(
+            &mut manifest,
+            ArchiveCheckCopy {
+                repo_path: repo.to_str().unwrap(),
+                stanza: "test",
+                archive_id: "1-1",
+                archive_cipher: &CipherSpecMap::new(),
+                start_wal: segment,
+                stop_wal: segment,
+                wal_segment_size: 64 * 1024,
+                timeout_ms: 5_000,
+                archive_copy: true,
+                storage: &repo_storage,
+                backup_path,
+                compress: CompressType::Gz,
+                compress_level: 6,
+                file_cipher: &CipherSpec::none(),
+                pg_version: 160000,
+            },
+        )
+        .expect("archive copy");
+
+        // The stored segment decompresses to the raw WAL content.
+        let stored = std::fs::read(repo.join(format!("{backup_path}/pg_data/pg_wal/{segment}.gz")))
+            .expect("stored segment");
+        let mut filter = CompressType::Gz
+            .decompress_filter(false)
+            .expect("decompress");
+        let round_trip = run_read_filter(&mut filter, &stored, 64 * 1024);
+        assert_eq!(round_trip, raw, "the stored segment is the raw WAL content");
+
+        let name = PgString::from_bytes(format!("pg_data/pg_wal/{segment}").as_bytes());
+        let entry = manifest.file_find(&name).expect("manifest entry");
+        assert_eq!(entry.size, 64 * 1024);
+        assert_eq!(entry.size_original, 64 * 1024);
+        assert_eq!(entry.size_repo, stored.len() as u64);
+        assert_eq!(entry.checksum_sha1, Some(raw_checksum));
+        assert_eq!(
+            entry.checksum_repo_sha1, None,
+            "upstream records no repository checksum for a copied segment"
+        );
+        assert_eq!(entry.timestamp, 1_700_000_010);
+        assert!(!entry.copy, "a copied segment is not a resume candidate");
+
+        // The normal manifest entries the backup already had are untouched: a copy backup adds the
+        // WAL segments alongside them rather than replacing them.
+        assert!(
+            manifest.file_exists(&PgString::from_bytes(b"pg_data/PG_VERSION")),
+            "a normal file must survive the archive copy"
+        );
+        assert!(
+            manifest.file_exists(&PgString::from_bytes(b"pg_data/global/pg_control")),
+            "a normal file must survive the archive copy"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// When the archive and backup compression differ, the segment is decompressed/recompressed on
+    /// the way into the backup (`complete.c.inc:108-118`).
+    #[test]
+    fn archive_copy_recompresses_when_archive_and_backup_compression_differ() {
+        let raw: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8).collect();
+        let cipher = CipherSpecMap::new();
+        let storage = PosixStorage::new("/", MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, true);
+        let cipher_none = CipherSpec::none();
+
+        let context = |compress: CompressType| ArchiveCheckCopy {
+            repo_path: "/nonexistent",
+            stanza: "test",
+            archive_id: "1-1",
+            archive_cipher: &cipher,
+            start_wal: "0",
+            stop_wal: "0",
+            wal_segment_size: 4096,
+            timeout_ms: 1,
+            archive_copy: true,
+            storage: &storage,
+            backup_path: "backup/test/label",
+            compress,
+            compress_level: 6,
+            file_cipher: &cipher_none,
+            pg_version: 160000,
+        };
+
+        // Archive uncompressed, backup gz: the stored backup file must be gz.
+        let stored = transform_archive_segment(&raw, "seg-00", &context(CompressType::Gz))
+            .expect("compress");
+        let mut filter = CompressType::Gz
+            .decompress_filter(false)
+            .expect("decompress");
+        assert_eq!(run_read_filter(&mut filter, &stored, 64 * 1024), raw);
+
+        // Archive gz, backup uncompressed: the stored backup file must be the raw content.
+        let archived = compress_bytes(&raw, CompressType::Gz, 6).expect("archive compress");
+        let stored = transform_archive_segment(
+            &archived,
+            "000000010000000000000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gz",
+            &context(CompressType::None),
+        )
+        .expect("decompress");
+        assert_eq!(stored, raw);
     }
 }

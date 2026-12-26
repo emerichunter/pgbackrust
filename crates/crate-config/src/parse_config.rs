@@ -16,9 +16,9 @@ use crate::ini::{
 };
 use crate::options::{COMMANDS, OPTIONS, OptionDef};
 use crate::parse::{
-    CfgParseOptionParam, CfgParseParam, cfg_parse_command_name, cfg_parse_option_impl,
-    cfg_parse_option_key_idx_name, cfg_parse_option_name, cfg_parse_option_secure,
-    cfg_parse_option_valid,
+    CfgParseOptionParam, CfgParseParam, ConfigOptionDataType, cfg_parse_command_name,
+    cfg_parse_option_data_type, cfg_parse_option_impl, cfg_parse_option_key_idx_name,
+    cfg_parse_option_name, cfg_parse_option_secure, cfg_parse_option_valid,
 };
 use crate::{
     CFG_OPTION_GROUP_TOTAL, ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionType,
@@ -585,6 +585,19 @@ fn convert_value(
     }
 
     Ok(value)
+}
+
+/// Build the typed value for a dependency default (`default: false`, `default: 0`). The default is
+/// expressed in the depending option's own type; the declarations keep it to boolean or integer, so
+/// those are the cases that must parse cleanly.
+fn depend_default_value(opt: ConfigOption, raw: &str) -> CfgValue {
+    match effective_type(opt) {
+        ConfigOptionType::Boolean => CfgValue::Bool(raw == "true"),
+        ConfigOptionType::Integer | ConfigOptionType::Size | ConfigOptionType::Time => {
+            CfgValue::Int(raw.parse::<i64>().unwrap_or(0))
+        }
+        _ => CfgValue::Raw(raw.to_string()),
+    }
 }
 
 fn validate_path(opt: ConfigOption, raw: &str) -> Result<(), String> {
@@ -1391,6 +1404,30 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                 continue;
             }
 
+            // Upstream resolves an unresolved dependency to the declared depend default when one
+            // exists (`else if (dependResult.defaultExists)`, parse.c:2828-2836): the option is set
+            // to that default with source Default. The display and `defaultValue` stay null because
+            // upstream copies `optionalRules.defaultRaw` there and that rule was never evaluated
+            // (parse.c:2834-2835), so `help` renders no `[default=...]` for such an option. Without
+            // this, a defaulted option such as `archive-check` looks resolved when `online=false`, so
+            // a command that depends on it (`archive-copy`) never sees it as unresolved. A
+            // command-line value is never overwritten here — it is an error upstream and is reported
+            // after the fixed point below.
+            if let Some(default_raw) = depend_default.as_deref() {
+                let depend_value = depend_default_value(opt, default_raw);
+                for value in &mut options[opt_id].index {
+                    if value.source == ConfigSource::Param {
+                        continue;
+                    }
+                    value.set = true;
+                    value.source = ConfigSource::Default;
+                    value.display = None;
+                    value.default_value = None;
+                    value.value = Some(depend_value.clone());
+                }
+                continue;
+            }
+
             // The default is never recorded for an unresolved dependency: upstream reaches the
             // depend-default branch without calling `cfgParseOptionalRule(Default)`, so
             // `optionalRules.defaultRaw` is null even when the dependency declares a default
@@ -1402,11 +1439,88 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                 }
             }
 
-            if depend_default.is_none() && effectively_set[opt_id] {
+            if effectively_set[opt_id] {
                 effectively_set[opt_id] = false;
                 changed = true;
             }
         }
+    }
+
+    // Upstream refuses an option whose dependency is not resolved when the value was given on the
+    // command line (`cfgParseOptionalFilterDepend()` reaching the `!dependResult.valid && optionSet
+    // && source == cfgSourceParam` branch, parse.c:2447-2518). A config-file value is left alone
+    // because it may be there for another command; only a command-line value is an error. This runs
+    // after the fixed point above so the dependency's resolved state is final.
+    for opt_id in 0..CFG_OPTION_TOTAL {
+        let opt = crate::OPTION_BY_IDX[opt_id];
+        let Some(spec) = effective_depend_spec(opt, command) else {
+            continue;
+        };
+        let Some((depend_name, value_list, _)) = parse_depend_spec(&spec) else {
+            continue;
+        };
+        let Some(depend_opt) = find_option_by_name(&depend_name) else {
+            continue;
+        };
+
+        let resolved = effectively_set[depend_opt as usize]
+            && (value_list.is_empty()
+                || options[depend_opt as usize]
+                    .index
+                    .first()
+                    .and_then(value_display)
+                    .is_some_and(|display| value_list.iter().any(|v| v == &display)));
+
+        if resolved {
+            continue;
+        }
+
+        // Only a value that came from the command line is an error; a config-file value for an
+        // unresolved dependency is dropped above and never reaches here. The first set index gives
+        // the key index upstream reports (`optionKeyIdx`).
+        let Some(key_idx) = options[opt_id]
+            .index
+            .iter()
+            .position(|value| value.set && value.source == ConfigSource::Param)
+        else {
+            continue;
+        };
+        let key_idx = key_idx as u32;
+
+        let opt_name = cfg_parse_option_key_idx_name(opt, key_idx);
+        let depend_data_type = cfg_parse_option_data_type(depend_opt);
+        let depend_base = cfg_parse_option_key_idx_name(depend_opt, key_idx);
+
+        // A boolean dependency names the negated form when the required value is false: the `force`
+        // option requires `online=false`, so its message reads `not valid without option 'no-online'`
+        // (parse.c:2481-2489). Non-boolean dependencies append the accepted values.
+        let (depend_display, error_value) = match depend_data_type {
+            ConfigOptionDataType::Boolean => {
+                let name = if value_list.first().map(String::as_str) == Some("false") {
+                    format!("no-{depend_base}")
+                } else {
+                    depend_base
+                };
+                (name, String::new())
+            }
+            _ => {
+                let error_value = match value_list.as_slice() {
+                    [one] => format!(" = '{one}'"),
+                    many => format!(
+                        " in ({})",
+                        many.iter()
+                            .map(|v| format!("'{v}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                (depend_base, error_value)
+            }
+        };
+
+        return Err(format!(
+            "option '{opt_name}' not valid without option '{depend_display}'{error_value}"
+        ));
     }
 
     Ok(Config {
@@ -1637,5 +1751,59 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid option"));
+    }
+
+    /// A command-line option whose dependency is unresolved is `OptionInvalidError` with upstream's
+    /// message (`cfgParseOptionalFilterDepend`, parse.c:2447-2518). `--archive-copy` requires
+    /// `--archive-check`, which in turn requires `online=true`; the copy option is one whose own
+    /// message and a transitive case are both pinned here.
+    #[test]
+    fn test_dependency_refusal_matches_upstream() {
+        let copy_without_check = build_config(
+            &args(&[
+                "backup",
+                "--stanza=test",
+                "--archive-copy=y",
+                "--archive-check=n",
+            ]),
+            &CfgParseParam::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            copy_without_check,
+            "option 'archive-copy' not valid without option 'archive-check'"
+        );
+
+        // `--no-online` leaves `archive-check` unresolved (its depend default is false), so the
+        // copy option is refused the same way.
+        let copy_offline = build_config(
+            &args(&["backup", "--stanza=test", "--archive-copy=y", "--no-online"]),
+            &CfgParseParam::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            copy_offline,
+            "option 'archive-copy' not valid without option 'archive-check'"
+        );
+
+        // A boolean dependency names the negated form when the required value is false.
+        let force_online = build_config(
+            &args(&["backup", "--stanza=test", "--force"]),
+            &CfgParseParam::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            force_online,
+            "option 'force' not valid without option 'no-online'"
+        );
+
+        // A resolved dependency is accepted, so the refusal does not fire spuriously.
+        assert!(
+            build_config(
+                &args(&["backup", "--stanza=test", "--archive-copy=y"]),
+                &CfgParseParam::default(),
+            )
+            .is_ok()
+        );
     }
 }

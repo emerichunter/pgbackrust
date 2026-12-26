@@ -98,7 +98,6 @@ fn run_backup(conf: &Path, backup_type: &str) -> crate_error::Result<()> {
         format!("--type={backup_type}"),
         "--no-online".to_string(),
         "--force".to_string(),
-        "--no-archive-check".to_string(),
         "--repo1-bundle=y".to_string(),
         "--repo1-block=y".to_string(),
     ];
