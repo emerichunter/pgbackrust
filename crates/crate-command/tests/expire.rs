@@ -805,6 +805,20 @@ fn archive_ids(repo: &Path) -> Vec<std::string::String> {
     ids
 }
 
+/// An info file with the `[backrest]` header version and its checksum removed. The port and the
+/// oracle report different `PROJECT_VERSION`s (2.60.0dev vs 2.61.0dev) and the checksum covers the
+/// header, so those two lines are the only permitted difference after an expire.
+fn info_without_version(bytes: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| {
+            !line.starts_with("backrest-version=") && !line.starts_with("backrest-checksum=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes()
+}
+
 #[test]
 fn expire_oracle_differential() {
     let _guard = config_lock();
@@ -947,6 +961,20 @@ fn expire_oracle_differential() {
         "the archive history counts must match"
     );
 
+    // The rewritten `backup.info` matches the oracle's except for the `[backrest]` header version
+    // and its checksum: the port and the oracle report different `PROJECT_VERSION`s (2.60.0dev vs
+    // 2.61.0dev), and the checksum covers the header. Everything else — the surviving rows, the
+    // `[db]`/`[db:history]` sections — is byte-identical, which is what `info`/`check` read.
+    let oracle_backup_info =
+        std::fs::read(backup_dir(&oracle_repo).join("backup.info")).expect("oracle backup.info");
+    let our_backup_info =
+        std::fs::read(backup_dir(&our_repo).join("backup.info")).expect("our backup.info");
+    assert_eq!(
+        info_without_version(&our_backup_info),
+        info_without_version(&oracle_backup_info),
+        "backup.info must match the oracle after expire"
+    );
+
     // Both logs record the same removal messages. The log file name and the timestamp prefix
     // differ between the binaries, so only the message text from `repo1:` onward is compared.
     let oracle_text = std::fs::read_dir(&oracle_log)
@@ -1069,4 +1097,225 @@ fn archive_expire_before_keeps_wal_at_and_after_the_segment() {
             "00000001000000000000000A",
         ]
     );
+}
+
+// ── Stop file ────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn expire_refuses_when_a_stop_file_exists() {
+    let _guard = config_lock();
+    let root = temp_root("stop");
+    let log = root.join("log");
+    let lock = root.join("lock");
+    std::fs::create_dir_all(&log).expect("log dir");
+    std::fs::create_dir_all(&lock).expect("lock dir");
+
+    let f1 = "20240101-000000F";
+    let repo = build_repo(
+        &root,
+        &[backup_data(
+            f1,
+            BackupType::Full,
+            None,
+            1,
+            1_700_000_000,
+            1_700_000_100,
+        )],
+    );
+
+    load_expire_config(&repo, &log, &[&format!("--lock-path={}", lock.display())]);
+
+    // `lockStopTest()` is the first thing `cmdExpire()` does (`expire.c:1410`); it checks the
+    // stanza stop file first (`command/control/common.c:31-54`).
+    std::fs::write(
+        crate_command::control::lock_stop_file_name(Some(STANZA)),
+        b"",
+    )
+    .expect("write stop file");
+
+    let error = cmd_expire().expect_err("a stop file must abort expire");
+    assert_eq!(error.name(), "stop");
+    assert_eq!(error.message(), "stop file exists for stanza test");
+    assert!(has_dir(&repo, f1), "nothing may be removed");
+}
+
+// ── Resumable backup protection ──────────────────────────────────────────────────────────────────
+
+/// Write a resumable backup on disk: a `backup.manifest.copy` with `backup-prior` set and no
+/// `backup.manifest`, the state an interrupted backup leaves (`backupResumeFind`).
+fn put_resumable_backup(repo: &Path, label: &str, prior: &str) {
+    let dir = backup_dir(repo).join(label);
+    std::fs::create_dir_all(&dir).expect("create resumable backup dir");
+
+    let mut manifest = crate_info::manifest::Manifest::new(5);
+    manifest.data.backup_label_prior = Some(PgString::from_bytes(prior.as_bytes()));
+    std::fs::write(
+        dir.join("backup.manifest.copy"),
+        crate_info::manifest::manifest_save(&manifest).bytes(),
+    )
+    .expect("write resumable manifest");
+}
+
+#[test]
+fn adhoc_expire_keeps_a_resumable_backup_whose_ancestor_survives() {
+    let _guard = config_lock();
+    let root = temp_root("resume-keep");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let d = "20240102-000000F_20240102-010000D";
+    let resumable = "20240102-000000F_20240102-020000I";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data(f1, BackupType::Full, None, 1, 1_700_000_000, 1_700_000_100),
+            backup_data(f2, BackupType::Full, None, 1, 1_700_100_000, 1_700_100_100),
+            backup_data(
+                d,
+                BackupType::Diff,
+                Some(f2),
+                1,
+                1_700_100_100,
+                1_700_100_200,
+            ),
+        ],
+    );
+    put_resumable_backup(&repo, resumable, f2);
+
+    load_expire_config(&repo, &log, &[&format!("--set={d}")]);
+    cmd_expire().expect("expire");
+
+    assert!(!has_dir(&repo, d), "the adhoc backup must be removed");
+    assert!(
+        has_dir(&repo, resumable),
+        "the resumable backup's ancestor F2 survives, so it must be kept"
+    );
+}
+
+#[test]
+fn adhoc_expire_removes_a_resumable_backup_whose_ancestor_is_gone() {
+    let _guard = config_lock();
+    let root = temp_root("resume-gone");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20240101-000000F";
+    let f2 = "20240102-000000F";
+    let resumable = "20240102-000000F_20240102-020000I";
+    let repo = build_repo(
+        &root,
+        &[
+            backup_data(f1, BackupType::Full, None, 1, 1_700_000_000, 1_700_000_100),
+            backup_data(f2, BackupType::Full, None, 1, 1_700_100_000, 1_700_100_100),
+        ],
+    );
+    put_resumable_backup(&repo, resumable, f2);
+
+    load_expire_config(&repo, &log, &[&format!("--set={f2}")]);
+    cmd_expire().expect("expire");
+
+    assert!(!has_dir(&repo, f2), "the adhoc full backup must be removed");
+    assert!(
+        !has_dir(&repo, resumable),
+        "the resumable backup's ancestor F2 is gone, so it must be removed"
+    );
+}
+
+// ── Retention policy table (upstream expireTest.c `backupInfoBase`) ──────────────────────────────
+
+/// The six backups upstream `expireTest.c` uses for its retention tables: F1, F2, a diff and an
+/// incr on F2, F3, and a diff on F3.
+fn upstream_backup_set() -> Vec<InfoBackupData> {
+    let f1 = "20181119-152138F";
+    let f2 = "20181119-152800F";
+    let d2 = "20181119-152800F_20181119-152152D";
+    let i2 = "20181119-152800F_20181119-152155I";
+    let f3 = "20181119-152900F";
+    let d3 = "20181119-152900F_20181119-152600D";
+    vec![
+        backup_data(f1, BackupType::Full, None, 1, 1542640898, 1542640911),
+        backup_data(f2, BackupType::Full, None, 1, 1542640898, 1542640911),
+        backup_data(d2, BackupType::Diff, Some(f2), 1, 1542640912, 1542640915),
+        backup_data(i2, BackupType::Incr, Some(d2), 1, 1542640912, 1542640915),
+        backup_data(f3, BackupType::Full, None, 1, 1542640898, 1542640911),
+        backup_data(d3, BackupType::Diff, Some(f3), 1, 1542640912, 1542640915),
+    ]
+}
+
+#[test]
+fn full_retention_two_expires_only_the_oldest_full() {
+    let _guard = config_lock();
+    let root = temp_root("full-table-2");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let repo = build_repo(&root, &upstream_backup_set());
+
+    load_expire_config(&repo, &log, &["--repo1-retention-full=2"]);
+    cmd_expire().expect("expire");
+
+    // `expireFullBackup()` with retention-full=2: F1 is expired, F2 and its dependents survive.
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152800F".to_string(),
+            "20181119-152800F_20181119-152152D".to_string(),
+            "20181119-152800F_20181119-152155I".to_string(),
+            "20181119-152900F".to_string(),
+            "20181119-152900F_20181119-152600D".to_string(),
+        ]
+    );
+    assert!(!has_dir(&repo, "20181119-152138F"));
+}
+
+#[test]
+fn full_retention_one_expires_a_full_backup_with_its_dependents() {
+    let _guard = config_lock();
+    let root = temp_root("full-table-1");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let repo = build_repo(&root, &upstream_backup_set());
+
+    load_expire_config(&repo, &log, &["--repo1-retention-full=1"]);
+    cmd_expire().expect("expire");
+
+    // `expireFullBackup()` with retention-full=1: F1, then F2 with its diff and incr dependents,
+    // are expired; F3 and its diff survive.
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152900F".to_string(),
+            "20181119-152900F_20181119-152600D".to_string(),
+        ]
+    );
+    assert!(!has_dir(&repo, "20181119-152800F"));
+    assert!(!has_dir(&repo, "20181119-152800F_20181119-152152D"));
+    assert!(!has_dir(&repo, "20181119-152800F_20181119-152155I"));
+}
+
+#[test]
+fn diff_retention_counts_full_backups_but_does_not_expire_them() {
+    let _guard = config_lock();
+    let root = temp_root("diff-table");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let repo = build_repo(&root, &upstream_backup_set());
+
+    load_expire_config(&repo, &log, &["--repo1-retention-diff=2"]);
+    cmd_expire().expect("expire");
+
+    // `expireDiffBackup()` with retention-diff=2: F1 and F2 count toward the retention but are
+    // skipped; the oldest diff (D2) and its dependent incr (I2) are expired.
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152138F".to_string(),
+            "20181119-152800F".to_string(),
+            "20181119-152900F".to_string(),
+            "20181119-152900F_20181119-152600D".to_string(),
+        ]
+    );
+    assert!(!has_dir(&repo, "20181119-152800F_20181119-152152D"));
+    assert!(!has_dir(&repo, "20181119-152800F_20181119-152155I"));
 }

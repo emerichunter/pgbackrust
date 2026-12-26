@@ -12,15 +12,16 @@
 //! the run continues, ending in a `command` error naming the number of repositories that failed.
 //!
 //! # Parity
-//! - `cmdExpire` — `expire.c:1471`: repository loop, `--set`/`--oldest`, per-repo try/catch and the
-//!   final error count.
+//! - `cmdExpire` — `expire.c:1404`: stop-file test, repository loop, `--set`/`--oldest`, per-repo
+//!   try/catch and the final error count.
 //! - `expireBackup` / `expireAdhocBackup` / `expireFullBackup` / `expireDiffBackup` /
-//!   `expireTimeBasedBackup` — `expire.c:48-470`.
-//! - `expireChecksumErrorCheck` — `expire.c:85-110`: the oldest retained backup must not carry
+//!   `expireTimeBasedBackup` — `expire.c:47-422`.
+//! - `expireChecksumErrorCheck` — `expire.c:101-137`: the oldest retained backup must not carry
 //!   invalid page checksums (`--checksum-page-error`).
-//! - `removeExpiredBackup` — `expire.c:937`: remove the backup directories that are no longer in
-//!   `backup.info`, protecting a resumable/in-progress latest backup.
-//! - `removeExpiredArchive` / `expireArchiveId` — `expire.c:441-933`: remove the WAL segments and
+//! - `removeExpiredBackup` — `expire.c:938`: remove the backup directories that are no longer in
+//!   `backup.info`, protecting a resumable/in-progress latest backup unless it is an adhoc
+//!   dependent whose ancestor is gone from `backup.info`.
+//! - `removeExpiredArchive` / `expireArchiveId` — `expire.c:444-933`: remove the WAL segments and
 //!   whole archive ids no retained backup references, honouring `--repo-retention-archive`,
 //!   `--repo-retention-archive-type` and `--archive-expire-before`, and remove the timeline history
 //!   files at or before the oldest retained backup.
@@ -29,11 +30,6 @@
 //! - `expireBackupCipher` / `expireArchiveCipher` — `expire.c:1139-1401`: drop the backup-set and
 //!   archive keys no retained backup, history manifest or WAL history file needs, and rotate the
 //!   archive key when `--repo-cipher-rotate` has elapsed.
-//!
-//! # Follow-ups
-//! The resumable/in-progress latest backup is always protected in `remove_expired_backup`; the
-//! adhoc-dependent refinement (removing it when its ancestor is gone from `backup.info`) needs the
-//! manifest loader with a per-backup-set cipher spec and is a named follow-up.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,9 +50,11 @@ use crate_info::info_archive::{
     InfoArchive, info_archive_cipher_rotate, info_archive_load_file, info_archive_save_file,
 };
 use crate_info::info_backup::{
-    InfoBackup, InfoBackupData, info_backup_load_file, info_backup_save_file,
+    InfoBackup, InfoBackupData, info_backup_cipher_spec_manifest, info_backup_load_file,
+    info_backup_save_file,
 };
 use crate_info::info_pg::info_pg_archive_id;
+use crate_info::manifest::manifest_load_file_cipher;
 use crate_log::{log_detail, log_error, log_info, log_warn};
 use crate_system::time::epoch_to_parts;
 use crate_types::String as PgString;
@@ -679,13 +677,16 @@ fn expire_time_based_backup(
 }
 
 /// Remove the backup directories on disk that are no longer in `backup.info`
-/// (`removeExpiredBackup`, `expire.c:957-1010`).
+/// (`removeExpiredBackup`, `expire.c:938-1018`).
+///
+/// # Errors
+/// Any error from loading the resumable backup's manifest during the adhoc-dependent refinement.
 fn remove_expired_backup(
     info: &InfoBackup,
     adhoc_label: Option<&str>,
     repo_idx: usize,
     dry_run: bool,
-) {
+) -> Result<()> {
     // Current backups, newest to oldest; these are never removed.
     let current: Vec<std::string::String> = {
         let mut labels: Vec<std::string::String> = (0..info.backup_data_total())
@@ -714,8 +715,6 @@ fn remove_expired_backup(
     backup_list.sort();
     backup_list.reverse();
 
-    let _ = &adhoc_label;
-
     // Protect the latest backup when it is resumable or in progress (has a `backup.manifest.copy`
     // but no `backup.manifest`): removing it could corrupt an in-progress backup on another host.
     let mut backup_idx = 0usize;
@@ -726,7 +725,29 @@ fn remove_expired_backup(
         if !std::path::Path::new(&manifest).exists()
             && std::path::Path::new(&manifest_copy).exists()
         {
+            // Protect the resumable/in-progress backup by default.
             backup_idx = 1;
+
+            // During adhoc expiration the resumable backup may be a dependent of the label being
+            // expired, in which case it should be removed along with it -- but only when its
+            // ancestor no longer exists in `backup.info` (`expire.c:981-992`).
+            if let Some(adhoc) = adhoc_label
+                && latest.starts_with(&adhoc[..adhoc.len().min(16)])
+            {
+                let cipher = info_backup_cipher_spec_manifest(info, latest)?;
+                let manifest_resume = manifest_load_file_cipher(&manifest, &cipher)?;
+                let prior = manifest_resume
+                    .data
+                    .backup_label_prior
+                    .as_ref()
+                    .map(crate_types::String::log_text);
+
+                // If the ancestor of the resumable backup no longer exists in `backup.info` then it
+                // can be removed.
+                if prior.is_none_or(|prior| !info.label_exists(&s(&prior))) {
+                    backup_idx = 0;
+                }
+            }
         }
     }
 
@@ -746,6 +767,8 @@ fn remove_expired_backup(
             let _ = std::fs::remove_dir_all(format!("{dir}/{label}"));
         }
     }
+
+    Ok(())
 }
 
 // ── Archive retention ────────────────────────────────────────────────────────────────────────────
@@ -1744,7 +1767,7 @@ HINT: run the info command and confirm the backup is listed"
         info_backup_repo_idx_save(info, repo_idx)?;
     }
 
-    remove_expired_backup(info, ctx.adhoc_label, repo_idx, ctx.dry_run);
+    remove_expired_backup(info, ctx.adhoc_label, repo_idx, ctx.dry_run)?;
 
     // Remove WAL, history and cipher keys that no retained backup references.
     let mut archive_remove_list: Vec<std::string::String> = Vec::new();
@@ -1784,6 +1807,9 @@ HINT: run the info command and confirm the backup is listed"
 /// `option-invalid`/`option-invalid-value` for an invalid option combination or backup label, and a
 /// `command` error naming the number of repositories that failed.
 pub fn cmd_expire() -> Result<()> {
+    // Test for a stop file (`lockStopTest()`, `expire.c:1410`).
+    crate::control::lock_stop_test()?;
+
     let repo_total = cfg_option_group_idx_total(ConfigOptionGroup::Repo);
     let (repo_min, repo_max) = if cfg_option_test(ConfigOption::Repo) {
         let idx = cfg_option_group_idx_default(ConfigOptionGroup::Repo);
