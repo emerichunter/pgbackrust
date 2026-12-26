@@ -767,16 +767,13 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         create_manifest_paths(&storage, &format!("{backup_dir}/{label}"), &manifest)?;
     }
 
-    // Super block size: the full-backup default is 1MiB, other backups use 256KiB. The generated
-    // option metadata for `repo-block-size-super-full` (which `inherit`s its type) carries no type,
-    // so the config layer keeps it as a string; parse it here.
+    // Super block size: the full-backup default is 1MiB, other backups use 256KiB. Both are `size`
+    // typed options (the full variant inherits the type), so the config layer has already resolved
+    // the "1MiB"/"256KiB" defaults to bytes.
     let block_incr_size_super = if !block_incr {
         0
     } else if backup_type == BackupType::Full {
-        parse_size_option(
-            &cfg_option_str(ConfigOption::RepoBlockSizeSuperFull),
-            "repo-block-size-super-full",
-        )?
+        cfg_option_uint64(ConfigOption::RepoBlockSizeSuperFull)
     } else {
         cfg_option_uint64(ConfigOption::RepoBlockSizeSuper)
     };
@@ -1108,64 +1105,6 @@ fn backup_type_suffix(backup_type: BackupType) -> char {
         BackupType::Diff => 'D',
         BackupType::Incr => 'I',
     }
-}
-
-/// Parse a size option value the way `cfgParseSize()` does (`config/common.c:58`).
-///
-/// The generated option metadata for `repo-block-size-super-full` carries no type because the
-/// option `inherit`s it, so the config layer stores the value as a string; this parses it. The
-/// units and multipliers are upstream's: `b`, `k`/`ki`/`kib`, `m`/`mi`/`mib`, `g`, `t`, `p`.
-///
-/// # Errors
-/// `option-invalid-value` when the value is not a number followed by a valid unit.
-fn parse_size_option(value: &str, option_name: &str) -> Result<u64> {
-    let lower = value.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let size = bytes.len();
-
-    let invalid = || {
-        Error::throw(
-            error_type("option-invalid-value"),
-            format!("'{value}' is not valid for '{option_name}' option"),
-        )
-    };
-
-    // Locate the qualifier letter (`cfgParseSize`).
-    let chr_pos = if size >= 2 && bytes[size - 1] == b'b' {
-        if bytes[size - 2].is_ascii_digit() {
-            size - 1
-        } else if bytes[size - 2] == b'i' {
-            size.saturating_sub(3)
-        } else {
-            size - 2
-        }
-    } else if size >= 1 && !bytes[size - 1].is_ascii_digit() {
-        size - 1
-    } else {
-        usize::MAX
-    };
-
-    let (multiplier, truncate_at): (u64, usize) = if chr_pos == usize::MAX {
-        (1, size)
-    } else {
-        let multiplier = match bytes[chr_pos] {
-            b'b' => 1,
-            b'k' => 1024,
-            b'm' => 1024 * 1024,
-            b'g' => 1024 * 1024 * 1024,
-            b't' => 1024u64 * 1024 * 1024 * 1024,
-            b'p' => 1024u64 * 1024 * 1024 * 1024 * 1024,
-            _ => return Err(invalid()),
-        };
-        (multiplier, chr_pos)
-    };
-
-    let number = lower
-        .get(..truncate_at)
-        .and_then(|prefix| prefix.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-
-    Ok(number * multiplier)
 }
 
 /// Find the compatible prior backup and load its manifest.
@@ -1656,6 +1595,11 @@ struct PlainCopy<'a> {
     compress_level: i32,
     buffer_size: usize,
     cipher: &'a CipherSpec,
+    /// Store the bytes in the raw form a block-incremental backup uses inside a bundle: the codec
+    /// writes no stream wrapper and the cipher writes no `Salted__`/`PGBR` header
+    /// (`file.c.inc:390-410`, `raw = bundleRaw`). False for a standalone file and for a bundle that
+    /// is not block-incremental.
+    raw: bool,
     /// Page checksum filter, applied to the raw source bytes (`file.c.inc:356-363`).
     page_checksum: Option<Box<dyn Filter>>,
     /// Upper bound on raw source bytes read, upstream's `pgFileCopyExactSize` (`file.c.inc:341-347`).
@@ -1673,6 +1617,7 @@ fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedF
         compress_level,
         buffer_size,
         cipher,
+        raw,
         mut page_checksum,
         limit,
     } = context;
@@ -1698,16 +1643,21 @@ fn copy_file(write: &mut StorageWrite, context: PlainCopy<'_>) -> Result<CopiedF
     let mut filter = if compress == CompressType::None {
         None
     } else {
-        Some(compress.compress_filter(compress_level, false)?)
+        Some(compress.compress_filter(compress_level, raw)?)
     };
     // A backup data file is encrypted raw with the Salted__ magic (file.c.inc:374-377): the file
-    // key lives in the manifest, so the file itself carries no header.
+    // key lives in the manifest, so the file itself carries no header. A block-incremental bundle
+    // stores the file with no header at all (`raw = bundleRaw`, `file.c.inc:375`).
     let mut cipher_block = if encrypted {
         Some(CipherBlock::new(
             CipherMode::Encrypt,
             cipher.pass(),
             cipher.digest(),
-            CipherBlockHeader::Magic,
+            if raw {
+                CipherBlockHeader::None
+            } else {
+                CipherBlockHeader::Magic
+            },
         ))
     } else {
         None
@@ -2330,7 +2280,9 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
     let reference = manifest.reference_list.size().saturating_sub(1);
 
     // Built once and shared by the existence check and both copy paths so the selected source is
-    // the same everywhere.
+    // the same everywhere. `bundleRaw` is the manifest-level flag that makes every bundle member
+    // raw (`manifest.c` sets it from `--repo-block`).
+    let bundle_raw = manifest.data.bundle_raw;
     let context = FileCopyCtx {
         storage,
         pg_base: pg_storage.base_path(),
@@ -2340,6 +2292,8 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
         compress_level,
         buffer_size,
         cipher,
+        bundle_raw,
+        reference,
         block_incr,
         block_incr_size_super,
         page_size,
@@ -2402,14 +2356,13 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
             }
         }
 
-        // A file is bundled when bundling is enabled, the file is not block incremental and its
-        // original size fits the bundle limit (`process.c.inc:400-410`). Block incremental files
-        // are written on their own in this round; the combined block-incremental + bundle write
-        // path is a separate round. A resumed file is always copied on its own path: it was stored
-        // as a standalone file by the interrupted run that left it behind.
+        // A file is bundled when bundling is enabled and its original size fits the bundle limit
+        // (`process.c.inc:400-410`). A block-incremental file is bundled too: it is stored through
+        // the block-incremental filter with the bundle id/offset recorded in its map (`bundleRaw`).
+        // A resumed file is always copied on its own path: it was stored as a standalone file by the
+        // interrupted run that left it behind.
         let block_incr_file = block_incr && file.block_incr_size > 0;
-        let bundled =
-            !file.resume && bundle && !block_incr_file && file.size_original <= bundle_limit;
+        let bundled = !file.resume && bundle && file.size_original <= bundle_limit;
 
         size_total += file.size_original;
         jobs.push(CopyJob {
@@ -2472,7 +2425,6 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
                     manifest,
                     &group[0],
                     &context,
-                    reference,
                     &mut warning_total,
                     size_total,
                     &mut size_progress,
@@ -2540,6 +2492,13 @@ struct FileCopyCtx<'a> {
     compress_level: i32,
     buffer_size: usize,
     cipher: &'a CipherSpec,
+    /// `manifestData(manifest)->bundleRaw` — when the backup is block-incremental every file
+    /// inside a bundle is stored raw (no compression wrapper, no cipher header)
+    /// (`file.c.inc:390-410`).
+    bundle_raw: bool,
+    /// This backup's index in the manifest reference list. Every block a block-incremental file
+    /// stores fresh is tagged with it (`blockIncrNew`'s `reference`).
+    reference: u32,
     block_incr: bool,
     block_incr_size_super: u64,
     page_size: PgPageSize,
@@ -2772,7 +2731,6 @@ fn copy_standalone_file(
     manifest: &mut Manifest,
     job: &CopyJob,
     context: &FileCopyCtx<'_>,
-    reference: u32,
     warning_total: &mut usize,
     size_total: u64,
     size_progress: &mut u64,
@@ -2863,26 +2821,7 @@ fn copy_standalone_file(
     // has one, is read from the prior backup's file so unchanged blocks can be stored as references
     // instead of being copied again.
     if context.block_incr && file.block_incr_size > 0 {
-        let prior_map = match file.reference.as_ref() {
-            Some(prior_label) if file.block_incr_map_size > 0 => {
-                let prior_relative = format!(
-                    "{}/{}/{}{}",
-                    context.backup_dir,
-                    prior_label.log_text(),
-                    file.name.log_text(),
-                    BACKUP_BLOCK_INCR_EXT
-                );
-                let offset = file.size_repo - file.block_incr_map_size;
-                Some(read_repo_range(
-                    context.storage,
-                    &prior_relative,
-                    offset,
-                    file.block_incr_map_size,
-                    context.cipher,
-                )?)
-            }
-            _ => None,
-        };
+        let prior_map = read_prior_block_map(context, &file)?;
 
         let repo_relative = format!(
             "{}/{}{}",
@@ -2900,7 +2839,9 @@ fn copy_standalone_file(
             block_size: file.block_incr_size as usize,
             checksum_size: file.block_incr_checksum_size as usize,
             super_size: context.block_incr_size_super,
-            reference,
+            reference: context.reference,
+            bundle_id: 0,
+            bundle_offset: 0,
             prior_map,
             buffer_size: context.buffer_size,
             page_checksum: file.checksum_page.then(|| {
@@ -2984,6 +2925,7 @@ fn copy_standalone_file(
             compress_level: context.compress_level,
             buffer_size: context.buffer_size,
             cipher: context.cipher,
+            raw: false,
             page_checksum,
             limit: copy_limit,
         },
@@ -3040,10 +2982,11 @@ fn copy_bundle(
     let mut ordered: Vec<CopyJob> = members.to_vec();
     ordered.sort_by(bundle_compare);
 
-    // A bundle is a single repository file, stored without the per-file compression/cipher header
-    // of a standalone file only when the backup is block-incremental (`bundleRaw`). Whole-file
-    // bundles keep the gzip wrapper and the `Salted__` magic, exactly as `file.c.inc:390-410`
-    // decides from `bundleRaw || blockIncrSize != 0`.
+    // A bundle is a single repository file. A block-incremental file inside it is stored through the
+    // block-incremental filter; a whole file with the compression/cipher form `bundleRaw` selects
+    // (`file.c.inc:390-410`): when the backup is block incremental every bundle member is raw (no
+    // codec wrapper, no cipher header), otherwise it keeps the gzip wrapper and the `Salted__`
+    // magic.
     let bundle_path = format!(
         "{}/{}/{}",
         context.backup_path, MANIFEST_PATH_BUNDLE, bundle_id
@@ -3069,57 +3012,105 @@ fn copy_bundle(
             None
         };
 
-        let copied = copy_file(
-            &mut write,
-            PlainCopy {
-                source: &source,
-                compress: context.compress,
-                compress_level: context.compress_level,
-                buffer_size: context.buffer_size,
-                cipher: context.cipher,
-                page_checksum,
-                limit: standby_copy_limit(
-                    context.backup_standby,
-                    context.standby_exp,
-                    &file.name,
-                    file.size_original,
-                ),
-            },
-        )?;
+        let block_incr_file = context.block_incr && file.block_incr_size > 0;
+
+        // Both branches produce the same result shape; the map size is only meaningful for a
+        // block-incremental file (a whole file records the prior map size unchanged).
+        let (raw_size, repo_size, raw_checksum, repo_checksum, page_checksum_result, map_size) =
+            if block_incr_file {
+                let copied = write_block_incr_stream(
+                    &mut write,
+                    BlockIncrCopy {
+                        storage: context.storage,
+                        source: &source,
+                        repo_relative: "",
+                        compress: context.compress,
+                        compress_level: context.compress_level,
+                        cipher: context.cipher,
+                        block_size: file.block_incr_size as usize,
+                        checksum_size: file.block_incr_checksum_size as usize,
+                        super_size: context.block_incr_size_super,
+                        reference: context.reference,
+                        bundle_id,
+                        bundle_offset: offset,
+                        prior_map: read_prior_block_map(context, &file)?,
+                        buffer_size: context.buffer_size,
+                        page_checksum,
+                    },
+                )?;
+                (
+                    copied.raw_size,
+                    copied.repo_size,
+                    copied.raw_checksum,
+                    Some(copied.repo_checksum),
+                    copied.page_checksum_result,
+                    Some(copied.map_size),
+                )
+            } else {
+                let copied = copy_file(
+                    &mut write,
+                    PlainCopy {
+                        source: &source,
+                        compress: context.compress,
+                        compress_level: context.compress_level,
+                        buffer_size: context.buffer_size,
+                        cipher: context.cipher,
+                        raw: context.bundle_raw,
+                        page_checksum,
+                        limit: standby_copy_limit(
+                            context.backup_standby,
+                            context.standby_exp,
+                            &file.name,
+                            file.size_original,
+                        ),
+                    },
+                )?;
+                (
+                    copied.raw_size,
+                    copied.repo_size,
+                    copied.raw_checksum,
+                    copied.repo_checksum,
+                    copied.page_checksum_result,
+                    None,
+                )
+            };
 
         *size_progress += file.size_original;
         log_file_copied(
             &source,
             Some((bundle_id, offset)),
-            copied.raw_size,
-            &copied.raw_checksum,
+            raw_size,
+            &raw_checksum,
             *size_progress,
             size_total,
         )?;
 
         let (checksum_page_error_flag, checksum_page_error_list) = page_checksum_apply(
             &source,
-            copied.raw_size,
+            raw_size,
             context.page_size,
-            copied.page_checksum_result.as_deref(),
+            page_checksum_result.as_deref(),
             context.checksum_page_error,
             warning_total,
         )?;
 
         let mut updated = file;
-        updated.size = copied.raw_size;
-        updated.size_original = copied.raw_size;
-        updated.size_repo = copied.repo_size;
-        updated.checksum_sha1 = Some(copied.raw_checksum);
-        updated.checksum_repo_sha1 = copied.repo_checksum;
+        updated.size = raw_size;
+        updated.size_original = raw_size;
+        updated.size_repo = repo_size;
+        updated.checksum_sha1 = Some(raw_checksum);
+        updated.checksum_repo_sha1 = repo_checksum;
         updated.reference = None;
         updated.bundle_id = bundle_id;
         updated.bundle_offset = offset;
+        if let Some(map_size) = map_size {
+            updated.block_incr_map_size = map_size;
+        }
         updated.checksum_page_error = checksum_page_error_flag;
         updated.checksum_page_error_list = checksum_page_error_list;
 
         manifest.file_update(&updated);
-        offset += copied.repo_size;
+        offset += repo_size;
     }
 
     write.close()?;
@@ -3361,7 +3352,59 @@ fn read_repo_range(
     }
 }
 
-/// Inputs for [`copy_file_block_incr`].
+/// Read the prior block map a changed block-incremental file compares against, `file.c.inc:60-146`.
+///
+/// The map lives at the end of the file's stored bytes in the backup it references — which is not
+/// necessarily the immediately prior backup: an unchanged file keeps the reference of the backup
+/// that first stored it (`manifest.c:538`), and the manifest resolved it into `file.reference`.
+/// The stored file is the file's own `.pgbi` file, or the bundle that held it, so the read uses the
+/// same reference/bundle id/offset the manifest recorded. `None` when the file has no reference or
+/// the referenced copy carries no map.
+///
+/// # Errors
+/// `file-read` when the referenced file is missing or shorter than the map, and any crypto error.
+fn read_prior_block_map(
+    context: &FileCopyCtx<'_>,
+    file: &crate_info::manifest::ManifestFile,
+) -> Result<Option<Vec<u8>>> {
+    let Some(prior_label) = file.reference.as_ref() else {
+        return Ok(None);
+    };
+
+    if file.block_incr_map_size == 0 {
+        return Ok(None);
+    }
+
+    // The map is the last `blockIncrMapSize` bytes of the file's stored bytes. For a bundled file
+    // those bytes start at the file's bundle offset; for a standalone file the bundle offset is 0.
+    let offset = file.bundle_offset + file.size_repo - file.block_incr_map_size;
+    let prior_relative = if file.bundle_id != 0 {
+        format!(
+            "{}/{}/{}/{}",
+            context.backup_dir,
+            prior_label.log_text(),
+            MANIFEST_PATH_BUNDLE,
+            file.bundle_id
+        )
+    } else {
+        format!(
+            "{}/{}/{}{}",
+            context.backup_dir,
+            prior_label.log_text(),
+            file.name.log_text(),
+            BACKUP_BLOCK_INCR_EXT
+        )
+    };
+
+    Ok(Some(read_repo_range(
+        context.storage,
+        &prior_relative,
+        offset,
+        file.block_incr_map_size,
+        context.cipher,
+    )?))
+}
+/// Inputs for [`copy_file_block_incr`] / [`write_block_incr_stream`].
 struct BlockIncrCopy<'a> {
     storage: &'a PosixStorage,
     source: &'a str,
@@ -3373,6 +3416,10 @@ struct BlockIncrCopy<'a> {
     checksum_size: usize,
     super_size: u64,
     reference: u32,
+    /// Bundle id the super blocks are stored in (0 when the file has its own `.pgbi` file).
+    bundle_id: u64,
+    /// Offset of this file's block-incremental data inside the bundle (0 when standalone).
+    bundle_offset: u64,
     prior_map: Option<Vec<u8>>,
     buffer_size: usize,
     /// Page checksum filter, applied to the raw source bytes alongside the block-incremental
@@ -3396,17 +3443,35 @@ struct BlockIncrCopied {
     page_checksum_result: Option<Vec<u8>>,
 }
 
-/// Copy one source file into the repository through the block-incremental filter.
+/// Copy one source file to its own `.pgbi` file through the block-incremental filter.
 ///
 /// The super blocks are compressed and encrypted by the filter; the map is encrypted but never
 /// compressed. The stored bytes are hashed for `repo-checksum`, the raw bytes for `checksum`.
 fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
+    let opts = write_options_default();
+    let mut write = context.storage.new_write(context.repo_relative, &opts);
+    write.set_compression(None);
+    write.open()?;
+    let result = write_block_incr_stream(&mut write, context)?;
+    write.close()?;
+    Ok(result)
+}
+
+/// Stream one source file through the block-incremental filter into an already-open writer.
+///
+/// The writer is the file's own `.pgbi` file or the bundle that holds it. `bundle_id` and
+/// `bundle_offset` locate the file's stored bytes (both 0 for a standalone file) and are recorded
+/// in every block map item `file.c.inc:390-410` writes.
+fn write_block_incr_stream(
+    write: &mut StorageWrite,
+    context: BlockIncrCopy<'_>,
+) -> Result<BlockIncrCopied> {
     use std::io::Read as _;
 
     let BlockIncrCopy {
-        storage,
+        storage: _,
         source,
-        repo_relative,
+        repo_relative: _,
         compress,
         compress_level,
         cipher,
@@ -3414,6 +3479,8 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
         checksum_size,
         super_size,
         reference,
+        bundle_id,
+        bundle_offset,
         prior_map,
         buffer_size,
         mut page_checksum,
@@ -3427,13 +3494,8 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
         )
     })?;
 
-    let opts = write_options_default();
-    let mut write = storage.new_write(repo_relative, &opts);
-    write.set_compression(None);
-    write.open()?;
-
     // Block incremental compresses each super block with the raw codec (no wrapper) and encrypts
-    // with no header, so the super block is a bare stream inside the `.pgbi` file.
+    // with no header, so the super block is a bare stream inside the stored file.
     let compress_filter = if compress == CompressType::None {
         None
     } else {
@@ -3452,8 +3514,8 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
         block_size,
         checksum_size,
         reference,
-        bundle_id: 0,
-        bundle_offset: 0,
+        bundle_id,
+        bundle_offset,
         block_map_prior: prior_buffer.as_ref(),
         compress: compress_filter.as_deref(),
         encrypt_param: encrypt_param.as_deref(),
@@ -3509,8 +3571,6 @@ fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
             break;
         }
     }
-
-    write.close()?;
 
     let result = filter.result().expect("block incremental result");
     let mut reader = PackRead::new(&result);
@@ -4174,6 +4234,8 @@ mod tests {
             compress_level: 0,
             buffer_size: 8192,
             cipher: &cipher,
+            bundle_raw: false,
+            reference: 0,
             block_incr: false,
             block_incr_size_super: 0,
             page_size: PgPageSize::Size8KiB,
@@ -4252,6 +4314,7 @@ mod tests {
                 compress_level: 0,
                 buffer_size: 8192,
                 cipher: &cipher,
+                raw: false,
                 page_checksum: None,
                 limit: Some(2),
             },
