@@ -442,7 +442,7 @@ HINT: is this the correct stanza?",
         )?)
     };
     if let Some(prior) = prior.as_ref() {
-        apply_prior_options(prior, &mut compress, &mut compress_level);
+        apply_prior_options(prior, backup_type, &mut compress, &mut compress_level)?;
     }
 
     let storage = crate_storage::helper::storage_repo_idx(repo_idx, true)?;
@@ -1038,6 +1038,17 @@ fn compress_type_from_seq(seq: u64) -> CompressType {
     }
 }
 
+/// The `compress-type` display string for a codec (`compressTypeStr()`).
+///
+/// For a real codec this is the extension without the period; for `none` upstream's `type` is the
+/// literal `none` while its extension is empty, so it is spelled out here.
+fn compress_name(compress: CompressType) -> &'static str {
+    match compress {
+        CompressType::None => "none",
+        other => other.extension().trim_start_matches('.'),
+    }
+}
+
 /// Reject a `compress-level` outside the selected type's range with upstream's error, instead of
 /// letting an assertion fire deeper in the filter stack.
 fn validate_compress_level(compress: CompressType, level: i32) -> Result<()> {
@@ -1046,18 +1057,12 @@ fn validate_compress_level(compress: CompressType, level: i32) -> Result<()> {
     }
 
     let (min, max) = compress.level_range();
-    let compress_name = match compress {
-        CompressType::None => "none",
-        CompressType::Gz => "gz",
-        CompressType::Bz2 => "bz2",
-        CompressType::Lz4 => "lz4",
-        CompressType::Zst => "zst",
-    };
+    let name = compress_name(compress);
     Err(Error::throw(
         error_type("option-invalid-value"),
         format!(
             "'{level}' is out of range for 'compress-level' option when 'compress-type' option = \
-             '{compress_name}'\nHINT: allowed range is {min} to {max} inclusive"
+             '{name}'\nHINT: allowed range is {min} to {max} inclusive"
         ),
     ))
 }
@@ -1182,10 +1187,49 @@ fn select_prior_backup(
     Ok(manifest)
 }
 
+/// The warning a diff/incr emits when it requests a `compress-type` different from its prior
+/// (`incr.c.inc:63-69`): the requested type and the prior label are named before the reset.
+fn prior_compress_warning(
+    backup_type: BackupType,
+    requested: CompressType,
+    prior_label: &str,
+) -> String {
+    format!(
+        "{} backup cannot alter compress-type option to '{}', reset to value in {}",
+        backup_type_name(backup_type),
+        compress_name(requested),
+        prior_label
+    )
+}
+
 /// Options that cannot change inside a backup set are reset to the prior manifest's values.
-fn apply_prior_options(prior: &Manifest, compress: &mut CompressType, compress_level: &mut i32) {
+///
+/// `incr.c.inc:61-72`: a diff/incr that requests a different `compress-type` than its prior
+/// logs a warning naming the requested type and the prior label, then resets both the type and
+/// the level to the prior manifest's recorded values (a backup set never mixes codecs).
+fn apply_prior_options(
+    prior: &Manifest,
+    backup_type: BackupType,
+    compress: &mut CompressType,
+    compress_level: &mut i32,
+) -> Result<()> {
     let prior_compress = prior.data.backup_option_compress_type;
     if compress_to_manifest(*compress) != prior_compress {
+        // `LOG_WARN_FMT("%s backup cannot alter compress-type option to '%s', reset to value in
+        // %s", cfgOptionDisplay(cfgOptType), cfgOptionDisplay(cfgOptCompressType),
+        // backupLabelPrior)` (`incr.c.inc:63-69`). The type and value named are the ones the run
+        // requested, before the reset below.
+        let prior_label = prior
+            .data
+            .backup_label
+            .as_ref()
+            .map_or_else(String::new, crate_types::String::log_text);
+        crate_log::log_warn(
+            "command/backup/incr",
+            "backupBuildIncrPrior",
+            &prior_compress_warning(backup_type, *compress, &prior_label),
+        )?;
+
         let seq = compress_to_seq(compress_from_manifest(prior_compress));
         cfg_option_set(
             ConfigOption::CompressType,
@@ -1204,6 +1248,8 @@ fn apply_prior_options(prior: &Manifest, compress: &mut CompressType, compress_l
             *compress_level = level;
         }
     }
+
+    Ok(())
 }
 
 fn compress_from_manifest(compress: crate_info::manifest::CompressType) -> CompressType {
@@ -4115,6 +4161,59 @@ mod tests {
         for level in [-5, 1, 12] {
             assert!(validate_compress_level(CompressType::Lz4, level).is_ok());
         }
+    }
+
+    /// Every codec's range edges are accepted and one value just outside each edge is rejected
+    /// with upstream's `option-invalid-value` error naming the type and the inclusive range
+    /// (`build/config.yaml` `allow-range`, `src/config/parse.c`).
+    #[test]
+    fn compress_level_range_is_enforced_per_codec() {
+        // (codec, min, max, name) as declared by `allow-range` in `build/config.yaml`.
+        for (codec, min, max, name) in [
+            (CompressType::Bz2, 1, 9, "bz2"),
+            (CompressType::Gz, -1, 9, "gz"),
+            (CompressType::Lz4, -5, 12, "lz4"),
+            (CompressType::Zst, -7, 22, "zst"),
+        ] {
+            for level in [min, max] {
+                assert!(
+                    validate_compress_level(codec, level).is_ok(),
+                    "{name} edge {level} must be accepted"
+                );
+            }
+
+            for level in [min - 1, max + 1] {
+                let error = validate_compress_level(codec, level)
+                    .expect_err("a level outside the range must be rejected");
+                assert_eq!(error.code(), 32, "{name} is option-invalid-value");
+                assert!(
+                    error.message().contains(&format!(
+                        "'{level}' is out of range for 'compress-level' option when \
+                         'compress-type' option = '{name}'\nHINT: allowed range is {min} to {max} \
+                         inclusive"
+                    )),
+                    "unexpected {name} message: {}",
+                    error.message()
+                );
+            }
+        }
+    }
+
+    /// The warning a diff/incr emits when it requests a different `compress-type` than its prior
+    /// (`incr.c.inc:63-69`): the backup type, the requested codec and the prior label, in that
+    /// order and with upstream's exact wording.
+    #[test]
+    fn prior_compress_warning_matches_upstream_message() {
+        assert_eq!(
+            prior_compress_warning(BackupType::Diff, CompressType::Lz4, "20261226-033019F",),
+            "diff backup cannot alter compress-type option to 'lz4', reset to value in \
+             20261226-033019F"
+        );
+        assert_eq!(
+            prior_compress_warning(BackupType::Incr, CompressType::None, "20261226-033019F"),
+            "incr backup cannot alter compress-type option to 'none', reset to value in \
+             20261226-033019F"
+        );
     }
 
     /// `segmentNumber()` (`file.c.inc:4-13`): a trailing `.<digits>` extension is the segment,

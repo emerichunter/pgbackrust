@@ -162,10 +162,54 @@ fn round_trip_every_type_at_default_level() {
     }
 }
 
+/// A codec that silently stored raw bytes would still round-trip. Assert the stored form really is
+/// smaller for compressible input, and that `none` is the identity, so the writer cannot pass by
+/// pretending to compress.
+#[test]
+fn compression_is_smaller_than_none_and_none_is_identity() {
+    let data = payload(50_000);
+
+    let mut none = CompressType::None
+        .compress_filter(0, false)
+        .expect("none filter");
+    let stored_none = run(&mut *none, &data);
+    assert_eq!(
+        stored_none, data,
+        "compress-type=none stores the source bytes"
+    );
+    assert_eq!(
+        round_trip(CompressType::None, 0, false, &data),
+        data,
+        "none round-trips"
+    );
+
+    for compress_type in [
+        CompressType::Gz,
+        CompressType::Bz2,
+        CompressType::Lz4,
+        CompressType::Zst,
+    ] {
+        let mut compressor = compress_type
+            .compress_filter(compress_type.level_default(), false)
+            .expect("compressor");
+        let stored = run(&mut *compressor, &data);
+        assert!(
+            stored.len() < data.len(),
+            "{compress_type:?} must compress a repetitive payload ({} >= {})",
+            stored.len(),
+            data.len()
+        );
+        assert_eq!(
+            round_trip(compress_type, compress_type.level_default(), false, &data),
+            data,
+            "{compress_type:?} round-trips"
+        );
+    }
+}
+
 #[test]
 fn round_trip_at_level_extremes() {
     let data = payload(20_000);
-
     for (compress_type, levels) in [
         (CompressType::Gz, vec![-1, 1, 9]),
         (CompressType::Bz2, vec![1, 9]),
