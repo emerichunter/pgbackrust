@@ -2470,10 +2470,20 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
     let manifest_save_size = (size_total / 100).max(manifest_save_threshold);
     let mut manifest_save_last = 0u64;
 
-    for queue in queues.iter_mut() {
+    // Draw the queues the way `backupJobCallback` draws them for one worker (`process.c.inc:633-771`):
+    // start at `clientIdx % queueTotal` and walk the ring with `backupJobQueueNext`. With a single
+    // worker that is queue 0, 1, ..., n-1 — the same order the sequential loop produced before, which
+    // is what keeps the repository bytes unchanged. Multi-worker execution lands in the next round
+    // (see docs/PARALLELISM.md); these two helpers are the split it will call per client.
+    let queue_total = queues.len();
+    let mut queue_idx = backup_job_queue_start(0, queue_total);
+    let queue_end = queue_idx;
+    loop {
+        let queue = std::mem::take(&mut queues[queue_idx]);
+
         // The queue comparator orders the files and groups the bundled ones into bundles
         // (`backupProcessQueueComparator` + `backupJobCallback`, process.c.inc:378-575).
-        for group in plan_queue(queue, bundle_size) {
+        for group in plan_queue(&queue, bundle_size) {
             if group[0].bundled {
                 copy_bundle(
                     manifest,
@@ -2500,6 +2510,11 @@ fn copy_manifest_files(manifest: &mut Manifest, context: CopyManifestFiles<'_>) 
                 save_manifest_copy(storage, manifest, backup_path, manifest_cipher)?;
                 manifest_save_last = size_progress;
             }
+        }
+
+        queue_idx = backup_job_queue_next(0, queue_idx, queue_total);
+        if queue_idx == queue_end {
+            break;
         }
     }
 
@@ -2626,6 +2641,39 @@ fn queue_prefixes(manifest: &Manifest) -> Vec<Vec<u8>> {
         }
     }
     prefixes
+}
+
+/// The queue a worker starts scanning at (`process.c.inc:651-653`): `clientIdx` modulo the queue
+/// count. When `--backup-standby` is in use the offset queue is reserved for the primary, so the
+/// start is `clientIdx % (queueTotal - queueOffset)` for every client but the primary; the standby
+/// queue offset is not modelled in this port yet (see `docs/PARALLELISM.md`).
+fn backup_job_queue_start(client_idx: u32, queue_total: usize) -> usize {
+    if queue_total == 0 {
+        0
+    } else {
+        client_idx as usize % queue_total
+    }
+}
+
+/// Step to the next queue while scanning (`backupJobQueueNext`, `process.c.inc:611-625`): even
+/// client ids scan forward, odd ids scan backward, and the scan wraps at either end. A worker stops
+/// when it returns to the queue it started on.
+fn backup_job_queue_next(client_idx: u32, queue_idx: usize, queue_total: usize) -> usize {
+    // Move (forward or back) to the next queue.
+    let next = if client_idx % 2 == 1 {
+        queue_idx as i64 - 1
+    } else {
+        queue_idx as i64 + 1
+    };
+
+    // Deal with wrapping on either end.
+    if next < 0 {
+        queue_total - 1
+    } else if next as usize == queue_total {
+        0
+    } else {
+        next as usize
+    }
 }
 
 /// `backupProcessQueueComparator()` (`process.c.inc:378-460`): unbundled files first (largest
@@ -4312,6 +4360,65 @@ mod tests {
             resume: false,
             delta: false,
         }
+    }
+
+    /// `backupJobQueueNext()` (`process.c.inc:611-625`): even client ids scan forward, odd ids scan
+    /// backward, and the scan wraps at either end. Vectors worked by hand against the C.
+    #[test]
+    fn backup_job_queue_next_matches_upstream() {
+        // Even client scans forward, wrapping forward at the top.
+        assert_eq!(backup_job_queue_next(0, 0, 3), 1);
+        assert_eq!(backup_job_queue_next(0, 1, 3), 2);
+        assert_eq!(backup_job_queue_next(0, 2, 3), 0);
+        assert_eq!(backup_job_queue_next(2, 2, 3), 0);
+
+        // Odd client scans backward, wrapping backward at the bottom.
+        assert_eq!(backup_job_queue_next(1, 0, 3), 2);
+        assert_eq!(backup_job_queue_next(1, 1, 3), 0);
+        assert_eq!(backup_job_queue_next(1, 2, 3), 1);
+
+        // A single queue is its own predecessor and successor.
+        assert_eq!(backup_job_queue_next(0, 0, 1), 0);
+        assert_eq!(backup_job_queue_next(1, 0, 1), 0);
+    }
+
+    /// `backupJobQueueStart` and the ring: client 0 starts at queue 0 and walks every queue exactly
+    /// once in ascending order, which is the order the sequential executor already produced.
+    #[test]
+    fn backup_job_queue_ring_visits_every_queue_once() {
+        for total in 1..=4usize {
+            for client in 0..(total as u32) {
+                let start = backup_job_queue_start(client, total);
+                assert!(start < total);
+
+                let mut visited = Vec::new();
+                let mut idx = start;
+                loop {
+                    visited.push(idx);
+                    idx = backup_job_queue_next(client, idx, total);
+                    if idx == start {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    visited.len(),
+                    total,
+                    "client {client} must visit every queue"
+                );
+            }
+        }
+
+        // Client 0 specifically scans 0, 1, 2.
+        let mut order = Vec::new();
+        let mut idx = backup_job_queue_start(0, 3);
+        loop {
+            order.push(idx);
+            idx = backup_job_queue_next(0, idx, 3);
+            if idx == backup_job_queue_start(0, 3) {
+                break;
+            }
+        }
+        assert_eq!(order, vec![0, 1, 2]);
     }
 
     /// The bundle assignment of `backupTest.c`'s "online 11 full backup with tablespaces, bundles,
