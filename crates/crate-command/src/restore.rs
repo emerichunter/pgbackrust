@@ -67,22 +67,25 @@
     clippy::unnecessary_unwrap
 )]
 
+use std::cmp::Ordering;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate_common::lock::LockWriteParam;
 use crate_config::config::{
     ConfigSource, cfg_option_bool, cfg_option_display, cfg_option_group_idx_default,
     cfg_option_group_idx_total, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_str_null,
     cfg_option_idx_test, cfg_option_source, cfg_option_str, cfg_option_str_id, cfg_option_str_null,
-    cfg_option_test,
+    cfg_option_test, cfg_option_uint, cfg_option_uint64,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
-use crate_error::{Error, Result, error_instance_of, error_type};
+use crate_error::{Error, Result, error_instance_of, error_type, throw_code};
 use crate_info::info_backup::{
     InfoBackup, info_backup_cipher_spec_manifest, info_backup_load_file,
     info_cipher_spec_from_sections,
@@ -94,17 +97,34 @@ use crate_info::manifest::{
 use crate_io::buffer_read::BufferRead;
 use crate_io::compress::CompressType;
 use crate_log::{log_detail, log_info, log_warn};
-use crate_pack::{IdParam, PackRead, ReadParam, WriteParam};
+use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::control::pg_control_checkpoint_invalidate;
 use crate_postgres::db::{pg_db_is_system, pg_db_is_system_id};
 use crate_postgres::version::pg_tablespace_id;
-use crate_protocol::{ProtocolServerResult, protocol_server_result_data};
+use crate_protocol::helper::{
+    protocol_free, protocol_keep_alive, protocol_local_get, protocol_local_worker_set,
+};
+use crate_protocol::parallel::{
+    ProtocolParallelJobProvider, protocol_parallel_client_add, protocol_parallel_done,
+    protocol_parallel_new, protocol_parallel_process, protocol_parallel_result,
+};
+use crate_protocol::parallel_job::ProtocolParallelJob;
+use crate_protocol::protocol::ProtocolStorageType;
+use crate_protocol::server::{
+    ProtocolServerHandler, ProtocolServerResult, protocol_server_process,
+    protocol_server_result_data,
+};
+use crate_protocol::{ProtocolSocketSession, protocol_server};
+use crate_storage::posix::PosixStorage;
+use crate_storage::read_multi::storage_new_read_multi_with;
+use crate_storage::storage::{MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, Storage};
 use crate_system::reg_exp::{reg_exp_match, reg_exp_new};
 use crate_types::Buffer;
 use crate_types::String as PgString;
-use crate_types::convert::cvt_z_to_uint;
+use crate_types::convert::{cvt_pct_to_uint, cvt_z_to_uint};
 use crate_types::list::SortOrder;
 use crate_types::string_list::StringList;
+use crate_types::variant::{var_new_str_z, var_new_uint64};
 
 use crate::block_checksum::block_checksum_new;
 use crate::block_delta::{block_delta_new, block_delta_next};
@@ -1001,6 +1021,7 @@ HINT: specify --set or --type=time/lsn to restore from a prior version of pgBack
         select: &RestoreSelect::from_config(),
         force: cfg_option_bool(ConfigOption::Force),
         sync_file_system: restore_sync_method_is_syncfs(),
+        process_max: cfg_option_uint(ConfigOption::ProcessMax),
     })?;
 
     // Write recovery configuration (postgresql.auto.conf / recovery.signal / standby.signal)
@@ -1112,6 +1133,10 @@ pub struct RestoreOptions<'a> {
     pub force: bool,
     /// `--restore-sync-method=syncfs`: run the filesystem barrier instead of per-file syncs.
     pub sync_file_system: bool,
+    /// `--process-max`: the number of parallel restore workers. `1` keeps the synchronous
+    /// file order and log surface the earlier rounds shipped; `> 1` runs the client half of the
+    /// parallel restore protocol (`restoreJobCallback`/`restoreJobResult`, `restore/process.c.inc`).
+    pub process_max: u32,
 }
 
 /// Restore one explicit backup set with explicit delta and tablespace/link mappings.
@@ -1142,6 +1167,7 @@ pub fn restore_from_repo_with_delta_and_map(
         select: &RestoreSelect::none(),
         force: false,
         sync_file_system: false,
+        process_max: 1,
     })
 }
 
@@ -1166,6 +1192,7 @@ pub fn restore_from_repo_with_options(options: &RestoreOptions<'_>) -> Result<()
         select,
         force,
         sync_file_system,
+        process_max,
     } = *options;
 
     // Path validation can disable delta/force when `pg_path` does not look like a data directory.
@@ -1239,36 +1266,71 @@ HINT: this indicates some sort of corruption (at the very least paths have been 
     // Restore pg_control last, as upstream does, so an interrupted restore cannot start the
     // cluster. Its checkpoint is invalidated for online backups before it is published.
     let mut pg_control: Option<&ManifestFile> = None;
-
     for idx in 0..manifest.file_total() {
         let file = manifest.file(idx as u32);
         if file.name.log_text() == PG_CONTROL {
             pg_control = Some(file);
-            continue;
+            break;
         }
-        // Upstream recreates tablespace links from the manifest; the PostgreSQL tablespace_map
-        // would rewrite them and is therefore never restored.
-        if file.name.log_text() == TABLESPACE_MAP {
-            continue;
-        }
-        let outcome = restore_file(
-            &RestoreFileContext {
-                repo_path,
-                stanza,
-                current_label: backup_label,
-                pg_path,
-                compress,
-                cipher: &data_cipher,
-                manifest,
-                select: &selective,
-                force,
-                invalidate_pg_control: false,
-            },
-            file,
-            delta,
+    }
+
+    if process_max > 1 {
+        // The parallel path: build the queues and hand jobs to `--process-max` local workers
+        // (`restoreJobCallback`/`restoreJobResult`). pg_control and tablespace_map stay out of the
+        // queues, exactly as in the synchronous loop, so both paths leave the same files to the
+        // same per-file core.
+        let reference_list = manifest.reference_list();
+        let data = RestoreJobData {
+            repo_path: repo_path.to_string(),
+            stanza: stanza.to_string(),
+            backup_label: backup_label.to_string(),
+            pg_path: pg_path.to_string(),
+            compress,
+            cipher: data_cipher.clone(),
+            reference_list: (0..reference_list.size())
+                .map(|idx| reference_list.get(idx).log_text())
+                .collect(),
+            bundle_raw: manifest.data.bundle_raw,
+            delta: delta.delta,
+            delta_force: delta.delta_force,
+            copy_time_begin: manifest.data.backup_timestamp_copy_start,
+            repo_idx: cfg_option_group_idx_default(ConfigOptionGroup::Repo) as u32,
+            zero_exp: selective.clone(),
+        };
+        size_restored = run_restore_workers(
+            manifest,
+            data,
+            size_total,
+            process_max,
+            cfg_option_uint64(ConfigOption::ProtocolTimeout),
         )?;
-        log_restore_file(file, pg_path, &outcome, size_restored, size_total);
-        size_restored += file.size;
+    } else {
+        for idx in 0..manifest.file_total() {
+            let file = manifest.file(idx as u32);
+            // Upstream recreates tablespace links from the manifest; the PostgreSQL tablespace_map
+            // would rewrite them and is therefore never restored. pg_control is restored last.
+            if file.name.log_text() == PG_CONTROL || file.name.log_text() == TABLESPACE_MAP {
+                continue;
+            }
+            let outcome = restore_file(
+                &RestoreFileContext {
+                    repo_path,
+                    stanza,
+                    current_label: backup_label,
+                    pg_path,
+                    compress,
+                    cipher: &data_cipher,
+                    manifest,
+                    select: &selective,
+                    force,
+                    invalidate_pg_control: false,
+                },
+                file,
+                delta,
+            )?;
+            log_restore_file(file, pg_path, &outcome, size_restored, size_total);
+            size_restored += file.size;
+        }
     }
 
     // Restore pg_control last, with checkpoint invalidation for online backups.
@@ -2364,6 +2426,691 @@ fn log_restore_file(
     }
 
     let _ = log_detail("command/restore", "restoreJobResult", &log);
+}
+
+// ── Parallel restore workers (`src/command/restore/process.c.inc`, `src/command/restore/protocol.c`) ─
+//
+// The restore file phase can run on `--process-max` local workers. The parent builds one queue per
+// restore target (`restoreProcessQueue`), hands each worker one job — one unbundled file or one
+// whole bundle — at a time (`restoreJobCallback`), the worker restores with its own repository
+// handles (`restoreFileProtocol`) and returns one result record per file, and the parent applies
+// every result on one thread (`restoreJobResult`): the per-file log with the worker's process id,
+// the byte progress and the periodic lock-file update. The worker is the port's thread-based local
+// worker over a `UnixStream::pair()` (`protocol_local_get`, the `local` role) — the same executor
+// the backup copy, archive-push-async and verify already use (AGENTS.md section 3); upstream forks a
+// process, the port runs a thread.
+//
+// `--process-max=1` keeps the synchronous loop above: its file order and log surface are the ones
+// the earlier rounds shipped and the differential pins. The parallel path is only entered for
+// `> 1`, and it produces byte-identical trees because it runs the same `restoreFile` core the
+// sequential path does.
+
+/// Order two files in a restore target's processing queue (`restoreProcessQueueComparator`,
+/// `restore/process.c.inc:8-69`).
+fn restore_queue_compare(a: &ManifestFile, b: &ManifestFile) -> Ordering {
+    // Zero-length files sort to the end.
+    if a.size == 0 {
+        if b.size != 0 {
+            return Ordering::Greater;
+        }
+    } else if b.size == 0 {
+        return Ordering::Less;
+    }
+
+    // Bundle id is the primary key.
+    if a.bundle_id < b.bundle_id {
+        return Ordering::Less;
+    }
+    if a.bundle_id > b.bundle_id {
+        return Ordering::Greater;
+    }
+
+    // Unbundled files: larger first, then name descending for a deterministic ordering (names are
+    // unique within a target).
+    if a.bundle_id == 0 {
+        if a.size < b.size {
+            return Ordering::Greater;
+        }
+        if a.size > b.size {
+            return Ordering::Less;
+        }
+        return b.name.log_text().cmp(&a.name.log_text());
+    }
+
+    // Bundled files: reference ascending, then bundle offset ascending.
+    match (&a.reference, &b.reference) {
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (Some(ra), Some(rb)) => {
+            let cmp = ra.log_text().cmp(&rb.log_text());
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        (None, None) => {}
+    }
+
+    a.bundle_offset.cmp(&b.bundle_offset)
+}
+
+/// Build the per-target processing queues (`restoreProcessQueue`, `restore/process.c.inc:72-146`).
+///
+/// There is always at least the `pg_data` queue; every filesystem target (one with a
+/// `tablespaceId`) adds its own. Each file is placed in the queue whose name prefixes it, then every
+/// queue is sorted with [`restore_queue_compare`]. `skip` removes the files the restore command
+/// handles outside the queue (`global/pg_control`, restored last, and `tablespace_map`, never
+/// restored), so both the sequential and the parallel path leave the same files to the same
+/// per-file core.
+///
+/// # Errors
+/// `format` when a file belongs to no target, which upstream raises as `backup target not found`.
+fn restore_process_queue(
+    manifest: &Manifest,
+    skip: &dyn Fn(&ManifestFile) -> bool,
+) -> Result<Vec<Vec<ManifestFile>>> {
+    // The target prefixes: `pg_data/` then one `pg_tblspc/<oid>/` per filesystem target.
+    let mut target_prefixes = vec![format!("{}/", PgString::from_bytes(PG_DATA).log_text())];
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.tablespace_id != 0 {
+            target_prefixes.push(format!("{}/", target.name.log_text()));
+        }
+    }
+
+    let mut queues: Vec<Vec<ManifestFile>> = target_prefixes.iter().map(|_| Vec::new()).collect();
+
+    for idx in 0..manifest.file_total() {
+        let file = manifest.file(idx as u32);
+        if skip(file) {
+            continue;
+        }
+        let name = file.name.log_text();
+        let target_idx = target_prefixes
+            .iter()
+            .position(|prefix| name.starts_with(prefix.as_str()))
+            .ok_or_else(|| Error::throw(error_type("format"), "backup target not found"))?;
+        queues[target_idx].push(file.clone());
+    }
+
+    for queue in &mut queues {
+        queue.sort_by(restore_queue_compare);
+    }
+
+    Ok(queues)
+}
+
+/// The next queue a client scans (`restoreJobQueueNext`, `restore/process.c.inc:362-380`): alternate
+/// the direction by client parity and wrap at either end.
+fn restore_job_queue_next(client_idx: u32, queue_idx: usize, queue_total: usize) -> usize {
+    let mut next = queue_idx as isize;
+    next += if client_idx % 2 == 1 { -1 } else { 1 };
+
+    if next < 0 {
+        queue_total - 1
+    } else if next as usize == queue_total {
+        0
+    } else {
+        next as usize
+    }
+}
+
+/// The job-invariant inputs the client pack carries and the parent log needs (`RestoreJobData`,
+/// `restore/process.c.inc:340-357`). Only the per-job file group crosses the protocol pack; these
+/// live in the provider, which is the closest thing the port has to upstream's worker process
+/// re-reading its config.
+#[derive(Clone)]
+struct RestoreJobData {
+    repo_path: String,
+    stanza: String,
+    backup_label: String,
+    pg_path: String,
+    compress: CompressType,
+    cipher: CipherSpec,
+    reference_list: Vec<String>,
+    bundle_raw: bool,
+    delta: bool,
+    delta_force: bool,
+    copy_time_begin: i64,
+    repo_idx: u32,
+    zero_exp: SelectiveExpression,
+}
+
+/// The parallel job provider over the planned queues (`restoreJobCallback`, `restore/process.c.inc`).
+///
+/// Each client starts at `client_idx % queueTotal` and walks the ring with
+/// [`restore_job_queue_next`], taking one job (one unbundled file or one whole bundle — consecutive
+/// entries with the same bundle id and reference) at a time and returning `None` once every queue is
+/// drained.
+struct RestoreJobProvider {
+    queues: Vec<Vec<ManifestFile>>,
+    data: RestoreJobData,
+}
+
+impl ProtocolParallelJobProvider for RestoreJobProvider {
+    fn job(&mut self, client_idx: u32) -> Option<ProtocolParallelJob> {
+        let queue_total = self.queues.len();
+        if queue_total == 0 {
+            return None;
+        }
+
+        let start = client_idx as usize % queue_total;
+        let mut queue_idx = start;
+
+        loop {
+            let mut group: Vec<ManifestFile> = Vec::new();
+            {
+                let queue = &mut self.queues[queue_idx];
+                while let Some(file) = queue.first() {
+                    if let Some(first) = group.first() {
+                        // A new bundle id or reference closes the current group (`process.c.inc:664`).
+                        if first.bundle_id != file.bundle_id || first.reference != file.reference {
+                            break;
+                        }
+                    }
+                    let bundled = file.bundle_id != 0;
+                    group.push(queue.remove(0));
+                    // An unbundled file is always its own job (`process.c.inc:517`).
+                    if !bundled {
+                        break;
+                    }
+                }
+            }
+
+            if !group.is_empty() {
+                return Some(restore_job_pack(&self.data, &group));
+            }
+
+            queue_idx = restore_job_queue_next(client_idx, queue_idx, queue_total);
+            if queue_idx == start {
+                return None;
+            }
+        }
+    }
+}
+
+/// The repository path a job reads from (`backupFileRepoPath`, `command/backup/common.c:23-40`): the
+/// bundle file for a bundled job, the `.pgbi` for an unbundled block-incremental file, else the
+/// compress extension. The stanza is part of the path because upstream resolves `backup/<label>/...`
+/// through `storageRepoPathExpression`, which prepends `backup/<stanza>`.
+fn restore_repo_file_path(
+    repo_path: &str,
+    stanza: &str,
+    label: &str,
+    file: &ManifestFile,
+    compress: CompressType,
+) -> String {
+    if file.bundle_id != 0 {
+        format!(
+            "{repo_path}/backup/{stanza}/{label}/{BUNDLE_DIR}/{}",
+            file.bundle_id
+        )
+    } else {
+        let ext = if file.block_incr_map_size != 0 {
+            BLOCK_INCR_EXT
+        } else {
+            compress.extension()
+        };
+        format!(
+            "{repo_path}/backup/{stanza}/{label}/{}{ext}",
+            file.name.log_text()
+        )
+    }
+}
+
+/// The absolute PostgreSQL path a job restores a file to (`restoreFilePgPath`,
+/// `restore/process.c.inc:161-180`). pg_control is not queued, so the temp-extension branch of
+/// upstream's helper is not reachable here.
+///
+/// # Errors
+/// `format` when the manifest file has no PostgreSQL path.
+fn restore_file_pg_path(pg_path: &str, file: &ManifestFile) -> Result<String> {
+    let relative = manifest_path_pg(&file.name).log_text();
+    if relative.is_empty() {
+        return Err(Error::throw(
+            error_type("format"),
+            "manifest file has no PostgreSQL path",
+        ));
+    }
+    Ok(format!("{pg_path}/{relative}"))
+}
+
+/// Build the protocol job for one file group (`restoreJobCallback`'s pack, `process.c.inc:400-536`).
+///
+/// The job key is the bundle id for a bundle and the file name for an unbundled file, exactly as
+/// upstream; the parent reads the bundle id back from the key when it applies the result. The pack
+/// is the exact request `restoreFileProtocol` unpacks.
+fn restore_job_pack(data: &RestoreJobData, group: &[ManifestFile]) -> ProtocolParallelJob {
+    let first = &group[0];
+    let bundle_id = first.bundle_id;
+    let label = first.reference.as_ref().map_or_else(
+        || data.backup_label.clone(),
+        |reference| reference.log_text(),
+    );
+    let repo_file =
+        restore_repo_file_path(&data.repo_path, &data.stanza, &label, first, data.compress);
+
+    let mut pack = PackWrite::new(0);
+    pack.write_str(Some(repo_file.as_bytes()), WriteParam::Default)
+        .expect("restore-file repo file");
+    pack.write_u32(data.repo_idx, WriteParam::DefaultWrite)
+        .expect("restore-file repo idx");
+    pack.write_u32(data.compress.id() as u32, WriteParam::DefaultWrite)
+        .expect("restore-file compress type");
+    pack.write_time(data.copy_time_begin, WriteParam::DefaultWrite)
+        .expect("restore-file copy time");
+    pack.write_bool(data.delta, WriteParam::Default)
+        .expect("restore-file delta");
+    pack.write_bool(data.delta && data.delta_force, WriteParam::Default)
+        .expect("restore-file delta force");
+    pack.write_bool(bundle_id != 0 && data.bundle_raw, WriteParam::Default)
+        .expect("restore-file bundle raw");
+    data.cipher
+        .pack(&mut pack)
+        .expect("restore-file cipher spec");
+
+    let references: Vec<Vec<u8>> = data
+        .reference_list
+        .iter()
+        .map(|reference| reference.as_bytes().to_vec())
+        .collect();
+    pack.write_str_lst(Some(references.as_slice()), IdParam::Default)
+        .expect("restore-file reference list");
+
+    for file in group {
+        let destination =
+            restore_file_pg_path(&data.pg_path, file).expect("restore-file destination path");
+        pack.write_str(Some(destination.as_bytes()), WriteParam::Default)
+            .expect("restore-file name");
+
+        let checksum = file.checksum_sha1.as_deref().map(Buffer::from_bytes);
+        pack.write_bin(checksum.as_ref(), IdParam::Default)
+            .expect("restore-file checksum");
+        pack.write_u64(file.size, WriteParam::DefaultWrite)
+            .expect("restore-file size");
+        pack.write_time(file.timestamp, WriteParam::DefaultWrite)
+            .expect("restore-file time");
+        pack.write_mode(file.mode, WriteParam::DefaultWrite)
+            .expect("restore-file mode");
+        pack.write_bool(
+            data.zero_exp.zeroes(&file.name.log_text()),
+            WriteParam::Default,
+        )
+        .expect("restore-file zero");
+        // The port's worker reads a `noSyncFile` durability hint here (upstream's worker does not;
+        // the writers always sync, which costs time but never changes the bytes).
+        pack.write_bool(false, WriteParam::Default)
+            .expect("restore-file no sync");
+        pack.write_str(
+            file.user.as_ref().map(|user| user.bytes()),
+            WriteParam::Default,
+        )
+        .expect("restore-file user");
+        pack.write_str(
+            file.group.as_ref().map(|group| group.bytes()),
+            WriteParam::Default,
+        )
+        .expect("restore-file group");
+
+        // The offset/limit pair: a block-incremental file's map is at the end of its stored bytes;
+        // a whole bundled file spans its stored bytes; an unbundled file has none.
+        if file.block_incr_map_size != 0 {
+            pack.write_bool(true, WriteParam::Default)
+                .expect("restore-file has offset");
+            pack.write_u64(
+                file.bundle_offset + file.size_repo - file.block_incr_map_size,
+                WriteParam::DefaultWrite,
+            )
+            .expect("restore-file map offset");
+            pack.write_u64(file.block_incr_map_size, WriteParam::DefaultWrite)
+                .expect("restore-file map limit");
+        } else if file.bundle_id != 0 {
+            pack.write_bool(true, WriteParam::Default)
+                .expect("restore-file has offset");
+            pack.write_u64(file.bundle_offset, WriteParam::DefaultWrite)
+                .expect("restore-file bundle offset");
+            pack.write_u64(file.size_repo, WriteParam::DefaultWrite)
+                .expect("restore-file bundle limit");
+        } else {
+            pack.write_bool(false, WriteParam::Default)
+                .expect("restore-file no offset");
+        }
+
+        pack.write_u64(file.block_incr_map_size, WriteParam::DefaultWrite)
+            .expect("restore-file block incr map size");
+        if file.block_incr_map_size != 0 {
+            pack.write_u64(file.block_incr_size, WriteParam::DefaultWrite)
+                .expect("restore-file block incr size");
+            pack.write_u64(file.block_incr_checksum_size, WriteParam::DefaultWrite)
+                .expect("restore-file block incr checksum size");
+        }
+
+        pack.write_str(Some(file.name.bytes()), WriteParam::Default)
+            .expect("restore-file manifest file");
+    }
+
+    pack.write_end().expect("restore-file pack end");
+
+    let key = if bundle_id != 0 {
+        var_new_uint64(bundle_id)
+    } else {
+        var_new_str_z(first.name.bytes())
+    };
+
+    crate_protocol::protocol_parallel_job_new(&key, PROTOCOL_COMMAND_RESTORE_FILE, Some(pack))
+}
+
+/// Emit a detail line with a process id (`LOG_DETAIL_PID`), the identity of the worker that restored
+/// the file.
+fn log_restore_pid(process_id: u32, message: &str) -> Result<()> {
+    crate_log::handler::process().log(
+        crate_log::LogLevel::Detail,
+        process_id,
+        0,
+        "command/restore/process",
+        "restoreJobResult",
+        message,
+    )
+}
+
+/// One file's restore result as the parent logs it (`restoreJobResult`'s log block,
+/// `process.c.inc:207-296`).
+struct RestoreResultLog<'a> {
+    process_id: u32,
+    file: &'a ManifestFile,
+    pg_path: &'a str,
+    /// The `RestoreResult` discriminant.
+    result: u32,
+    zeroed: bool,
+    block_incr_delta_size: u64,
+    /// Bytes restored so far, including this file (upstream adds before logging).
+    size_restored: u64,
+    size_total: u64,
+    delta_force: bool,
+}
+
+/// Format and emit the `restore` detail line for one result (`restoreJobResult`, `process.c.inc`).
+///
+/// # Errors
+/// `format` when the manifest file has no PostgreSQL path, and `file-write` from the log handler.
+fn log_restore_result(log: RestoreResultLog<'_>) -> Result<()> {
+    let destination = restore_file_pg_path(log.pg_path, log.file)?;
+
+    let mut message = String::from("restore");
+    if log.zeroed {
+        message.push_str(" zeroed");
+    }
+    message.push_str(&format!(" file {destination}"));
+
+    if log.result == RestoreResult::Preserve as u32 {
+        message.push_str(" - ");
+        if log.delta_force {
+            message.push_str(&format!(
+                "exists and matches size {} and modification time {}",
+                log.file.size, log.file.timestamp
+            ));
+        } else if log.file.size == 0 {
+            message.push_str("exists and is zero size");
+        } else {
+            message.push_str("exists and matches backup");
+        }
+    }
+
+    message.push_str(" (");
+    if log.file.bundle_id != 0 {
+        message.push_str("bundle ");
+        if let Some(reference) = &log.file.reference {
+            message.push_str(&format!("{}/", reference.log_text()));
+        }
+        message.push_str(&format!(
+            "{}/{}, ",
+            log.file.bundle_id, log.file.bundle_offset
+        ));
+    }
+
+    if log.file.block_incr_map_size != 0 && log.result != RestoreResult::Preserve as u32 {
+        message.push_str("bi ");
+        if log.block_incr_delta_size != log.file.size {
+            message.push_str(&format!(
+                "{}/",
+                crate::archive::size_format(log.block_incr_delta_size)
+            ));
+        }
+    }
+
+    let mut buffer = [0u8; 32];
+    let used = crate_types::cvt_pct_to_z(log.size_restored, log.size_total.max(1), &mut buffer, 32);
+    let pct = String::from_utf8_lossy(&buffer[..used]);
+    message.push_str(&format!(
+        "{}, {pct})",
+        crate::archive::size_format(log.file.size)
+    ));
+
+    if log.file.size != 0
+        && !log.zeroed
+        && let Some(checksum) = log.file.checksum_sha1.as_ref()
+    {
+        message.push_str(&format!(" checksum {}", encode_hex(checksum)));
+    }
+
+    log_restore_pid(log.process_id, &message)
+}
+
+/// The parent's byte/progress state while results are applied (`restoreJobResult`'s locals).
+struct RestoreProgress {
+    size_restored: u64,
+    current_percent: u32,
+    checksum_error_total: u32,
+}
+
+/// Apply one completed job in the parent (`restoreJobResult`, `restore/process.c.inc:182-337`).
+///
+/// A successful job's result pack holds `(manifest file, result, block-incremental delta size)`
+/// triples: each is logged with the worker's process id, the byte progress advances, a page-checksum
+/// error is warned (or thrown), and the lock file is updated once the percentage moves more than
+/// ten points. An error result is re-thrown with the worker's code and message, which is how a
+/// worker failure fails the whole restore.
+///
+/// # Errors
+/// `checksum` when the backup recorded page checksum errors and `--checksum-page-error` is set; the
+/// worker's own error code/message for a failed job; pack errors.
+fn restore_job_result(
+    manifest: &Manifest,
+    data: &RestoreJobData,
+    process_id: u32,
+    result: &mut PackRead<'_>,
+    size_total: u64,
+    progress: &mut RestoreProgress,
+) -> Result<()> {
+    while !result.read_null(IdParam::Default)? {
+        let manifest_file = required_str(result.read_str(IdParam::Default)?);
+        let file = manifest
+            .file_find(&PgString::from_bytes(manifest_file.as_bytes()))
+            .cloned()
+            .ok_or_else(|| Error::throw(error_type("assert"), "manifest file not found"))?;
+        let zeroed = data.zero_exp.zeroes(&file.name.log_text());
+        let result_kind = result.read_u32(ReadParam::Default)?;
+        let block_incr_delta_size = result.read_u64(ReadParam::Default)?;
+
+        // A page checksum error recorded in the backup is warned about on restore, or is fatal when
+        // `--checksum-page-error` is set (`process.c.inc:227-241`).
+        if file.checksum_page
+            && file.checksum_page_error
+            && result_kind == RestoreResult::Copy as u32
+        {
+            let message = format!(
+                "invalid page checksum(s) found in file {}",
+                restore_file_pg_path(data.pg_path.as_str(), &file)?
+            );
+            if cfg_option_bool(ConfigOption::ChecksumPageError) {
+                return Err(Error::throw(error_type("checksum"), message));
+            }
+            let _ = log_warn("command/restore/process", "restoreJobResult", &message);
+            progress.checksum_error_total += 1;
+        }
+
+        progress.size_restored += file.size;
+        let percent = cvt_pct_to_uint(progress.size_restored, size_total.max(1));
+
+        log_restore_result(RestoreResultLog {
+            process_id,
+            file: &file,
+            pg_path: data.pg_path.as_str(),
+            result: result_kind,
+            zeroed,
+            block_incr_delta_size,
+            size_restored: progress.size_restored,
+            size_total,
+            delta_force: data.delta_force,
+        })?;
+
+        // Update the lock file when the change is significant enough (`process.c.inc:325-331`).
+        // `size_restored` is monotonic, but the port's `cvt_pct_to_uint` rounder can return a value
+        // one lower for a nearly-identical dividend, so the difference saturates rather than
+        // overflowing; the lock update itself only matters on the command path.
+        if percent.saturating_sub(progress.current_percent) > 10 {
+            progress.current_percent = percent;
+            if crate::lock::cmd_lock_held() {
+                crate::lock::cmd_lock_write(LockWriteParam {
+                    percent_complete: Some(u64::from(progress.current_percent)),
+                    size_complete: Some(progress.size_restored),
+                    size: Some(size_total),
+                })?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Decrements the active-worker counter when a worker thread ends, success or failure.
+struct RestoreWorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for RestoreWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run the restore file phase on the parallel executor (`cmdRestore`'s executor block,
+/// `restore.c:212-266`): register the local worker, add `process-max` clients, drive the jobs, apply
+/// each result in the parent, then reap every worker. The reap happens whether the run succeeds or
+/// fails, so a failed run leaves no orphaned worker thread (`protocolFree`).
+///
+/// The count of active workers is asserted to be zero before returning, so "no worker survives the
+/// run" is checked, not assumed, on both the success and the error path.
+fn run_restore_workers(
+    manifest: &Manifest,
+    data: RestoreJobData,
+    size_total: u64,
+    process_max: u32,
+    protocol_timeout: u64,
+) -> Result<u64> {
+    let queues = restore_process_queue(manifest, &|file| {
+        let name = file.name.log_text();
+        name == PG_CONTROL || name == TABLESPACE_MAP
+    })?;
+
+    // Nothing to restore: return without spawning a worker.
+    if queues.iter().all(Vec::is_empty) {
+        return Ok(0);
+    }
+
+    let workers_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // Register the worker the coordinator's local clients run (`protocolLocalExec`). Each connection
+    // serves `rs-f` (`commandLocalHandlerList`); the worker is the port's own protocol handler.
+    let register = Arc::clone(&workers_active);
+    protocol_local_worker_set(Arc::new(
+        move |read: Box<dyn crate_io::IoRead + Send>, write: Box<dyn crate_io::IoWrite + Send>| {
+            register.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _guard = RestoreWorkerGuard(Arc::clone(&register));
+
+            let mut server = protocol_server(None, ProtocolSocketSession::new(read, write))?;
+            let handlers = vec![ProtocolServerHandler {
+                command: PROTOCOL_COMMAND_RESTORE_FILE,
+                open: None,
+                process: Some(Box::new(restore_file_protocol)),
+                process_session: None,
+                close: None,
+            }];
+            protocol_server_process(&mut server, None, &handlers)
+        },
+    ));
+
+    let mut progress = RestoreProgress {
+        size_restored: 0,
+        current_percent: 0,
+        checksum_error_total: 0,
+    };
+
+    // Initialize the lock file at zero complete (`restore.c:222-224`).
+    if crate::lock::cmd_lock_held() {
+        crate::lock::cmd_lock_write(LockWriteParam {
+            percent_complete: Some(0),
+            size_complete: Some(0),
+            size: Some(size_total),
+        })?;
+    }
+
+    let run = (|| -> Result<()> {
+        let provider = RestoreJobProvider {
+            queues,
+            data: data.clone(),
+        };
+        let mut parallel = protocol_parallel_new(protocol_timeout / 2, Box::new(provider));
+
+        for process_idx in 1..=process_max {
+            let client = protocol_local_get(ProtocolStorageType::Repo, 0, process_idx)?;
+            protocol_parallel_client_add(&mut parallel, &client)?;
+        }
+
+        loop {
+            let completed = protocol_parallel_process(&mut parallel)?;
+
+            for _ in 0..completed {
+                protocol_keep_alive();
+
+                let job = protocol_parallel_result(&mut parallel)
+                    .expect("a completed job must be returned");
+                let process_id = job.process_id();
+
+                if job.error_code() != 0 {
+                    return Err(throw_code(
+                        job.error_code(),
+                        job.error_message().unwrap_or_default(),
+                    ));
+                }
+
+                let mut result = job.result().expect("a successful job has a result pack");
+                restore_job_result(
+                    manifest,
+                    &data,
+                    process_id,
+                    &mut result,
+                    size_total,
+                    &mut progress,
+                )?;
+            }
+
+            if protocol_parallel_done(&mut parallel) {
+                break;
+            }
+        }
+
+        Ok(())
+    })();
+
+    // Drop the clients (sending the exit request) and join every worker, success or failure.
+    protocol_free();
+
+    assert_eq!(
+        workers_active.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "every restore worker must have exited before the run returns"
+    );
+
+    run?;
+    Ok(progress.size_restored)
 }
 
 /// Open a destination for writing, either fresh or overwriting an existing delta destination.
@@ -3634,8 +4381,20 @@ pub fn restore_file_protocol(param: Option<PackRead<'_>>) -> Result<Option<Proto
         });
     }
 
+    // The bundle multi-read: when every file in the job is a bundle member, read all their stored
+    // ranges from the one bundle in a single pass (`storageNewReadMultiP`, `file.c.inc:76`). An
+    // unbundled job streams its one file whole, so the multi-read is not built for it.
+    let bundled = !files.is_empty() && files.iter().all(|file| file.limit.is_some());
+    let stored: Vec<Option<Vec<u8>>> = if bundled {
+        let storage = PosixStorage::new("/", MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+        let (slices, _batches) = read_bundle_multi(&storage, &repo_file, &files)?;
+        slices.into_iter().map(Some).collect()
+    } else {
+        files.iter().map(|_| None).collect()
+    };
+
     let mut results = Vec::with_capacity(files.len());
-    for file in &files {
+    for (file, bytes) in files.iter().zip(stored.iter()) {
         results.push(restore_protocol_file(
             &RestoreProtocolContext {
                 repo_file: &repo_file,
@@ -3648,6 +4407,7 @@ pub fn restore_file_protocol(param: Option<PackRead<'_>>) -> Result<Option<Proto
             },
             file,
             restore_delta,
+            bytes.as_deref(),
         )?);
     }
 
@@ -3667,6 +4427,44 @@ pub fn restore_file_protocol(param: Option<PackRead<'_>>) -> Result<Option<Proto
     Ok(Some(result))
 }
 
+/// Read a bundle's member ranges in one pass (`storageReadMultiP`, `file.c.inc:76-83`).
+///
+/// This is the multi-read the parallel restore path exists for: a job's files all live in the same
+/// bundle file, so the port reads every member's stored range through one [`StorageReadMulti`]
+/// instead of opening the bundle once per member. The returned slices are in the job's file order
+/// (the queue and the job group keep ascending bundle offsets) and each holds exactly the bytes the
+/// member added — a block-incremental member contributes its block map only. The second element is
+/// the number of multi-read batches (the number of underlying storage reads), which the tests use
+/// to prove the members were combined rather than read one file at a time.
+///
+/// # Errors
+/// `assert` from the multi-read when the ranges overlap or a bounded request follows an unbounded
+/// one, and any repository read error.
+fn read_bundle_multi(
+    storage: &dyn Storage,
+    repo_file: &str,
+    files: &[RestoreFileInput],
+) -> Result<(Vec<Vec<u8>>, usize)> {
+    let mut multi = storage_new_read_multi_with(storage, storage.read_over());
+    for file in files {
+        multi.add(repo_file, file.offset, file.limit)?;
+    }
+
+    let batches = multi.batches().len();
+    let stream = multi.read()?;
+
+    // `read()` returns the concatenation of the added ranges in order, so split it by each member's
+    // stored size. A member with no limit (never part of a bundled job) would consume the rest.
+    let mut result = Vec::with_capacity(files.len());
+    let mut pos = 0usize;
+    for file in files {
+        let len = file.limit.unwrap_or((stream.len() - pos) as u64) as usize;
+        result.push(stream[pos..pos + len].to_vec());
+        pos += len;
+    }
+    Ok((result, batches))
+}
+
 /// Restore one file from a protocol request, `restoreFile()` (`file.c.inc:31`).
 /// The repository-side context a restore worker builds from its protocol request. Both worker
 /// functions take it, so it is the request's shape rather than either function's argument list
@@ -3683,10 +4481,15 @@ struct RestoreProtocolContext<'a> {
 }
 
 /// Restore one file from a protocol request, `restoreFile()` (`file.c.inc:31`).
+///
+/// `stored` is the file's repository bytes when the caller already read them (`Some` for a bundle
+/// multi-read member); `None` makes the worker open `repo_file` itself, which is the whole-file
+/// unbundled path that streams rather than buffers.
 fn restore_protocol_file(
     ctx: &RestoreProtocolContext<'_>,
     input: &RestoreFileInput,
     delta: RestoreDelta,
+    stored: Option<&[u8]>,
 ) -> Result<RestoreFileResult> {
     let RestoreProtocolContext {
         repo_file,
@@ -3731,6 +4534,11 @@ fn restore_protocol_file(
     }
 
     if input.block_incr_map_size != 0 {
+        // A bundle multi-read handed us the block map; otherwise read it from the file it lives in.
+        let map_stored = match stored {
+            Some(map) => map.to_vec(),
+            None => read_file_range(repo_file, input.offset, input.block_incr_map_size)?,
+        };
         let block_incr_delta_size = restore_protocol_file_block_incr(
             &RestoreProtocolContext {
                 repo_file,
@@ -3745,6 +4553,7 @@ fn restore_protocol_file(
             &file,
             overwrite,
             block_checksum,
+            map_stored,
         )?;
         return Ok(RestoreFileResult {
             manifest_file: input.manifest_file.clone(),
@@ -3753,10 +4562,13 @@ fn restore_protocol_file(
         });
     }
 
-    // A bundled file is read from its offset/limit inside `repo_file`; a plain file is streamed
-    // whole from `repo_file` (offset 0, no limit).
+    // A bundled file is read from its offset/limit inside `repo_file` (the multi-read already read
+    // it for a bundle job); a plain file is streamed whole from `repo_file` (offset 0, no limit).
     if let Some(limit) = input.limit {
-        let stored = read_file_range(repo_file, input.offset, limit)?;
+        let stored = match stored {
+            Some(bytes) => bytes.to_vec(),
+            None => read_file_range(repo_file, input.offset, limit)?,
+        };
         let plain = decrypt_decompress(&stored, compress, cipher, bundle_raw)?;
         verify_checksum(&file, &plain, destination)?;
         write_file(destination, &plain, &file, overwrite)?;
@@ -3829,25 +4641,25 @@ fn create_zero_file(destination: &str, file: &ManifestFile, zero: bool) -> Resul
 
 /// Reconstruct a block-incremental file from a protocol request (`file.c.inc:255-334`).
 ///
-/// The block map is read from `repo_file` at the request's `offset`/`block_incr_map_size`; the
-/// super blocks it references are read from the `.pgbi` file or bundle of each reference, which is
-/// rebuilt from the repository path, the stanza and `reference_list`.
+/// `map_stored` is the block map's stored bytes — read by the caller from a bundle multi-read or
+/// from the `.pgbi` file — at the request's `offset`/`block_incr_map_size`. The super blocks it
+/// references are read from the `.pgbi` file or bundle of each reference, which is rebuilt from the
+/// repository path, the stanza and `reference_list`.
 fn restore_protocol_file_block_incr(
     ctx: &RestoreProtocolContext<'_>,
     input: &RestoreFileInput,
     file: &ManifestFile,
     overwrite: bool,
     block_checksum: Option<Vec<u8>>,
+    map_stored: Vec<u8>,
 ) -> Result<u64> {
     let RestoreProtocolContext {
-        repo_file,
         compress,
         cipher,
         reference_list,
         repo_idx,
         ..
     } = *ctx;
-    let map_stored = read_file_range(repo_file, input.offset, input.block_incr_map_size)?;
     let map_plain = if cipher.cipher_type() != CIPHER_TYPE_NONE {
         decrypt_one_shot_raw(cipher.pass(), cipher.digest(), &map_stored)?
     } else {
@@ -4230,5 +5042,256 @@ mod delta_tests {
                 .expect("decision"),
             FileDelta::Copy { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use crate_types::variant::{VariantType, var_type, var_uint64};
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "pgbr-restore-par-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock before epoch")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("create temp root");
+        path
+    }
+
+    fn mf(
+        name: &str,
+        size: u64,
+        bundle_id: u64,
+        bundle_offset: u64,
+        reference: Option<&str>,
+    ) -> ManifestFile {
+        ManifestFile {
+            name: PgString::from_bytes(name.as_bytes()),
+            copy: true,
+            delta: false,
+            resume: false,
+            checksum_page: false,
+            checksum_page_error: false,
+            mode: 0o600,
+            checksum_sha1: Some(vec![0u8; 20]),
+            checksum_repo_sha1: None,
+            checksum_page_error_list: None,
+            user: None,
+            group: None,
+            reference: reference.map(|reference| PgString::from_bytes(reference.as_bytes())),
+            bundle_id,
+            bundle_offset,
+            block_incr_size: 0,
+            block_incr_checksum_size: 0,
+            block_incr_map_size: 0,
+            size,
+            size_original: size,
+            size_repo: size,
+            timestamp: 1_700_000_000,
+        }
+    }
+
+    fn base_manifest() -> Manifest {
+        let mut manifest = Manifest::new(5);
+        manifest.data.backup_timestamp_copy_start = 1_700_000_000;
+        manifest.data.backup_option_compress_type = crate_info::manifest::CompressType::Gz;
+        manifest.backup_label_set(&PgString::from_bytes(b"20240101-000000F"));
+        manifest.target_add(&ManifestTarget {
+            name: PgString::from_bytes(b"pg_data"),
+            type_: ManifestTargetType::Path,
+            path: PgString::from_bytes(b"/pg"),
+            file: None,
+            tablespace_id: 0,
+            tablespace_name: None,
+        });
+        manifest
+    }
+
+    fn job_data() -> RestoreJobData {
+        RestoreJobData {
+            repo_path: "/repo".to_string(),
+            stanza: "test".to_string(),
+            backup_label: "20240101-000000F".to_string(),
+            pg_path: "/pg".to_string(),
+            compress: CompressType::Gz,
+            cipher: CipherSpec::none(),
+            reference_list: Vec::new(),
+            bundle_raw: false,
+            delta: false,
+            delta_force: false,
+            copy_time_begin: 1_700_000_500,
+            repo_idx: 0,
+            zero_exp: SelectiveExpression::default(),
+        }
+    }
+
+    /// The comparator orders unbundled files by size descending then name descending, zero-length
+    /// files last, and bundled files after them by reference then offset
+    /// (`restoreProcessQueueComparator`, `process.c.inc:8-69`).
+    #[test]
+    fn queue_comparator_matches_upstream() {
+        let big = mf("pg_data/base/1/big", 100, 0, 0, None);
+        let small = mf("pg_data/base/1/small", 10, 0, 0, None);
+        let zero = mf("pg_data/base/1/zero", 0, 0, 0, None);
+        let b2 = mf("pg_data/base/1/b2", 50, 1, 200, None);
+        let b1 = mf("pg_data/base/1/b1", 50, 1, 100, None);
+
+        // Unbundled: larger first, then name descending (both size 100 -> "z" before "a").
+        let mut queue = [small, zero, big.clone(), b2, b1];
+        queue.sort_by(restore_queue_compare);
+        let names: Vec<String> = queue.iter().map(|f| f.name.log_text()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "pg_data/base/1/big",
+                "pg_data/base/1/small",
+                "pg_data/base/1/b1",
+                "pg_data/base/1/b2",
+                "pg_data/base/1/zero",
+            ]
+        );
+
+        // A zero-length file sorts to the end even against the largest file.
+        let a = mf("pg_data/base/1/a", 0, 0, 0, None);
+        assert_eq!(restore_queue_compare(&a, &big), Ordering::Greater);
+    }
+
+    /// The queue builder splits files by target and honours the skip predicate.
+    #[test]
+    fn process_queue_splits_by_target_and_skips() {
+        let mut manifest = base_manifest();
+        manifest.target_add(&ManifestTarget {
+            name: PgString::from_bytes(b"pg_tblspc/16385"),
+            type_: ManifestTargetType::Link,
+            path: PgString::from_bytes(b"/ts"),
+            file: None,
+            tablespace_id: 16385,
+            tablespace_name: Some(PgString::from_bytes(b"ts")),
+        });
+        manifest.file_add(&mf("pg_data/base/1/rel", 10, 0, 0, None));
+        manifest.file_add(&mf("pg_data/global/pg_control", 8192, 0, 0, None));
+        manifest.file_add(&mf("pg_tblspc/16385/16500/rel", 20, 0, 0, None));
+
+        let queues = restore_process_queue(&manifest, &|file| file.name.log_text() == PG_CONTROL)
+            .expect("queues");
+        assert_eq!(queues.len(), 2, "one queue per target");
+        assert_eq!(queues[0].len(), 1, "pg_control is skipped");
+        assert_eq!(queues[0][0].name.log_text(), "pg_data/base/1/rel");
+        assert_eq!(queues[1].len(), 1);
+        assert_eq!(queues[1][0].name.log_text(), "pg_tblspc/16385/16500/rel");
+    }
+
+    /// The provider groups consecutive same-bundle files into one job and keeps unbundled files as
+    /// singletons (`restoreJobCallback`, `process.c.inc:388-536`).
+    #[test]
+    fn job_provider_groups_bundles_and_singletons() {
+        let mut manifest = base_manifest();
+        manifest.file_add(&mf("pg_data/base/1/u1", 30, 0, 0, None));
+        manifest.file_add(&mf("pg_data/base/1/u2", 20, 0, 0, None));
+        manifest.file_add(&mf("pg_data/base/1/b0", 10, 7, 0, None));
+        manifest.file_add(&mf("pg_data/base/1/b1", 10, 7, 10, None));
+        manifest.file_add(&mf("pg_data/base/1/b2", 10, 7, 20, None));
+
+        let queues = restore_process_queue(&manifest, &|_| false).expect("queues");
+        let mut provider = RestoreJobProvider {
+            queues,
+            data: job_data(),
+        };
+
+        // Unbundled jobs first (size descending), then one bundle job.
+        let first = provider.job(0).expect("first job");
+        assert_eq!(var_type(first.key()), VariantType::String);
+
+        let second = provider.job(0).expect("second job");
+        assert_eq!(var_type(second.key()), VariantType::String);
+
+        let third = provider.job(0).expect("bundle job");
+        assert_eq!(var_type(third.key()), VariantType::UInt64);
+        assert_eq!(var_uint64(third.key()), 7);
+
+        assert!(provider.job(0).is_none(), "no jobs left");
+    }
+
+    /// The ring scan alternates direction by client parity and wraps at both ends
+    /// (`restoreJobQueueNext`, `process.c.inc:362-380`).
+    #[test]
+    fn job_queue_next_wraps_both_ways() {
+        assert_eq!(restore_job_queue_next(0, 0, 3), 1);
+        assert_eq!(restore_job_queue_next(0, 2, 3), 0);
+        assert_eq!(restore_job_queue_next(1, 0, 3), 2);
+        assert_eq!(restore_job_queue_next(1, 2, 3), 1);
+    }
+
+    /// A contiguous bundle multi-read combines its members into one batch and still returns each
+    /// member's own bytes (`storageReadMultiP`, `file.c.inc:76`).
+    #[test]
+    fn bundle_multi_read_combines_contiguous_members() {
+        let root = temp_root("multi");
+        let bundle = root.join("bundle");
+        // Three contiguous members: "aaaa" (0..4), "bbbb" (4..8), "cccc" (8..12).
+        std::fs::write(&bundle, b"aaaabbbbcccc").expect("write bundle");
+
+        let files = vec![
+            RestoreFileInput {
+                name: "dest0".to_string(),
+                manifest_file: "pg_data/base/1/a".to_string(),
+                checksum: Vec::new(),
+                size: 4,
+                time_modified: 0,
+                mode: 0o600,
+                zero: false,
+                offset: 0,
+                limit: Some(4),
+                block_incr_size: 0,
+                block_incr_checksum_size: 0,
+                block_incr_map_size: 0,
+            },
+            RestoreFileInput {
+                name: "dest1".to_string(),
+                manifest_file: "pg_data/base/1/b".to_string(),
+                checksum: Vec::new(),
+                size: 4,
+                time_modified: 0,
+                mode: 0o600,
+                zero: false,
+                offset: 4,
+                limit: Some(4),
+                block_incr_size: 0,
+                block_incr_checksum_size: 0,
+                block_incr_map_size: 0,
+            },
+            RestoreFileInput {
+                name: "dest2".to_string(),
+                manifest_file: "pg_data/base/1/c".to_string(),
+                checksum: Vec::new(),
+                size: 4,
+                time_modified: 0,
+                mode: 0o600,
+                zero: false,
+                offset: 8,
+                limit: Some(4),
+                block_incr_size: 0,
+                block_incr_checksum_size: 0,
+                block_incr_map_size: 0,
+            },
+        ];
+
+        let storage = PosixStorage::new("/", MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+        let (slices, batches) =
+            read_bundle_multi(&storage, bundle.to_str().unwrap(), &files).expect("multi read");
+
+        assert_eq!(slices[0], b"aaaa");
+        assert_eq!(slices[1], b"bbbb");
+        assert_eq!(slices[2], b"cccc");
+        assert_eq!(
+            batches, 1,
+            "contiguous members read as one batch, not one file at a time"
+        );
     }
 }

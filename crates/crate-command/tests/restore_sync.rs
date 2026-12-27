@@ -389,6 +389,7 @@ fn barrier_restores_the_same_tree_and_logs_each_filesystem() {
         select: &RestoreSelect::none(),
         force: false,
         sync_file_system: true,
+        process_max: 1,
     })
     .expect("barrier restore");
     crate_log::handler::close_file().expect("close log");
@@ -532,6 +533,7 @@ fn barrier_matches_the_oracle() {
         select: &RestoreSelect::none(),
         force: false,
         sync_file_system: true,
+        process_max: 1,
     })
     .expect("our barrier restore");
     crate_log::handler::close_file().expect("close log");

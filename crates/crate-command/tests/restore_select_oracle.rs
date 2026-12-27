@@ -111,6 +111,7 @@ fn oracle_and_pgbackrust_select_the_same_database() {
         select: &select,
         force: false,
         sync_file_system: false,
+        process_max: 1,
     })
     .expect("pgbackrust restore");
 

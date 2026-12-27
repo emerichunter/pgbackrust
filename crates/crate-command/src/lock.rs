@@ -33,6 +33,17 @@ thread_local! {
     static LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Is a command lock held by this process? (`cmdLockLocal.held`).
+///
+/// The parallel restore worker applies per-file progress to the command's lock file only when this
+/// process actually holds that lock (`cmdLockWrite()` assumes a held lock). A restore driven
+/// directly through [`crate::restore::restore_from_repo_with_options`] from a library test holds no
+/// lock and skips the progress write; the `restore` command always holds one.
+#[must_use]
+pub fn cmd_lock_held() -> bool {
+    LOCK_HELD.with(Cell::get)
+}
+
 /// Lock type names (`lockTypeName`, `command/lock.c:26-31`).
 fn lock_type_name(lock_type: LockType) -> &'static str {
     match lock_type {

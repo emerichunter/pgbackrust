@@ -566,6 +566,7 @@ fn restore_select(
         select: &select,
         force,
         sync_file_system: false,
+        process_max: 1,
     })
 }
 
