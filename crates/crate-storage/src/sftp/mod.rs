@@ -37,8 +37,8 @@ pub mod write;
 pub use helper::storage_sftp_helper;
 pub use read::{SftpRead, storage_read_sftp_new};
 pub use session::{
-    HostKeyCheckType, HostKeyHashType, SftpParam, SftpSession, eval_ssh2, hex_encode,
-    known_hosts_files, status_text,
+    HostKeyCheckType, HostKeyHashType, SftpConnection, SftpConnector, SftpFile, SftpParam,
+    SftpSession, WaitTimer, conn_lost, eval_ssh2, hex_encode, known_hosts_files, status_text,
 };
 pub use storage::{STORAGE_SFTP_TYPE, SftpNewParam, SftpStorage, storage_sftp_new};
 pub use write::{SftpWrite, SftpWriteParam, storage_write_sftp_new};
@@ -267,6 +267,8 @@ mod tests {
     /// End-to-end check against a real sshd, enabled only when `PGBR_SFTP_E2E_HOST` is set.
     ///
     /// The test reports the skip explicitly; it never returns silently, and it is not `#[ignore]`.
+    /// It covers the connection-generation retry path: after a reconnect the new session is usable
+    /// and the connection id has advanced.
     #[test]
     fn sftp_e2e_against_real_sshd() {
         let Ok(host) = std::env::var("PGBR_SFTP_E2E_HOST") else {
@@ -284,13 +286,484 @@ mod tests {
             .unwrap_or(22);
 
         let param = SftpNewParam {
-            key_priv: key,
-            user,
+            key_priv: key.clone(),
+            user: user.clone(),
             host_key_check_type: HostKeyCheckType::AcceptNew,
             ..sha1_params(&host, port, HostKeyCheckType::AcceptNew)
         };
         let storage = storage_sftp_new(param).expect("connect to real sshd");
         // The repo path need not exist; the session just has to be usable.
         let _ = storage.base_path();
+
+        // Exercise the reconnect path directly: replace the session and confirm the new one is
+        // usable. A stat of a path that does not exist reports missing, not a lost connection.
+        let session_param = super::session::SftpParam {
+            host: host.clone(),
+            port,
+            user,
+            timeout_ms: 5000,
+            key_priv: key,
+            key_pub: None,
+            key_passphrase: None,
+            host_key_hash_type: HostKeyHashType::Sha1,
+            host_key_check_type: HostKeyCheckType::AcceptNew,
+            host_fingerprint: None,
+            known_hosts: Vec::new(),
+        };
+        let session = super::session::SftpSession::connect(&session_param).expect("connect");
+        assert_eq!(session.conn_id(), 0, "fresh session has connection id 0");
+        session.reconnect().expect("reconnect to real sshd");
+        assert_eq!(
+            session.conn_id(),
+            1,
+            "reconnect increments the connection id"
+        );
+
+        let err = session
+            .stat("/pgbackrust-e2e-does-not-exist", true)
+            .expect_err("missing path");
+        assert!(
+            session::is_sftp_code(&err, session::FX_NO_SUCH_FILE),
+            "reopened session is usable: {err:?}"
+        );
+    }
+}
+
+/// The connection-generation retry model (`82c0182fb56f`, `cf3b424a40db`, `a74da1d6b35a`,
+/// `c9e228293967`) driven by a stub connection.
+#[cfg(test)]
+mod retry_tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use ssh2::ErrorCode;
+
+    use crate_error::Error;
+
+    use super::HostKeyCheckType;
+    use super::read::SftpRead;
+    use super::session::{
+        self, FX_CONNECTION_LOST, FX_FAILURE, FX_NO_CONNECTION, FX_NO_SUCH_FILE,
+        LIBSSH2_ERROR_BAD_USE, LIBSSH2_ERROR_EAGAIN, LIBSSH2_ERROR_FILE,
+        LIBSSH2_ERROR_SOCKET_DISCONNECT, LIBSSH2_ERROR_SOCKET_RECV, LIBSSH2_ERROR_SOCKET_SEND,
+        LIBSSH2_ERROR_SOCKET_TIMEOUT, LIBSSH2_ERROR_TIMEOUT, SftpConnection, SftpConnector,
+        SftpFile, SftpParam, SftpSession, WaitTimer,
+    };
+    use super::write::{SftpWriteParam, storage_write_sftp_new};
+
+    /// A scripted libssh2 error: the code and message to reconstruct on demand.
+    type FakeErr = (ErrorCode, &'static str);
+
+    fn fake_err(err: &FakeErr) -> ssh2::Error {
+        ssh2::Error::new(err.0, err.1)
+    }
+
+    /// The behaviour of one connection returned by [`FakeConnector`].
+    #[derive(Default, Clone)]
+    struct ConnScript {
+        open_read: Option<FakeErr>,
+        open_write: Option<FakeErr>,
+        opendir: Option<FakeErr>,
+        readdir: Option<FakeErr>,
+    }
+
+    /// An in-memory file/dir handle for the stub connection.
+    struct FakeFile {
+        data: Vec<u8>,
+        pos: usize,
+        readdir: Option<FakeErr>,
+    }
+
+    impl SftpFile for FakeFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            if let io::SeekFrom::Start(p) = pos {
+                self.pos = p as usize;
+            }
+            Ok(self.pos as u64)
+        }
+
+        fn fsync(&mut self) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+
+        fn readdir(&mut self) -> Result<(std::path::PathBuf, ssh2::FileStat), ssh2::Error> {
+            if let Some(err) = &self.readdir {
+                return Err(fake_err(err));
+            }
+            Err(ssh2::Error::new(
+                ErrorCode::Session(LIBSSH2_ERROR_FILE),
+                "no more files",
+            ))
+        }
+    }
+
+    fn empty_stat() -> ssh2::FileStat {
+        ssh2::FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: None,
+            atime: None,
+            mtime: None,
+        }
+    }
+
+    struct FakeConnection {
+        script: ConnScript,
+        data: Vec<u8>,
+    }
+
+    impl SftpConnection for FakeConnection {
+        fn open_read(&self, _path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+            if let Some(err) = &self.script.open_read {
+                return Err(fake_err(err));
+            }
+            Ok(Box::new(FakeFile {
+                data: self.data.clone(),
+                pos: 0,
+                readdir: None,
+            }))
+        }
+
+        fn open_write(&self, _path: &str, _mode: u32) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+            if let Some(err) = &self.script.open_write {
+                return Err(fake_err(err));
+            }
+            Ok(Box::new(FakeFile {
+                data: Vec::new(),
+                pos: 0,
+                readdir: None,
+            }))
+        }
+
+        fn opendir(&self, _path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+            if let Some(err) = &self.script.opendir {
+                return Err(fake_err(err));
+            }
+            Ok(Box::new(FakeFile {
+                data: Vec::new(),
+                pos: 0,
+                readdir: self.script.readdir,
+            }))
+        }
+
+        fn stat(&self, _path: &str, _follow: bool) -> Result<ssh2::FileStat, ssh2::Error> {
+            Ok(empty_stat())
+        }
+
+        fn readlink(&self, _path: &str) -> Result<std::path::PathBuf, ssh2::Error> {
+            Ok(std::path::PathBuf::from("/target"))
+        }
+
+        fn mkdir(&self, _path: &str, _mode: u32) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+
+        fn rmdir(&self, _path: &str) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+
+        fn unlink(&self, _path: &str) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+
+        fn rename(&self, _from: &str, _to: &str) -> Result<(), ssh2::Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeConnector {
+        scripts: Arc<Mutex<VecDeque<ConnScript>>>,
+        connects: Arc<Mutex<usize>>,
+        data: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl FakeConnector {
+        fn with_scripts(scripts: Vec<ConnScript>, data: &[u8]) -> Self {
+            FakeConnector {
+                scripts: Arc::new(Mutex::new(scripts.into())),
+                connects: Arc::new(Mutex::new(0)),
+                data: Arc::new(Mutex::new(data.to_vec())),
+            }
+        }
+
+        fn connect_count(&self) -> usize {
+            *self.connects.lock().unwrap()
+        }
+    }
+
+    impl SftpConnector for FakeConnector {
+        fn connect(&self, _param: &SftpParam) -> Result<Box<dyn SftpConnection>, Error> {
+            *self.connects.lock().unwrap() += 1;
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(Box::new(FakeConnection {
+                script,
+                data: self.data.lock().unwrap().clone(),
+            }))
+        }
+    }
+
+    fn param() -> SftpParam {
+        SftpParam {
+            host: "stub".to_string(),
+            port: 22,
+            user: "u".to_string(),
+            timeout_ms: 1000,
+            key_priv: "/key".to_string(),
+            key_pub: None,
+            key_passphrase: None,
+            host_key_hash_type: super::HostKeyHashType::Sha1,
+            host_key_check_type: HostKeyCheckType::None,
+            host_fingerprint: None,
+            known_hosts: Vec::new(),
+        }
+    }
+
+    fn session_with(connector: &FakeConnector) -> Arc<SftpSession> {
+        Arc::new(SftpSession::connect_with(&param(), Box::new(connector.clone())).unwrap())
+    }
+
+    fn write_param() -> SftpWriteParam {
+        SftpWriteParam {
+            mode_file: 0o640,
+            mode_path: 0o750,
+            create_path: false,
+            sync_file: false,
+            atomic: false,
+        }
+    }
+
+    /// A read open that fails with a lost-connection error is retried on a **new** session, and the
+    /// data is correct afterwards. An implementation that reused the dead handle would fail the
+    /// open (the stub's first connection always fails) and the `connect_count` assertion.
+    #[test]
+    fn read_open_reconnects_after_connection_lost() {
+        let connector = FakeConnector::with_scripts(
+            vec![
+                ConnScript {
+                    open_read: Some((
+                        ErrorCode::Session(LIBSSH2_ERROR_SOCKET_RECV),
+                        "socket recv failure",
+                    )),
+                    ..Default::default()
+                },
+                ConnScript::default(),
+            ],
+            b"hello",
+        );
+        let session = session_with(&connector);
+        let mut read = SftpRead::new(Arc::clone(&session), "/file", 0, None);
+
+        assert!(read.open().unwrap(), "open after reconnect");
+        assert_eq!(
+            session.conn_id(),
+            1,
+            "reconnect incremented the connection id"
+        );
+        assert_eq!(connector.connect_count(), 2, "a new session was opened");
+
+        let mut out = Vec::new();
+        read.read_into(&mut out).unwrap();
+        assert_eq!(out, b"hello", "data is correct after the retry");
+        read.close().unwrap();
+    }
+
+    /// A write open that fails with a lost-connection error is retried on a new session.
+    #[test]
+    fn write_open_reconnects_after_connection_lost() {
+        let connector = FakeConnector::with_scripts(
+            vec![
+                ConnScript {
+                    open_write: Some((ErrorCode::Session(LIBSSH2_ERROR_BAD_USE), "bad use")),
+                    ..Default::default()
+                },
+                ConnScript::default(),
+            ],
+            b"",
+        );
+        let session = session_with(&connector);
+        let mut write = storage_write_sftp_new(Arc::clone(&session), "/file", &write_param());
+
+        write.open().unwrap();
+        assert_eq!(
+            session.conn_id(),
+            1,
+            "reconnect incremented the connection id"
+        );
+        assert_eq!(connector.connect_count(), 2, "a new session was opened");
+        write.write(b"data").unwrap();
+        write.close().unwrap();
+    }
+
+    /// An open that times out is treated as a lost connection (`a74da1d6b35a`) and retried.
+    #[test]
+    fn open_timeout_reconnects() {
+        let connector = FakeConnector::with_scripts(
+            vec![
+                ConnScript {
+                    open_read: Some((ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT), "timed out")),
+                    ..Default::default()
+                },
+                ConnScript::default(),
+            ],
+            b"x",
+        );
+        let session = session_with(&connector);
+        let mut read = SftpRead::new(Arc::clone(&session), "/file", 0, None);
+
+        assert!(read.open().unwrap());
+        assert_eq!(session.conn_id(), 1, "timeout on open reconnects");
+    }
+
+    /// A handle from a lost connection is rejected on read and its close is skipped
+    /// (`82c0182fb56f`).
+    #[test]
+    fn stale_read_handle_is_rejected_after_reconnect() {
+        let connector = FakeConnector::with_scripts(
+            vec![ConnScript::default(), ConnScript::default()],
+            b"hello",
+        );
+        let session = session_with(&connector);
+        let mut read = SftpRead::new(Arc::clone(&session), "/file", 0, None);
+        assert!(read.open().unwrap());
+        assert_eq!(session.conn_id(), 0);
+
+        session.reconnect().unwrap();
+        assert_eq!(session.conn_id(), 1);
+
+        let err = read.read_into(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.name(), "file-read");
+        assert_eq!(err.message(), "unable to read '/file': connection was lost");
+
+        // Closing a stale read is skipped, not an error.
+        read.close().unwrap();
+    }
+
+    /// A handle from a lost connection is rejected on write, and its close throws because the
+    /// written data may not have reached the server (`82c0182fb56f`).
+    #[test]
+    fn stale_write_handle_is_rejected_after_reconnect() {
+        let connector =
+            FakeConnector::with_scripts(vec![ConnScript::default(), ConnScript::default()], b"");
+        let session = session_with(&connector);
+        let mut write = storage_write_sftp_new(Arc::clone(&session), "/file", &write_param());
+        write.open().unwrap();
+        assert_eq!(session.conn_id(), 0);
+
+        session.reconnect().unwrap();
+        assert_eq!(session.conn_id(), 1);
+
+        let err = write.write(b"data").unwrap_err();
+        assert_eq!(err.name(), "file-write");
+        assert_eq!(
+            err.message(),
+            "unable to write '/file': connection was lost"
+        );
+
+        let err = write.close().unwrap_err();
+        assert_eq!(err.name(), "file-close");
+        assert_eq!(
+            err.message(),
+            "unable to close file '/file' after write: connection was lost"
+        );
+    }
+
+    /// A readdir that times out throws a timeout error and does **not** reconnect
+    /// (`c9e228293967`): the timeout is reported, not silently turned into a partial list.
+    #[test]
+    fn readdir_timeout_throws_without_reconnect() {
+        let connector = FakeConnector::with_scripts(
+            vec![ConnScript {
+                readdir: Some((ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT), "timed out")),
+                ..Default::default()
+            }],
+            b"",
+        );
+        let session = session_with(&connector);
+        let mut dir = session.opendir("/dir").unwrap();
+
+        let err = session::readdir(&mut *dir, "/dir").unwrap_err();
+        assert_eq!(err.name(), "file-read");
+        assert_eq!(err.message(), "timeout reading directory '/dir'");
+        assert_eq!(session.conn_id(), 0, "a readdir timeout does not reconnect");
+    }
+
+    /// The `io-timeout` wait accounting bounds the total wait across consecutive `EAGAIN` results
+    /// (`c9e228293967`): a keepalive does not extend the deadline, and any other result ends it.
+    #[test]
+    fn wait_timer_bounds_total_wait() {
+        let mut timer = WaitTimer::new(100);
+
+        // The first EAGAIN starts the deadline.
+        assert!(timer.account(i64::from(LIBSSH2_ERROR_EAGAIN), 1000));
+        assert_eq!(timer.wait_end(), 1100);
+
+        // A keepalive (another EAGAIN) does not extend it.
+        assert!(timer.account(i64::from(LIBSSH2_ERROR_EAGAIN), 1050));
+        assert_eq!(timer.wait_end(), 1100);
+
+        // Reaching the deadline ends the wait.
+        assert!(!timer.account(i64::from(LIBSSH2_ERROR_EAGAIN), 1100));
+        assert_eq!(timer.wait_end(), 0);
+
+        // Any other result ends the wait, including a completed call.
+        assert!(timer.account(i64::from(LIBSSH2_ERROR_EAGAIN), 2000));
+        assert!(!timer.account(0, 2010));
+        assert_eq!(timer.wait_end(), 0);
+    }
+
+    /// `storageSftpConnLost()` classification (`storage.c:1201`, with the three named commits).
+    #[test]
+    fn conn_lost_classification() {
+        for rc in [
+            LIBSSH2_ERROR_SOCKET_RECV,
+            LIBSSH2_ERROR_SOCKET_SEND,
+            LIBSSH2_ERROR_SOCKET_TIMEOUT,
+            LIBSSH2_ERROR_SOCKET_DISCONNECT,
+            LIBSSH2_ERROR_BAD_USE,
+            LIBSSH2_ERROR_TIMEOUT,
+            LIBSSH2_ERROR_EAGAIN,
+        ] {
+            assert!(
+                session::conn_lost(&ssh2::Error::new(ErrorCode::Session(rc), "x")),
+                "session rc {rc} is a lost connection"
+            );
+        }
+
+        // An unrelated session error is not a lost connection.
+        assert!(!session::conn_lost(&ssh2::Error::new(
+            ErrorCode::Session(-29),
+            "zlib error"
+        )));
+
+        // On an open, a generic or explicit connection-lost sftp status is a lost connection.
+        for fx in [FX_FAILURE, FX_CONNECTION_LOST, FX_NO_CONNECTION] {
+            assert!(
+                session::conn_lost(&ssh2::Error::new(ErrorCode::SFTP(fx), "x")),
+                "sftp fx {fx} is a lost connection"
+            );
+        }
+        assert!(!session::conn_lost(&ssh2::Error::new(
+            ErrorCode::SFTP(FX_NO_SUCH_FILE),
+            "x"
+        )));
     }
 }

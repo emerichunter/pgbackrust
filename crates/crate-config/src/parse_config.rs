@@ -363,6 +363,7 @@ fn value_display(value: &ConfigOptionValue) -> Option<String> {
         Some(CfgValue::Int(i)) => Some(i.to_string()),
         Some(CfgValue::Str(s)) => Some(s.clone()),
         Some(CfgValue::StringId(id)) => Some(id.to_string()),
+        Some(CfgValue::List(values)) => Some(values.join(", ")),
         Some(CfgValue::Raw(s)) => Some(s.clone()),
         None => None,
     }
@@ -578,8 +579,12 @@ fn convert_value(
             value.display = Some(raw.to_string());
         }
         ConfigOptionType::Boolean => unreachable!("boolean handled by caller"),
-        ConfigOptionType::Hash | ConfigOptionType::List => {
+        ConfigOptionType::Hash => {
             value.value = Some(CfgValue::Raw(raw.to_string()));
+            value.display = Some(raw.to_string());
+        }
+        ConfigOptionType::List => {
+            value.value = Some(CfgValue::List(vec![raw.to_string()]));
             value.display = Some(raw.to_string());
         }
     }
@@ -1250,6 +1255,11 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
                 cv.source = pv.source;
                 if option_type == ConfigOptionType::Boolean {
                     cv.value = Some(CfgValue::Bool(!pv.negate));
+                } else if option_type == ConfigOptionType::List {
+                    // A list option keeps every value supplied (upstream stores a VariantList,
+                    // `cfgOptionIdxLst`). The display joins them for help/log output.
+                    cv.value = Some(CfgValue::List(pv.value_list.clone()));
+                    cv.display = Some(pv.value_list.join(", "));
                 } else {
                     let raw = pv.value_list.first().cloned().unwrap_or_default();
                     let converted = convert_value(opt_id, command, &raw)?;

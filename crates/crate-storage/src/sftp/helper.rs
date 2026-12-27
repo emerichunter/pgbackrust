@@ -76,19 +76,13 @@ pub fn storage_sftp_helper(
     storage_sftp_new(param)
 }
 
-/// `repo-sftp-known-host` values for `repo_idx`.
+/// `repo-sftp-known-host` values for `repo_idx` (`cfgOptionIdxLst(cfgOptRepoSftpKnownHost)`).
 ///
-/// The list accessor is not yet wired to real list values (crate-config list support is a stub), so
-/// this returns the empty list, which makes the driver fall back to the `ssh` default known-hosts
-/// files exactly as upstream does for an empty option.
+/// An empty list makes the driver fall back to the `ssh` default known-hosts files, exactly as
+/// upstream does for an empty option. Each entry is trimmed and a leading `~/` is expanded by
+/// [`session::known_hosts_files`].
 fn cfg_option_idx_lst_known_hosts(repo_idx: usize) -> Vec<String> {
-    cfg_option_idx_lst_stub(ConfigOption::RepoSftpKnownHost, repo_idx)
-}
-
-/// Thin shim over the config list accessor, kept separate so the stub can be replaced when list
-/// support lands without touching the helper.
-fn cfg_option_idx_lst_stub(opt: ConfigOption, repo_idx: usize) -> Vec<String> {
-    crate_config::config::cfg_option_idx_lst(opt, repo_idx)
+    crate_config::config::cfg_option_idx_lst(ConfigOption::RepoSftpKnownHost, repo_idx)
 }
 
 #[cfg(test)]
@@ -101,6 +95,8 @@ mod tests {
     use crate_config::parse::ConfigOptionDataType;
     use crate_config::{CFG_OPTION_TOTAL, ConfigCommand, ConfigCommandRole};
     use crate_types::string_id::{STRING_ID_SEQ_NONE, str_id_from_zn};
+
+    use crate::sftp::session;
 
     fn str_id(value: &[u8]) -> CfgValue {
         CfgValue::StringId(str_id_from_zn(value, value.len(), STRING_ID_SEQ_NONE))
@@ -221,6 +217,12 @@ mod tests {
             ConfigOptionDataType::String,
             &mut cfg,
         );
+        // `repo-sftp-known-host` is a list option the helper reads; valid but unset.
+        mark_valid(
+            ConfigOption::RepoSftpKnownHost,
+            ConfigOptionDataType::List,
+            &mut cfg,
+        );
 
         cfg
     }
@@ -239,5 +241,43 @@ mod tests {
             "unexpected message: {}",
             err.message()
         );
+    }
+
+    /// `repo-sftp-known-host` is a list option: every supplied value is carried by the config layer
+    /// and expanded by the driver (`storageSftpKnownHostsFilesList`, `storage.c:639`).
+    #[test]
+    fn known_host_list_is_carried_from_config() {
+        let _guard = crate::test_support::CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut cfg = test_config();
+        let o = &mut cfg.options[ConfigOption::RepoSftpKnownHost as usize];
+        o.index[0].set = true;
+        o.index[0].value = Some(CfgValue::List(vec![
+            "  ~/.ssh/pgbackrest_known_hosts  ".to_string(),
+            "/etc/ssh/ssh_known_hosts".to_string(),
+        ]));
+        cfg_init(cfg);
+
+        let list = cfg_option_idx_lst_known_hosts(0);
+        assert_eq!(
+            list,
+            vec![
+                "  ~/.ssh/pgbackrest_known_hosts  ".to_string(),
+                "/etc/ssh/ssh_known_hosts".to_string()
+            ]
+        );
+
+        // The driver trims each entry and expands a leading tilde, matching upstream.
+        let files = session::known_hosts_files(&list);
+        assert_eq!(
+            files[0],
+            format!(
+                "{}/.ssh/pgbackrest_known_hosts",
+                session::user_home().expect("HOME is set")
+            )
+        );
+        assert_eq!(files[1], "/etc/ssh/ssh_known_hosts");
     }
 }

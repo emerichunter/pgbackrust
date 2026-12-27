@@ -391,26 +391,36 @@ impl Storage for SftpStorage {
     fn info_list(&self, path: &str, level: InfoLevel) -> Result<Vec<StorageInfo>, Error> {
         let abs = self.abs(path);
 
-        let mut dir = match self.session.opendir(&abs) {
-            Ok(dir) => dir,
-            Err(e) if session::is_sftp_code(&e, FX_NO_SUCH_FILE) => {
-                return Err(Error::throw(
-                    error_type("path-open"),
-                    format!("unable to list file info for missing path '{path}'"),
-                ));
-            }
-            Err(e) => {
-                return Err(session::eval_ssh2(
-                    "path-open",
-                    &format!("unable to list file info for path '{path}'"),
-                    &e,
-                    None,
-                ));
+        // Open the directory for read, retrying the open once if the connection was lost and
+        // reopened successfully (`storageSftpList`, `storage.c:757-769`).
+        let mut retry = 0;
+        let mut dir = loop {
+            match self.session.opendir(&abs) {
+                Ok(dir) => break dir,
+                Err(e) => {
+                    if retry == 0 && session::conn_lost(&e) {
+                        self.session.reconnect()?;
+                        retry += 1;
+                        continue;
+                    }
+                    if session::is_sftp_code(&e, FX_NO_SUCH_FILE) {
+                        return Err(Error::throw(
+                            error_type("path-open"),
+                            format!("unable to list file info for missing path '{path}'"),
+                        ));
+                    }
+                    return Err(session::eval_ssh2(
+                        "path-open",
+                        &format!("unable to list file info for path '{path}'"),
+                        &e,
+                        None,
+                    ));
+                }
             }
         };
 
         let mut result = Vec::new();
-        let entries = self.session.readdir(&mut dir)?;
+        let entries = session::readdir(&mut *dir, &abs)?;
         for (name, _stat) in entries {
             if name == "." || name == ".." {
                 continue;
@@ -520,28 +530,49 @@ impl Storage for SftpStorage {
 
 /// Recursive directory removal (`storageSftpPathRemove`, `storage.c:1051`).
 fn remove_dir_locked(session: &SftpSession, path: &str, recursive: bool) -> Result<bool, Error> {
-    if recursive && let Ok(mut dir) = session.opendir(path) {
-        let entries = session.readdir(&mut dir)?;
-        let _ = dir.close();
-        for (name, _stat) in entries {
-            if name == "." || name == ".." {
-                continue;
-            }
-            let child = format!("{path}/{name}");
-            match session.unlink(&child) {
-                Ok(()) => {}
+    if recursive {
+        // Open the directory for read, retrying the open once if the connection was lost
+        // (`storageSftpList` through `storageInterfaceListP`).
+        let mut retry = 0;
+        let dir = loop {
+            match session.opendir(path) {
+                Ok(dir) => break Some(dir),
                 Err(e) => {
-                    let sftp_errno = session::sftp_code(&e);
-                    if sftp_errno == Some(FX_FAILURE) || sftp_errno == Some(FX_PERMISSION_DENIED) {
-                        // The entry is a directory; recurse (storage.c:1103).
-                        remove_dir_locked(session, &child, true)?;
-                    } else {
-                        return Err(session::eval_ssh2(
-                            "path-remove",
-                            &format!("unable to remove file '{child}'"),
-                            &e,
-                            None,
-                        ));
+                    if retry == 0 && super::session::conn_lost(&e) {
+                        session.reconnect()?;
+                        retry += 1;
+                        continue;
+                    }
+                    break None;
+                }
+            }
+        };
+
+        if let Some(mut dir) = dir {
+            let entries = super::session::readdir(&mut *dir, path)?;
+            let _ = dir.close();
+            for (name, _stat) in entries {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = format!("{path}/{name}");
+                match session.unlink(&child) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let sftp_errno = session::sftp_code(&e);
+                        if sftp_errno == Some(FX_FAILURE)
+                            || sftp_errno == Some(FX_PERMISSION_DENIED)
+                        {
+                            // The entry is a directory; recurse (storage.c:1103).
+                            remove_dir_locked(session, &child, true)?;
+                        } else {
+                            return Err(session::eval_ssh2(
+                                "path-remove",
+                                &format!("unable to remove file '{child}'"),
+                                &e,
+                                None,
+                            ));
+                        }
                     }
                 }
             }

@@ -18,7 +18,29 @@
 //! (`storageSftpWaitFd`). The `ssh2` crate does not expose the block-direction wait, so this port
 //! leaves libssh2 in blocking mode and sets `libssh2_session_set_timeout()` to the configured
 //! timeout; libssh2 then performs the same poll internally and returns `LIBSSH2_ERROR_TIMEOUT` (or
-//! `EAGAIN`) where upstream's own wait would have timed out. The error text is unchanged.
+//! `EAGAIN`) where upstream's own wait would have timed out. The error text is unchanged. The
+//! accounting that bounds the total wait is modelled by [`WaitTimer`].
+//!
+//! # Connection-generation retry model
+//!
+//! The server can drop an idle connection (or stall while keepalives still arrive). Upstream
+//! detects a lost connection from the libssh2 error at the read/write/directory open boundaries,
+//! reopens the session once and retries the open (`storageSftpReconnect`, `storage.c:1563`). Every
+//! handle records the connection id it was opened on, so a handle from a lost connection is
+//! rejected instead of used (`82c0182fb56f`). The [`SftpConnection`] and [`SftpConnector`] traits
+//! are the seam that lets the retry model be driven by a stub.
+//!
+//! # `io-timeout`
+//!
+//! `io-timeout` is a `time` option with default `1m` and range `100ms`–`1h`; the config layer
+//! stores it in milliseconds and the driver passes it to `libssh2_session_set_timeout()`. The
+//! driver sends nothing to keep the session alive — the server's own SSH keepalives (sshd
+//! `ClientAliveInterval`) are what arrive on an idle session. The `c9e228293967` fix is that those
+//! keepalives must not extend a stalled operation: the deadline starts on the first `EAGAIN` and
+//! ends on any other result, so a read/write/open that makes no progress fails with a timeout
+//! (`timeout reading '<name>'`, `timeout reading directory '<path>'`, `timeout while opening file
+//! '<name>'`, …) rather than waiting forever. A timeout on an open is a lost connection and is
+//! retried once on a fresh session; a timeout on any other operation is reported to the caller.
 //!
 //! # Limitations of the `ssh2` binding
 //!
@@ -33,6 +55,7 @@
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate_error::{Error, error_type};
@@ -48,8 +71,18 @@ pub const PROJECT_NAME: &str = "pgBackRest";
 pub const LIBSSH2_ERROR_EAGAIN: i32 = -37;
 /// `LIBSSH2_ERROR_TIMEOUT` (`libssh2.h`).
 pub const LIBSSH2_ERROR_TIMEOUT: i32 = -9;
+/// `LIBSSH2_ERROR_SOCKET_SEND` (`libssh2.h`).
+pub const LIBSSH2_ERROR_SOCKET_SEND: i32 = -7;
+/// `LIBSSH2_ERROR_SOCKET_DISCONNECT` (`libssh2.h`).
+pub const LIBSSH2_ERROR_SOCKET_DISCONNECT: i32 = -13;
+/// `LIBSSH2_ERROR_SOCKET_TIMEOUT` (`libssh2.h`).
+pub const LIBSSH2_ERROR_SOCKET_TIMEOUT: i32 = -30;
 /// `LIBSSH2_ERROR_SFTP_PROTOCOL` (`libssh2.h`).
 pub const LIBSSH2_ERROR_SFTP_PROTOCOL: i32 = -31;
+/// `LIBSSH2_ERROR_BAD_USE` (`libssh2.h`).
+pub const LIBSSH2_ERROR_BAD_USE: i32 = -39;
+/// `LIBSSH2_ERROR_SOCKET_RECV` (`libssh2.h`).
+pub const LIBSSH2_ERROR_SOCKET_RECV: i32 = -43;
 /// `LIBSSH2_ERROR_FILE` (`libssh2.h`), returned at the end of a directory listing.
 pub const LIBSSH2_ERROR_FILE: i32 = -16;
 
@@ -61,6 +94,10 @@ pub const FX_FAILURE: i32 = 4;
 pub const FX_BAD_MESSAGE: i32 = 5;
 /// `LIBSSH2_FX_PERMISSION_DENIED`.
 pub const FX_PERMISSION_DENIED: i32 = 3;
+/// `LIBSSH2_FX_NO_CONNECTION`.
+pub const FX_NO_CONNECTION: i32 = 6;
+/// `LIBSSH2_FX_CONNECTION_LOST`.
+pub const FX_CONNECTION_LOST: i32 = 7;
 /// `LIBSSH2_FX_FILE_ALREADY_EXISTS`.
 pub const FX_FILE_ALREADY_EXISTS: i32 = 11;
 
@@ -205,12 +242,189 @@ pub struct SftpParam {
     pub known_hosts: Vec<String>,
 }
 
+/// An open file handle over an SFTP connection (`LIBSSH2_SFTP_HANDLE`).
+///
+/// The driver holds handles as trait objects so the connection can be replaced underneath them
+/// (see [`SftpSession::reconnect`]) and so the retry model can be exercised with a stub connection.
+pub trait SftpFile: Send {
+    /// `libssh2_sftp_read` / `libssh2_sftp_readdir_ex` (`read.c:126`, `storage.c:824`).
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// `libssh2_sftp_write` (`write.c:132`).
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+    /// `libssh2_sftp_seek64` (`read.c:81`).
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64>;
+    /// `libssh2_sftp_fsync` (`write.c:258`).
+    fn fsync(&mut self) -> Result<(), ssh2::Error>;
+    /// `libssh2_sftp_close` / `libssh2_sftp_closedir` (`read.c:203`, `write.c:278`, `storage.c:841`).
+    fn close(&mut self) -> Result<(), ssh2::Error>;
+    /// `libssh2_sftp_readdir_ex` (`storage.c:824`).
+    fn readdir(&mut self) -> Result<(std::path::PathBuf, ssh2::FileStat), ssh2::Error>;
+}
+
+impl SftpFile for ssh2::File {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(self, buf)
+    }
+
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(self, buf)
+    }
+
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(self, pos)
+    }
+
+    fn fsync(&mut self) -> Result<(), ssh2::Error> {
+        ssh2::File::fsync(self)
+    }
+
+    fn close(&mut self) -> Result<(), ssh2::Error> {
+        ssh2::File::close(self)
+    }
+
+    fn readdir(&mut self) -> Result<(std::path::PathBuf, ssh2::FileStat), ssh2::Error> {
+        ssh2::File::readdir(self)
+    }
+}
+
+/// The SFTP operations the driver needs from a connected session.
+///
+/// This is the seam that makes the connection-generation retry model testable: the real
+/// implementation wraps `ssh2::Sftp`, while a stub can simulate a server that drops the connection
+/// between two operations.
+pub trait SftpConnection: Send + Sync {
+    /// `libssh2_sftp_open_ex(..., LIBSSH2_SFTP_OPENFILE)` with `LIBSSH2_FXF_READ` (`read.c:54`).
+    fn open_read(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error>;
+    /// `libssh2_sftp_open_ex(..., LIBSSH2_SFTP_OPENFILE)` with `CREAT | WRITE | TRUNC` (`write.c:47`).
+    fn open_write(&self, path: &str, mode: u32) -> Result<Box<dyn SftpFile>, ssh2::Error>;
+    /// `libssh2_sftp_open_ex(..., LIBSSH2_SFTP_OPENDIR)` (`storage.c:764`).
+    fn opendir(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error>;
+    /// `libssh2_sftp_stat_ex` with `STAT`/`LSTAT` (`storage.c:547`).
+    fn stat(&self, path: &str, follow: bool) -> Result<ssh2::FileStat, ssh2::Error>;
+    /// `libssh2_sftp_symlink_ex(..., LIBSSH2_SFTP_READLINK)` (`storage.c:611`).
+    fn readlink(&self, path: &str) -> Result<std::path::PathBuf, ssh2::Error>;
+    /// `libssh2_sftp_mkdir_ex` (`storage.c:986`).
+    fn mkdir(&self, path: &str, mode: u32) -> Result<(), ssh2::Error>;
+    /// `libssh2_sftp_rmdir_ex` (`storage.c:1128`).
+    fn rmdir(&self, path: &str) -> Result<(), ssh2::Error>;
+    /// `libssh2_sftp_unlink_ex` (`storage.c:886`, `write.c:179`).
+    fn unlink(&self, path: &str) -> Result<(), ssh2::Error>;
+    /// `libssh2_sftp_rename_ex` with `OVERWRITE | ATOMIC | NATIVE` (`write.c:215`).
+    fn rename(&self, from: &str, to: &str) -> Result<(), ssh2::Error>;
+}
+
+/// Opens a connection for a session (`storageSftpOpen`, `storage.c:1276`).
+///
+/// A new connection is created on the first connect and again on every [`SftpSession::reconnect`].
+pub trait SftpConnector: Send + Sync {
+    /// Open a socket, handshake, verify the host key, authenticate and init the SFTP subsystem.
+    fn connect(&self, param: &SftpParam) -> Result<Box<dyn SftpConnection>, Error>;
+}
+
+/// The real connector: libssh2 over TCP (`storageSftpOpen`).
+#[derive(Debug)]
+pub struct Ssh2Connector;
+
+impl SftpConnector for Ssh2Connector {
+    fn connect(&self, param: &SftpParam) -> Result<Box<dyn SftpConnection>, Error> {
+        let session = open_session(param)?;
+        check_host_key(&session, param)?;
+        authenticate(&session, param)?;
+        let sftp = session.sftp().map_err(|e| {
+            let rc = session_code(&e);
+            if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
+                Error::throw(
+                    error_type("service"),
+                    "timeout during init of libssh2_sftp session",
+                )
+            } else {
+                eval_ssh2("service", "unable to init libssh2_sftp session", &e, None)
+            }
+        })?;
+        Ok(Box::new(Ssh2Connection { sftp }))
+    }
+}
+
+/// The real [`SftpConnection`], wrapping `ssh2::Sftp`.
+struct Ssh2Connection {
+    sftp: Sftp,
+}
+
+impl SftpConnection for Ssh2Connection {
+    fn open_read(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.sftp
+            .open_mode(
+                Path::new(path),
+                ssh2::OpenFlags::READ,
+                0,
+                ssh2::OpenType::File,
+            )
+            .map(|f| Box::new(f) as Box<dyn SftpFile>)
+    }
+
+    fn open_write(&self, path: &str, mode: u32) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.sftp
+            .open_mode(
+                Path::new(path),
+                ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE,
+                mode as i32,
+                ssh2::OpenType::File,
+            )
+            .map(|f| Box::new(f) as Box<dyn SftpFile>)
+    }
+
+    fn opendir(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.sftp
+            .opendir(Path::new(path))
+            .map(|f| Box::new(f) as Box<dyn SftpFile>)
+    }
+
+    fn stat(&self, path: &str, follow: bool) -> Result<ssh2::FileStat, ssh2::Error> {
+        if follow {
+            self.sftp.stat(Path::new(path))
+        } else {
+            self.sftp.lstat(Path::new(path))
+        }
+    }
+
+    fn readlink(&self, path: &str) -> Result<std::path::PathBuf, ssh2::Error> {
+        self.sftp.readlink(Path::new(path))
+    }
+
+    fn mkdir(&self, path: &str, mode: u32) -> Result<(), ssh2::Error> {
+        self.sftp.mkdir(Path::new(path), mode as i32)
+    }
+
+    fn rmdir(&self, path: &str) -> Result<(), ssh2::Error> {
+        self.sftp.rmdir(Path::new(path))
+    }
+
+    fn unlink(&self, path: &str) -> Result<(), ssh2::Error> {
+        self.sftp.unlink(Path::new(path))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), ssh2::Error> {
+        self.sftp.rename(Path::new(from), Path::new(to), None)
+    }
+}
+
+/// The current connection and its generation id.
+struct SftpInner {
+    conn: Box<dyn SftpConnection>,
+    /// Connection id, incremented when the session is replaced (`storageSftpConnFree`, `82c0182fb56f`).
+    conn_id: u32,
+}
+
 /// An open SFTP session over libssh2.
 ///
-/// Holds only the `ssh2::Sftp` handle: it owns the session (and the socket) through an internal
-/// reference count, so the socket stays open for the lifetime of the SFTP subsystem.
+/// The session owns the current connection behind a mutex so it can be replaced by
+/// [`reconnect`](SftpSession::reconnect) after the server drops an idle connection. Every handle
+/// records the connection id it was opened on; a handle from a lost connection is rejected rather
+/// than used (upstream `82c0182fb56f`).
 pub struct SftpSession {
-    sftp: Sftp,
+    param: SftpParam,
+    connector: Box<dyn SftpConnector>,
+    inner: Mutex<SftpInner>,
 }
 
 impl std::fmt::Debug for SftpSession {
@@ -226,98 +440,215 @@ impl SftpSession {
     /// # Errors
     /// On a connect/handshake/authentication/subsystem failure, with upstream's error text.
     pub fn connect(param: &SftpParam) -> Result<Self, Error> {
-        let session = open_session(param)?;
-        check_host_key(&session, param)?;
-        authenticate(&session, param)?;
-        let sftp = session.sftp().map_err(|e| {
-            let rc = session_code(&e);
-            if rc == LIBSSH2_ERROR_EAGAIN || rc == LIBSSH2_ERROR_TIMEOUT {
-                Error::throw(
-                    error_type("service"),
-                    "timeout during init of libssh2_sftp session",
-                )
-            } else {
-                eval_ssh2("service", "unable to init libssh2_sftp session", &e, None)
-            }
-        })?;
-        Ok(SftpSession { sftp })
+        Self::connect_with(param, Box::new(Ssh2Connector))
+    }
+
+    /// Connect through a caller-supplied connector.
+    ///
+    /// The real driver uses [`SftpSession::connect`]; this entry point lets a test drive the retry
+    /// model with a stub connection.
+    pub fn connect_with(
+        param: &SftpParam,
+        connector: Box<dyn SftpConnector>,
+    ) -> Result<Self, Error> {
+        let conn = connector.connect(param)?;
+        Ok(SftpSession {
+            param: param.clone(),
+            connector,
+            inner: Mutex::new(SftpInner { conn, conn_id: 0 }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SftpInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The id of the current connection (`storageSftpConnId`, `82c0182fb56f`).
+    #[must_use]
+    pub fn conn_id(&self) -> u32 {
+        self.lock().conn_id
+    }
+
+    /// Replace the current connection with a fresh one and increment the connection id
+    /// (`storageSftpReopen`, `storage.c:1545`).
+    ///
+    /// # Errors
+    /// If the new connection cannot be opened.
+    pub fn reconnect(&self) -> Result<(), Error> {
+        let conn = self.connector.connect(&self.param)?;
+        let mut inner = self.lock();
+        inner.conn = conn;
+        inner.conn_id = inner.conn_id.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Run `f` against the current connection.
+    ///
+    /// The connection is only borrowed for the duration of the call, so a handle returned from `f`
+    /// stays valid after a later [`reconnect`](SftpSession::reconnect) until it is used again.
+    pub fn with_conn<T>(&self, f: impl FnOnce(&dyn SftpConnection) -> T) -> T {
+        f(self.lock().conn.as_ref())
     }
 
     /// Open a file for reading (`LIBSSH2_FXF_READ`, `read.c:54`).
-    pub fn open_read(&self, path: &str) -> Result<ssh2::File, ssh2::Error> {
-        self.sftp.open_mode(
-            Path::new(path),
-            ssh2::OpenFlags::READ,
-            0,
-            ssh2::OpenType::File,
-        )
+    pub fn open_read(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.with_conn(|c| c.open_read(path))
     }
 
     /// Open a file for writing with upstream's flags (`LIBSSH2_FXF_CREAT | WRITE | TRUNC`,
     /// `write.c:47`) and the file mode as `ATTR_PERMISSIONS`.
-    pub fn open_write(&self, path: &str, mode: u32) -> Result<ssh2::File, ssh2::Error> {
-        self.sftp.open_mode(
-            Path::new(path),
-            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE,
-            mode as i32,
-            ssh2::OpenType::File,
-        )
+    pub fn open_write(&self, path: &str, mode: u32) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.with_conn(|c| c.open_write(path, mode))
     }
 
     /// `libssh2_sftp_mkdir_ex` (`storage.c:986`).
     pub fn mkdir(&self, path: &str, mode: u32) -> Result<(), ssh2::Error> {
-        self.sftp.mkdir(Path::new(path), mode as i32)
+        self.with_conn(|c| c.mkdir(path, mode))
     }
 
     /// `libssh2_sftp_rmdir_ex` (`storage.c:1128`).
     pub fn rmdir(&self, path: &str) -> Result<(), ssh2::Error> {
-        self.sftp.rmdir(Path::new(path))
+        self.with_conn(|c| c.rmdir(path))
     }
 
     /// `libssh2_sftp_unlink_ex` (`storage.c:886`, `write.c:179`).
     pub fn unlink(&self, path: &str) -> Result<(), ssh2::Error> {
-        self.sftp.unlink(Path::new(path))
+        self.with_conn(|c| c.unlink(path))
     }
 
     /// `libssh2_sftp_rename_ex` with `OVERWRITE | ATOMIC | NATIVE` (`write.c:215`).
     pub fn rename(&self, from: &str, to: &str) -> Result<(), ssh2::Error> {
-        self.sftp.rename(Path::new(from), Path::new(to), None)
+        self.with_conn(|c| c.rename(from, to))
     }
 
     /// `libssh2_sftp_stat_ex` with `STAT`/`LSTAT` (`storage.c:547`).
     pub fn stat(&self, path: &str, follow: bool) -> Result<ssh2::FileStat, ssh2::Error> {
-        if follow {
-            self.sftp.stat(Path::new(path))
-        } else {
-            self.sftp.lstat(Path::new(path))
-        }
+        self.with_conn(|c| c.stat(path, follow))
     }
 
     /// `libssh2_sftp_symlink_ex(..., LIBSSH2_SFTP_READLINK)` (`storage.c:611`).
     pub fn readlink(&self, path: &str) -> Result<std::path::PathBuf, ssh2::Error> {
-        self.sftp.readlink(Path::new(path))
+        self.with_conn(|c| c.readlink(path))
     }
 
     /// `libssh2_sftp_open_ex(..., LIBSSH2_SFTP_OPENDIR)` (`storage.c:764`).
-    pub fn opendir(&self, path: &str) -> Result<ssh2::File, ssh2::Error> {
-        self.sftp.opendir(Path::new(path))
+    pub fn opendir(&self, path: &str) -> Result<Box<dyn SftpFile>, ssh2::Error> {
+        self.with_conn(|c| c.opendir(path))
     }
+}
 
-    /// `libssh2_sftp_readdir_ex` to the terminating `LIBSSH2_ERROR_FILE` (`storage.c:803`).
-    pub fn readdir(&self, dir: &mut ssh2::File) -> Result<Vec<(String, ssh2::FileStat)>, Error> {
-        let mut result = Vec::new();
-        loop {
-            match dir.readdir() {
-                Ok((name, stat)) => {
-                    result.push((name.to_string_lossy().into_owned(), stat));
-                }
-                Err(e) if session_code(&e) == LIBSSH2_ERROR_FILE => break,
-                Err(e) => {
-                    return Err(eval_ssh2("path-open", "unable to list file info", &e, None));
-                }
+/// Read a directory to the terminating `LIBSSH2_ERROR_FILE` (`storage.c:824-870`).
+///
+/// With `c9e228293967` a readdir that times out or fails throws instead of returning a partial
+/// list: `LIBSSH2_ERROR_EAGAIN` is a `FileReadError` timeout, any other negative result is a
+/// `PathOpenError` carrying `STORAGE_ERROR_LIST_INFO`.
+pub fn readdir(dir: &mut dyn SftpFile, path: &str) -> Result<Vec<(String, ssh2::FileStat)>, Error> {
+    let mut result = Vec::new();
+    loop {
+        match dir.readdir() {
+            Ok((name, stat)) => result.push((name.to_string_lossy().into_owned(), stat)),
+            Err(e) if session_code(&e) == LIBSSH2_ERROR_FILE => break,
+            Err(e)
+                if session_code(&e) == LIBSSH2_ERROR_EAGAIN
+                    || session_code(&e) == LIBSSH2_ERROR_TIMEOUT =>
+            {
+                return Err(Error::throw(
+                    error_type("file-read"),
+                    format!("timeout reading directory '{path}'"),
+                ));
+            }
+            Err(e) => {
+                return Err(eval_ssh2(
+                    "path-open",
+                    &format!("unable to list file info for path '{path}'"),
+                    &e,
+                    None,
+                ));
             }
         }
-        Ok(result)
+    }
+    Ok(result)
+}
+
+/// Is the libssh2 error a sign that the connection to the server has been lost?
+/// (`storageSftpConnLost`, `storage.c:1201`).
+///
+/// Socket-level errors always mean the connection is gone. `LIBSSH2_ERROR_TIMEOUT` and
+/// `LIBSSH2_ERROR_EAGAIN` on an open mean the server did not respond before the timeout, so the
+/// session is no longer usable even when the socket is connected and keepalives are arriving
+/// (`a74da1d6b35a`). `LIBSSH2_ERROR_SOCKET_SEND` is treated as lost on an open because the queued
+/// keepalives make the send fail (`cf3b424a40db`). An sftp protocol error is ambiguous in general,
+/// but on an open a generic failure or explicit connection-lost status means the session is no
+/// longer usable.
+#[must_use]
+pub fn conn_lost(err: &ssh2::Error) -> bool {
+    match err.code() {
+        ErrorCode::Session(rc) => matches!(
+            rc,
+            LIBSSH2_ERROR_SOCKET_RECV
+                | LIBSSH2_ERROR_SOCKET_SEND
+                | LIBSSH2_ERROR_SOCKET_TIMEOUT
+                | LIBSSH2_ERROR_SOCKET_DISCONNECT
+                | LIBSSH2_ERROR_BAD_USE
+                | LIBSSH2_ERROR_TIMEOUT
+                | LIBSSH2_ERROR_EAGAIN
+        ),
+        ErrorCode::SFTP(fx) => matches!(fx, FX_FAILURE | FX_CONNECTION_LOST | FX_NO_CONNECTION),
+    }
+}
+
+/// Bounds the total wait across consecutive `LIBSSH2_ERROR_EAGAIN` results to the configured
+/// `io-timeout` (`storageSftpWaitFd` with `c9e228293967`).
+///
+/// Upstream's own wait loop restarted the full timeout on every call, so a server that sent
+/// keepalives faster than `io-timeout` could keep a stalled operation waiting forever. The fix
+/// starts the deadline on the first `EAGAIN` and ends it on any other result, so an operation that
+/// makes progress can run longer than the timeout while a stalled one cannot.
+///
+/// The port leaves libssh2 in blocking mode, where libssh2 performs the equivalent bounded wait
+/// internally, so this type is the model of that accounting and is exercised directly.
+#[derive(Debug)]
+pub struct WaitTimer {
+    timeout_ms: u64,
+    wait_end: u64,
+}
+
+impl WaitTimer {
+    /// A timer that bounds each wait to `timeout_ms`.
+    #[must_use]
+    pub fn new(timeout_ms: u64) -> Self {
+        WaitTimer {
+            timeout_ms,
+            wait_end: 0,
+        }
+    }
+
+    /// The deadline of the current wait, or 0 when no wait is active (`StorageSftp.waitEnd`).
+    #[must_use]
+    pub fn wait_end(&self) -> u64 {
+        self.wait_end
+    }
+
+    /// Account for a libssh2 result at time `now_ms`.
+    ///
+    /// Returns `true` when the caller should wait for the socket (`EAGAIN`). Any other result ends
+    /// the wait, including a completed call.
+    pub fn account(&mut self, rc: i64, now_ms: u64) -> bool {
+        if rc != i64::from(LIBSSH2_ERROR_EAGAIN) {
+            self.wait_end = 0;
+            return false;
+        }
+
+        if self.wait_end == 0 {
+            self.wait_end = now_ms.saturating_add(self.timeout_ms);
+        }
+
+        if now_ms >= self.wait_end {
+            self.wait_end = 0;
+            return false;
+        }
+
+        true
     }
 }
 

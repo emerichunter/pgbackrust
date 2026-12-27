@@ -7,12 +7,12 @@
 //! because the `ssh2` crate's `Read` implementation drops the libssh2 code when it converts the
 //! error to `std::io::Error`; see [`super::session`].
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::sync::Arc;
 
 use crate_error::{Error, error_type};
 
-use super::session::SftpSession;
+use super::session::{SftpFile, SftpSession, conn_lost};
 
 /// Maximum bytes requested per read; the storage layer's buffer size.
 const READ_CHUNK: usize = 32 * 1024;
@@ -26,7 +26,9 @@ pub struct SftpRead {
     name: String,
     offset: u64,
     limit: Option<u64>,
-    handle: Option<ssh2::File>,
+    handle: Option<Box<dyn SftpFile>>,
+    /// Id of the connection the handle was opened on (`StorageReadSftp.connId`, `82c0182fb56f`).
+    conn_id: u32,
     current: u64,
     eof: bool,
 }
@@ -51,6 +53,7 @@ impl SftpRead {
             offset,
             limit,
             handle: None,
+            conn_id: 0,
             current: 0,
             eof: false,
         }
@@ -58,38 +61,52 @@ impl SftpRead {
 
     /// Open the file. Returns `false` when the file is missing, matching upstream
     /// `storageReadSftpOpen()` (which reports missing to the caller rather than throwing).
+    ///
+    /// The open is retried once on a fresh session when the connection was lost
+    /// (`storageReadSftpOpen`, `read.c:46-75`).
     pub fn open(&mut self) -> Result<bool, Error> {
-        let mut file = match self.session.open_read(&self.name) {
-            Ok(file) => file,
-            Err(e) if super::session::is_sftp_code(&e, super::session::FX_NO_SUCH_FILE) => {
-                return Ok(false);
-            }
-            Err(e) => {
-                return Err(super::session::eval_ssh2(
-                    "file-open",
-                    &format!("unable to open file '{}' for read", self.name),
-                    &e,
-                    None,
-                ));
-            }
-        };
+        let mut retry = 0;
+        loop {
+            let result = self.session.open_read(&self.name);
 
-        // Seek to offset; libssh2_sftp_seek64 is a local file-pointer move (read.c:79).
-        if self.offset != 0 {
-            file.seek(SeekFrom::Start(self.offset)).map_err(|e| {
-                Error::throw(
-                    error_type("file-open"),
-                    format!(
-                        "unable to seek to {} in file '{}': {e}",
-                        self.offset, self.name
-                    ),
-                )
-            })?;
+            let mut file = match result {
+                Ok(file) => file,
+                Err(e) => {
+                    if retry == 0 && conn_lost(&e) {
+                        self.session.reconnect()?;
+                        retry += 1;
+                        continue;
+                    }
+                    if super::session::is_sftp_code(&e, super::session::FX_NO_SUCH_FILE) {
+                        return Ok(false);
+                    }
+                    return Err(super::session::eval_ssh2(
+                        "file-open",
+                        &format!("unable to open file '{}' for read", self.name),
+                        &e,
+                        None,
+                    ));
+                }
+            };
+
+            // Seek to offset; libssh2_sftp_seek64 is a local file-pointer move (read.c:79).
+            if self.offset != 0 {
+                file.seek(SeekFrom::Start(self.offset)).map_err(|e| {
+                    Error::throw(
+                        error_type("file-open"),
+                        format!(
+                            "unable to seek to {} in file '{}': {e}",
+                            self.offset, self.name
+                        ),
+                    )
+                })?;
+            }
+
+            self.conn_id = self.session.conn_id();
+            self.handle = Some(file);
+            self.current = 0;
+            return Ok(true);
         }
-
-        self.handle = Some(file);
-        self.current = 0;
-        Ok(true)
     }
 
     /// Has EOF been reached?
@@ -100,11 +117,20 @@ impl SftpRead {
 
     /// Read the next chunk, appending to `out`. Returns the number of bytes appended.
     ///
-    /// Reproduces `storageReadSftp()`: expected bytes are capped by the limit, the read loops
-    /// until the buffer is full or EOF, and a short read or a reached limit marks EOF.
+    /// Reproduces `storageReadSftp()`: a stale handle from a lost connection is rejected, expected
+    /// bytes are capped by the limit, the read loops until the buffer is full or EOF, and a short
+    /// read or a reached limit marks EOF.
     pub fn read_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
         if self.eof {
             return Ok(0);
+        }
+
+        // Error when the connection the handle was opened on has been lost (read.c:110).
+        if self.conn_id != self.session.conn_id() {
+            return Err(Error::throw(
+                error_type("file-read"),
+                format!("unable to read '{}': connection was lost", self.name),
+            ));
         }
 
         let file = self.handle.as_mut().ok_or_else(|| {
@@ -145,8 +171,15 @@ impl SftpRead {
     }
 
     /// Close the file (`storageReadSftpClose`).
+    ///
+    /// The close is skipped when the connection the handle was opened on has been lost
+    /// (`read.c:201`, `82c0182fb56f`): the server-side handle is already gone.
     pub fn close(&mut self) -> Result<(), Error> {
         if let Some(mut file) = self.handle.take() {
+            if self.conn_id != self.session.conn_id() {
+                return Ok(());
+            }
+
             file.close().map_err(|e| {
                 let (rc, sftp) = super::session::split_code(&e);
                 if rc == super::session::LIBSSH2_ERROR_EAGAIN

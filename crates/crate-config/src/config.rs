@@ -67,7 +67,9 @@ pub enum CfgValue {
     Int(i64),
     Str(String),
     StringId(u64),
-    /// Not stored as real KeyValue/List in this round; value is the raw string.
+    /// A `type: list` option's values, in the order they were supplied (`cfgOptionIdxLst`).
+    List(Vec<String>),
+    /// Not stored as real KeyValue in this round; value is the raw string.
     Raw(String),
 }
 
@@ -444,6 +446,7 @@ fn display_variant(
             }
             Some(id.to_string())
         }
+        CfgValue::List(values) => Some(values.join(", ")),
         CfgValue::Raw(s) => Some(s.clone()),
     }
 }
@@ -543,6 +546,7 @@ fn cfg_option_idx_internal(
             ConfigOptionDataType::Integer => CfgValue::Int(0),
             ConfigOptionDataType::String => CfgValue::Str(String::new()),
             ConfigOptionDataType::StringId => CfgValue::StringId(0),
+            ConfigOptionDataType::List => CfgValue::List(Vec::new()),
             _ => panic!("null value for non-nullable type {:?}", type_req),
         }
     }
@@ -686,8 +690,11 @@ pub fn cfg_option_kv_null(opt: ConfigOption) -> Option<String> {
 }
 
 #[must_use]
-pub fn cfg_option_idx_lst(_opt: ConfigOption, _idx: usize) -> Vec<String> {
-    Vec::new()
+pub fn cfg_option_idx_lst(opt: ConfigOption, idx: usize) -> Vec<String> {
+    match cfg_option_idx_internal(opt, idx, ConfigOptionDataType::List, true) {
+        CfgValue::List(values) => values,
+        _ => Vec::new(),
+    }
 }
 
 #[must_use]
