@@ -206,6 +206,28 @@ pub fn cfg_load_update_option() {
         }
     }
 
+    // ---- warn when repo-retention-incr-type is set but repo-retention-incr is not ----
+    if !cfg_command_help() && cfg_option_valid(ConfigOption::RepoRetentionIncrType) {
+        let repo_total = cfg_option_group_idx_total(ConfigOptionGroup::Repo);
+        for opt_idx in 0..repo_total {
+            if cfg_option_idx_source(ConfigOption::RepoRetentionIncrType, opt_idx)
+                != ConfigSource::Default
+                && !cfg_option_idx_test(ConfigOption::RepoRetentionIncr, opt_idx)
+            {
+                let _ = crate_log::log_warn(
+                    "config/load",
+                    "cfgLoadUpdateOption",
+                    &format!(
+                        "option '{}' is not set for '{}={}', incremental backups will only expire with the backups they depend on",
+                        cfg_option_idx_name(ConfigOption::RepoRetentionIncr, opt_idx),
+                        cfg_option_idx_name(ConfigOption::RepoRetentionIncrType, opt_idx),
+                        cfg_option_idx_display(ConfigOption::RepoRetentionIncrType, opt_idx),
+                    ),
+                );
+            }
+        }
+    }
+
     // ---- archive retention settings ----
     if cfg_option_valid(ConfigOption::RepoRetentionArchive) {
         let repo_total = cfg_option_group_idx_total(ConfigOptionGroup::Repo);

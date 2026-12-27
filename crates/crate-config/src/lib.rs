@@ -10,7 +10,7 @@
 //! which this module includes. The generated code provides:
 //!
 //! - [`ConfigCommand`] — enum of all 23 pgBackRest commands with [`Display`] returning the YAML name.
-//! - [`ConfigOption`] — enum of all 209 pgBackRest options with [`Display`] returning the YAML name.
+//! - [`ConfigOption`] — enum of all 211 pgBackRest options with [`Display`] returning the YAML name.
 //! - [`ConfigOptionType`] — type tag for each option value type.
 //! - [`OptionMeta`] — static array indexed by [`ConfigOption`] discriminant, carrying type,
 //!   default value, min/max range, and boolean flags (negate, reset, internal, secure).

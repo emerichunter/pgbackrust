@@ -1,9 +1,9 @@
 ####################################################################################################################################
 # PgBackRust vendored copy of upstream pgBackRest build/config.yaml
 #
-# Upstream commit: 1d7f3846367e
-#   (restore-sync-method added by 1654bf406 "Add syncfs restore synchronization
-#    method"; the declaration is otherwise unchanged since 8a4119022064.)
+# Upstream commit: 3e8d46b14144
+#   (repo-retention-incr and repo-retention-incr-type added by 3e8d46b14144
+#    "Add configurable retention for incremental backups".)
 #
 # This file is the unmodified upstream declaration, reproduced under the
 # MIT License (pgBackRest is MIT-licensed). It is data, not code.
@@ -1949,6 +1949,32 @@ option:
       main: {}
     deprecate:
       retention-diff: {}
+
+  repo-retention-incr-type:
+    section: global
+    group: repo
+    type: string-id
+    default: full
+    allow-list:
+      - full
+      - diff
+    command:
+      backup: {}
+      expire: {}
+    command-role:
+      main: {}
+
+  repo-retention-incr:
+    section: global
+    group: repo
+    type: integer
+    required: false
+    allow-range: [1, 9999999]
+    command:
+      backup: {}
+      expire: {}
+    command-role:
+      main: {}
 
   repo-retention-archive-type:
     section: global

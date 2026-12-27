@@ -1,7 +1,7 @@
 //! Byte-for-byte differential for the `help` command against the reference pgBackRest binary.
 //!
 //! The reference binary for this round is built from the same upstream commit as the ported
-//! configuration and help snapshots (`1d7f3846367e`, which added `restore-sync-method`): the option
+//! configuration and help snapshots (`3e8d46b14144`, which added `repo-retention-incr`): the option
 //! set, the default values and the help text all come from that declaration, so the oracle must be
 //! at that commit or the comparison measures drift rather than rendering. The older
 //! `pgbackrest-oracle-8a411902` predates the option, so `help restore` cannot be compared against

@@ -68,6 +68,9 @@ const RETENTION_FULL_TYPE_TIME: u32 = 1;
 /// `[repo-retention-archive-type]` value `full` (string-id 0; `diff` is 1, `incr` is 2).
 const BACKUP_TYPE_FULL_ID: u64 = 0;
 
+/// `[repo-retention-incr-type]` value `diff` (string-id 1; `full` is 0).
+const REPO_RETENTION_INCR_TYPE_DIFF_ID: u64 = 1;
+
 /// Seconds in a day, matching `SEC_PER_DAY`.
 const SEC_PER_DAY: u64 = 86_400;
 
@@ -614,6 +617,54 @@ fn expire_diff_backup(info: &mut InfoBackup, repo_idx: usize, dry_run: bool) -> 
         let expired = expire_backup(info, label, repo_idx, dry_run);
         result += expired.len() as u32;
         log_expired("diff", repo_idx, &expired);
+    }
+    Ok(result)
+}
+
+/// Expire incremental backups beyond `--repo-retention-incr` (`expireIncrBackup`).
+///
+/// Counts the retained full backups (plus differentials when `--repo-retention-incr-type=diff`,
+/// where fulls count as differentials) and expires every incremental older than the cutoff label,
+/// leaving the full or differential they depend on in place. It runs after full and differential
+/// retention so already-expired backups are not counted, and is skipped under `--set` by the
+/// caller.
+fn expire_incr_backup(info: &mut InfoBackup, repo_idx: usize, dry_run: bool) -> Result<u32> {
+    let retention = if cfg_option_idx_test(ConfigOption::RepoRetentionIncr, repo_idx) {
+        cfg_option_idx_uint(ConfigOption::RepoRetentionIncr, repo_idx)
+    } else {
+        0
+    };
+    if retention == 0 {
+        return Ok(0);
+    }
+
+    // Full backups count for retention; differentials too when -incr-type=diff.
+    let retention_list = label_list(
+        info,
+        true,
+        cfg_option_idx_str_id(ConfigOption::RepoRetentionIncrType, repo_idx)
+            == REPO_RETENTION_INCR_TYPE_DIFF_ID,
+        false,
+        false,
+    );
+    if retention_list.len() <= retention as usize {
+        return Ok(0);
+    }
+
+    // The oldest backup retained; incrementals older than it are expired.
+    let retention_label = &retention_list[retention_list.len() - retention as usize];
+    let current_list = label_list(info, false, false, true, false);
+
+    let mut result = 0;
+    for label in &current_list {
+        // Skip if retained or already expired as a dependent of a prior incremental.
+        if label.as_str() > retention_label.as_str() || !info.label_exists(&s(label)) {
+            continue;
+        }
+
+        let expired = expire_backup(info, label, repo_idx, dry_run);
+        result += expired.len() as u32;
+        log_expired("incr", repo_idx, &expired);
     }
     Ok(result)
 }
@@ -1761,6 +1812,9 @@ HINT: run the info command and confirm the backup is listed"
 
     if !ctx.adhoc_label.is_some() {
         expire_diff_backup(info, repo_idx, ctx.dry_run)?;
+
+        // Expire incrementals after full and differential backups.
+        expire_incr_backup(info, repo_idx, ctx.dry_run)?;
     }
 
     if !ctx.dry_run {

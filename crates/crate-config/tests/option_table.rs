@@ -3,7 +3,7 @@
 //!
 //! The test parses `/root/pgbackrest/src/config/config.auto.h` to extract
 //! option names (`CFGOPT_*` defines) and command names (`CFGCMD_*` defines),
-//! then cross-checks every entry in the generated tables. All 209 options and
+//! then cross-checks every entry in the generated tables. All 211 options and
 //! 23 commands are verified — not a sample. If the header cannot be parsed
 //! the test panics rather than skipping.
 
@@ -272,7 +272,7 @@ fn clean_default(raw: &str) -> String {
 
 #[test]
 fn test_option_count() {
-    assert_eq!(OPTIONS.len(), 209, "expected 209 options");
+    assert_eq!(OPTIONS.len(), 211, "expected 211 options");
     assert_eq!(COMMANDS.len(), 23, "expected 23 commands");
 }
 
@@ -281,12 +281,12 @@ fn read_upstream_auto_h() -> String {
         .arg("-C")
         .arg("/root/pgbackrest")
         .arg("show")
-        .arg("8a4119022064:src/config/config.auto.h")
+        .arg("3e8d46b14144:src/config/config.auto.h")
         .output()
         .expect("FAIL: cannot run `git show` to read upstream config.auto.h");
 
     if !output.status.success() {
-        panic!("FAIL: `git show 8a4119022064:src/config/config.auto.h` failed");
+        panic!("FAIL: `git show 3e8d46b14144:src/config/config.auto.h` failed");
     }
 
     String::from_utf8(output.stdout).expect("auto.h from git is not valid UTF-8")
@@ -297,7 +297,7 @@ fn test_option_names_contain_auto_h() {
     let auto_h = read_upstream_auto_h();
 
     let header_opts = parse_header_option_names(&auto_h);
-    // config.auto.h has ~103 option defines; the Rust table has 208 because
+    // config.auto.h has ~103 option defines; the Rust table has 211 because
     // many options (e.g. repo1-host, pg1-path) are generated from the YAML
     // with per-index variants that don't get their own #define.
     assert!(
@@ -511,6 +511,30 @@ fn test_new_options_from_8a4119022() {
             actual
         );
     }
+}
+
+/// Verify the two options added in upstream commit 3e8d46b14144 (incremental retention) are
+/// present with the expected type, default and range.
+#[test]
+fn test_new_options_from_3e8d46b14144() {
+    let find = |name: &str| -> &OptionDef {
+        OPTIONS
+            .iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("option '{}' not found", name))
+    };
+
+    let incr_type = find("repo-retention-incr-type");
+    assert_eq!(incr_type.opt_type, "string-id");
+    assert_eq!(incr_type.default, Some("full"));
+    assert_eq!(incr_type.group, Some("repo"));
+
+    let incr = find("repo-retention-incr");
+    assert_eq!(incr.opt_type, "integer");
+    assert_eq!(incr.default, None);
+    assert_eq!(incr.required, Some(false));
+    assert_eq!(incr.allow_range, Some("[1, 9999999]"));
+    assert_eq!(incr.group, Some("repo"));
 }
 
 #[test]

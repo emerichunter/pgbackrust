@@ -145,6 +145,10 @@ Repository Options:
   --repo-retention-full-type          retention type for full backups
                                       [default=count]
   --repo-retention-history            days of backup history manifests to retain
+  --repo-retention-incr               number of full or differential backups to
+                                      retain incremental backups for
+  --repo-retention-incr-type          backup type for incremental retention
+                                      [default=full]
   --repo-s3-bucket                    S3 repository bucket
   --repo-s3-endpoint                  S3 repository endpoint
   --repo-s3-key                       S3 repository access key

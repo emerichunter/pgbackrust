@@ -392,6 +392,435 @@ fn an_invalid_set_label_is_rejected() {
     );
 }
 
+// ── Incremental retention ────────────────────────────────────────────────────────────────────────
+
+/// The upstream `expireIncrBackup()` fixture: a full, two incrementals and a differential on it,
+/// a dependent incremental on the differential, and a second full.
+fn build_incr_fixture(root: &Path) -> PathBuf {
+    const TS_START: i64 = 1_542_640_898;
+    const TS_STOP: i64 = 1_542_640_911;
+    build_repo(
+        root,
+        &[
+            backup_data(
+                "20181119-152138F",
+                BackupType::Full,
+                None,
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+            backup_data(
+                "20181119-152138F_20181119-152140I",
+                BackupType::Incr,
+                Some("20181119-152138F"),
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+            backup_data(
+                "20181119-152138F_20181119-152145I",
+                BackupType::Incr,
+                Some("20181119-152138F_20181119-152140I"),
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+            backup_data(
+                "20181119-152138F_20181119-152150D",
+                BackupType::Diff,
+                Some("20181119-152138F"),
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+            backup_data(
+                "20181119-152138F_20181119-152155I",
+                BackupType::Incr,
+                Some("20181119-152138F_20181119-152150D"),
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+            backup_data(
+                "20181119-152800F",
+                BackupType::Full,
+                None,
+                1,
+                TS_START,
+                TS_STOP,
+            ),
+        ],
+    )
+}
+
+/// Start the file log handler and return the file it writes to (see `set_with_a_missing_backup_warns...`).
+fn open_log(log: &Path) -> PathBuf {
+    let log_file = log.join("test-expire.log");
+    crate_log::handler::init(
+        LogLevel::Off,
+        LogLevel::Off,
+        LogLevel::Info,
+        false,
+        0,
+        1,
+        false,
+    )
+    .expect("log init");
+    crate_log::handler::set_file(log_file.to_str().unwrap()).expect("log file");
+    log_file
+}
+
+#[test]
+fn incr_retention_unset_expires_nothing() {
+    let _guard = config_lock();
+    let root = temp_root("incr-unset");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let repo = build_incr_fixture(&root);
+    let before = labels(&repo);
+
+    load_expire_config(&repo, &log, &[]);
+    cmd_expire().expect("expire");
+
+    assert_eq!(
+        labels(&repo),
+        before,
+        "no retention option must expire nothing"
+    );
+}
+
+#[test]
+fn incr_retention_too_soon_expires_nothing() {
+    let _guard = config_lock();
+    let root = temp_root("incr-soon");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let repo = build_incr_fixture(&root);
+    let before = labels(&repo);
+
+    // Three full/differential backups exist, so retaining three of them expires nothing.
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-incr-type=diff",
+            "--repo1-retention-incr=3",
+        ],
+    );
+    cmd_expire().expect("expire");
+
+    assert_eq!(
+        labels(&repo),
+        before,
+        "retention-incr=3 must expire nothing"
+    );
+}
+
+#[test]
+fn incr_retention_type_diff_expires_older_incrementals_and_dependents() {
+    let _guard = config_lock();
+    let root = temp_root("incr-diff");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_fixture(&root);
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-incr-type=diff",
+            "--repo1-retention-incr=2",
+        ],
+    );
+    cmd_expire().expect("expire");
+    crate_log::handler::close_file().expect("close log");
+
+    // Fulls and differentials count; the cutoff is the differential, so both incrementals older
+    // than it (and the dependent one) expire while the full they depend on survives.
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152138F".to_string(),
+            "20181119-152138F_20181119-152150D".to_string(),
+            "20181119-152138F_20181119-152155I".to_string(),
+            "20181119-152800F".to_string(),
+        ]
+    );
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains(
+            "repo1: expire incr backup set 20181119-152138F_20181119-152140I, 20181119-152138F_20181119-152145I"
+        ),
+        "the incremental and its dependent must be expired as a set: {text}"
+    );
+}
+
+#[test]
+fn incr_retention_type_full_expires_all_older_incrementals() {
+    let _guard = config_lock();
+    let root = temp_root("incr-full");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_fixture(&root);
+    // The default type is `full`, so the cutoff is the newest full and every older incremental
+    // (including the one that depends on the differential) expires.
+    load_expire_config(&repo, &log, &["--repo1-retention-incr=1"]);
+    cmd_expire().expect("expire");
+    crate_log::handler::close_file().expect("close log");
+
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152138F".to_string(),
+            "20181119-152138F_20181119-152150D".to_string(),
+            "20181119-152800F".to_string(),
+        ]
+    );
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains("repo1: expire incr backup 20181119-152138F_20181119-152155I"),
+        "the incremental that depends on the differential must be expired: {text}"
+    );
+}
+
+#[test]
+fn incr_retention_is_skipped_with_set() {
+    let _guard = config_lock();
+    let root = temp_root("incr-set");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_fixture(&root);
+    let before = labels(&repo);
+
+    // These retention options expire I1/I2 without --set; with a (valid-format, missing) --set the
+    // adhoc branch runs instead, so incremental retention is skipped and nothing is expired.
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-incr-type=diff",
+            "--repo1-retention-incr=2",
+            "--set=20181119-152800F_20181119-152850I",
+        ],
+    );
+    cmd_expire().expect("expire");
+    crate_log::handler::close_file().expect("close log");
+
+    assert_eq!(
+        labels(&repo),
+        before,
+        "--set must skip incremental retention"
+    );
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains("backup 20181119-152800F_20181119-152850I does not exist"),
+        "the missing --set backup must warn: {text}"
+    );
+    assert!(
+        !text.contains("expire incr backup"),
+        "incremental retention must not run under --set: {text}"
+    );
+}
+
+/// The upstream 7-backup fixture, with archive ranges, for the ordering and archive interaction.
+fn build_incr_ordering_fixture(root: &Path) -> PathBuf {
+    fn archived(
+        label: &str,
+        backup_type: BackupType,
+        prior: Option<&str>,
+        archive_start: &str,
+        archive_stop: &str,
+    ) -> InfoBackupData {
+        let mut backup = backup_data(label, backup_type, prior, 1, 1_542_640_898, 1_542_640_911);
+        backup.backup_archive_start = Some(PgString::from_bytes(archive_start.as_bytes()));
+        backup.backup_archive_stop = Some(PgString::from_bytes(archive_stop.as_bytes()));
+        backup
+    }
+
+    build_repo(
+        root,
+        &[
+            archived(
+                "20181119-152138F",
+                BackupType::Full,
+                None,
+                "000000010000000000000002",
+                "000000010000000000000002",
+            ),
+            archived(
+                "20181119-152138F_20181119-152140I",
+                BackupType::Incr,
+                Some("20181119-152138F"),
+                "000000010000000000000004",
+                "000000010000000000000004",
+            ),
+            archived(
+                "20181119-152800F",
+                BackupType::Full,
+                None,
+                "000000010000000000000006",
+                "000000010000000000000006",
+            ),
+            archived(
+                "20181119-152800F_20181119-152810I",
+                BackupType::Incr,
+                Some("20181119-152800F"),
+                "000000010000000000000008",
+                "000000010000000000000008",
+            ),
+            archived(
+                "20181119-152800F_20181119-152820D",
+                BackupType::Diff,
+                Some("20181119-152800F"),
+                "00000001000000000000000A",
+                "00000001000000000000000A",
+            ),
+            archived(
+                "20181119-152800F_20181119-152830I",
+                BackupType::Incr,
+                Some("20181119-152800F_20181119-152820D"),
+                "00000001000000000000000C",
+                "00000001000000000000000C",
+            ),
+            archived(
+                "20181119-152800F_20181119-152840D",
+                BackupType::Diff,
+                Some("20181119-152800F"),
+                "00000001000000000000000E",
+                "00000001000000000000000E",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn incr_retention_runs_after_full_and_diff_retention() {
+    let _guard = config_lock();
+    let root = temp_root("incr-order");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_ordering_fixture(&root);
+    archive_generate(&repo, "16-1", "0000000100000000", 15);
+
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-full=2",
+            "--repo1-retention-diff=1",
+            "--repo1-retention-incr-type=diff",
+            "--repo1-retention-incr=2",
+            "--repo1-retention-archive-type=incr",
+            "--repo1-retention-archive=2",
+        ],
+    );
+    cmd_expire().expect("expire");
+    crate_log::handler::close_file().expect("close log");
+
+    // The differential D1 and its dependent I3 expire first; only then does incremental retention
+    // count, so I2 (newer than the cutoff F2) survives and I1 (older) is expired. The fulls the
+    // incrementals depend on survive.
+    assert_eq!(
+        labels(&repo),
+        vec![
+            "20181119-152138F".to_string(),
+            "20181119-152800F".to_string(),
+            "20181119-152800F_20181119-152810I".to_string(),
+            "20181119-152800F_20181119-152840D".to_string(),
+        ]
+    );
+
+    // Archive retention ran after the incrementals were gone: WAL for I1 (0004) and for the
+    // expired D1/I3 (000A/000C) is removed, while the WAL the retained backups reference stays.
+    assert_eq!(
+        archive_segments(&repo, "16-1", "0000000100000000"),
+        vec![
+            "000000010000000000000002",
+            "000000010000000000000006",
+            "000000010000000000000008",
+            "000000010000000000000009",
+            "00000001000000000000000A",
+            "00000001000000000000000B",
+            "00000001000000000000000C",
+            "00000001000000000000000D",
+            "00000001000000000000000E",
+            "00000001000000000000000F",
+        ],
+        "WAL for the expired backups must be removed"
+    );
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains("repo1: expire diff backup set 20181119-152800F_20181119-152820D, 20181119-152800F_20181119-152830I"),
+        "the differential and its dependent must expire first: {text}"
+    );
+    assert!(
+        text.contains("repo1: expire incr backup 20181119-152138F_20181119-152140I"),
+        "incremental retention must expire the older incremental afterwards: {text}"
+    );
+}
+
+#[test]
+fn incr_retention_type_without_retention_warns() {
+    let _guard = config_lock();
+    let root = temp_root("incr-warn");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_fixture(&root);
+    load_expire_config(&repo, &log, &["--repo1-retention-incr-type=diff"]);
+    crate_log::handler::close_file().expect("close log");
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        text.contains(
+            "WARN: option 'repo1-retention-incr' is not set for 'repo1-retention-incr-type=diff', \
+             incremental backups will only expire with the backups they depend on"
+        ),
+        "the warning text must match upstream byte for byte: {text}"
+    );
+}
+
+#[test]
+fn incr_retention_type_with_retention_does_not_warn() {
+    let _guard = config_lock();
+    let root = temp_root("incr-nowarn");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+    let log_file = open_log(&log);
+
+    let repo = build_incr_fixture(&root);
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-incr-type=diff",
+            "--repo1-retention-incr=2",
+        ],
+    );
+    crate_log::handler::close_file().expect("close log");
+
+    let text = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(
+        !text.contains("incremental backups will only expire with the backups they depend on"),
+        "no warning may be emitted when retention-incr is set: {text}"
+    );
+}
+
 // ── Archive retention ────────────────────────────────────────────────────────────────────────────
 
 /// Create `<repo>/archive/<stanza>/<archive_id>/<major>/<segment>` for segment suffixes 1..=count.
@@ -992,6 +1421,130 @@ fn expire_oracle_differential() {
     assert!(
         !oracle_messages.is_empty(),
         "the oracle log had no repo messages"
+    );
+    for message in &oracle_messages {
+        assert!(
+            our_text.contains(message),
+            "our log must contain '{message}': {our_text}"
+        );
+    }
+}
+
+/// Oracle differential for `expire` with incremental retention (round 50's rule: the hand-built
+/// repository gives both binaries identical labels, so only the timestamp/pid/exec-id/elapsed
+/// fields differ and the `repo1:` messages can be compared verbatim).
+#[test]
+fn expire_incr_oracle_differential() {
+    let _guard = config_lock();
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: oracle missing at {ORACLE}");
+        return;
+    }
+
+    let root = temp_root("oracle-incr");
+    let template = root.join("template");
+    let template_repo = build_incr_ordering_fixture(&template);
+    archive_generate(&template_repo, "16-1", "0000000100000000", 15);
+
+    let oracle_repo = root.join("oracle-repo");
+    let our_repo = root.join("our-repo");
+    copy_dir(&template_repo, &oracle_repo);
+    copy_dir(&template_repo, &our_repo);
+
+    let oracle_log = root.join("oracle-log");
+    let our_log = root.join("our-log");
+    std::fs::create_dir_all(&oracle_log).expect("oracle log dir");
+    std::fs::create_dir_all(&our_log).expect("our log dir");
+
+    let conf = root.join("pgbackrest.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-file=info\n",
+            oracle_repo.display(),
+            oracle_log.display(),
+        ),
+    )
+    .expect("write oracle config");
+
+    let retention = [
+        "--repo1-retention-full=2",
+        "--repo1-retention-diff=1",
+        "--repo1-retention-incr-type=diff",
+        "--repo1-retention-incr=2",
+        "--repo1-retention-archive-type=incr",
+        "--repo1-retention-archive=2",
+    ];
+
+    let mut args = vec![
+        format!("--config={}", conf.display()),
+        "--stanza=test".to_string(),
+        "--allow-root".to_string(),
+        "expire".to_string(),
+    ];
+    args.extend(retention.iter().map(|value| (*value).to_string()));
+
+    let oracle = Command::new(ORACLE)
+        .args(&args)
+        .output()
+        .expect("run oracle expire");
+    assert!(
+        oracle.status.success(),
+        "oracle expire failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+
+    let our_log_file = our_log.join("test-expire.log");
+    crate_log::handler::init(
+        LogLevel::Off,
+        LogLevel::Off,
+        LogLevel::Info,
+        false,
+        0,
+        1,
+        false,
+    )
+    .expect("log init");
+    crate_log::handler::set_file(our_log_file.to_str().unwrap()).expect("log file");
+
+    load_expire_config(&our_repo, &our_log, &retention);
+    cmd_expire().expect("our expire");
+    crate_log::handler::close_file().expect("close log");
+
+    // The same backups survive and the same WAL is retained.
+    assert_eq!(
+        labels(&our_repo),
+        labels(&oracle_repo),
+        "the retained backup labels must match"
+    );
+    assert_eq!(
+        archive_segments(&our_repo, "16-1", "0000000100000000"),
+        archive_segments(&oracle_repo, "16-1", "0000000100000000"),
+        "the retained WAL segments must match"
+    );
+
+    // Both logs record the same removal messages.
+    let oracle_text = std::fs::read_dir(&oracle_log)
+        .expect("oracle log dir")
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect::<Vec<_>>()
+        .join("");
+    let our_text = std::fs::read_to_string(&our_log_file).expect("read our log");
+
+    let oracle_messages: Vec<std::string::String> = oracle_text
+        .lines()
+        .filter_map(|line| line.find("repo1: ").map(|pos| line[pos..].to_string()))
+        .collect();
+    assert!(
+        !oracle_messages.is_empty(),
+        "the oracle log had no repo messages"
+    );
+    assert!(
+        oracle_messages
+            .iter()
+            .any(|message| message.contains("expire incr backup")),
+        "the oracle must log an incremental expiry: {oracle_messages:?}"
     );
     for message in &oracle_messages {
         assert!(

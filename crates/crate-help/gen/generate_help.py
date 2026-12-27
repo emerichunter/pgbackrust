@@ -25,7 +25,7 @@ Regenerate with:
     python3 crates/crate-help/gen/generate_help.py
 
 The vendored `reference.xml` is pinned to the same upstream commit as the config
-snapshot (`1d7f3846367e`, the tip that added `restore-sync-method`) so the two never
+snapshot (`3e8d46b14144`, the tip that added `repo-retention-incr`) so the two never
 disagree about which options exist.
 """
 
