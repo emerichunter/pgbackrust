@@ -35,10 +35,12 @@
 //!   name (`DETAIL`/`ASSERT`) is exactly 6; a 7-character name would make the stderr indent subtraction
 //!   underflow at `log.c:451`.
 //! - **`strlen(fileName) - 2` strips a two-character extension, not `.c` specifically** (`log.c:406`):
-//!   `"test.c"` prints `test`, `"log.c.inc"` would print `log.c`. The precision is unguarded against a
-//!   file name shorter than two characters, where C would pass a negative precision to `%.*s`. Here the
-//!   saturating subtraction prints the whole name instead; no upstream source file is that short, so the
-//!   two agree for every real log line.
+//!   `"test.c"` prints `test`. This port's callers pass either `"test.c"` or the already-trimmed
+//!   `"test"`, so [`log_file_name`] drops a trailing `.c`/`.h` when present and otherwise keeps the
+//!   name; the debug prefix is then `"{file}::{function}: "`. The C's unguarded precision against a
+//!   file name shorter than two characters (where C would pass a negative precision to `%.*s`) cannot
+//!   arise here because no name shorter than two characters is ever used and the trimmed form is
+//!   preserved as-is.
 //! - **UTF-8 vs bytes.** Upstream truncates at a byte count and can split a multi-byte character; the
 //!   clamp in [`Line`] truncates at a byte count too and only walks back to a char boundary when the
 //!   message is a Rust `&str`. Since every message upstream produces is ASCII, the outputs agree.
@@ -140,12 +142,13 @@ impl Header {
             // ... result.indentSize++ per padding byte (log.c:402)
             indent_size += padding;
 
-            // "%.*s::%s: " with precision strlen(fileName) - 2 (log.c:405-407)
-            let trimmed = file_name.len().saturating_sub(2);
-            text.push_str(&format!(
-                "{file_name}:{}{function_name}: ",
-                &file_name[..trimmed]
-            ));
+            // "%.*s::%s: " with precision strlen(fileName) - 2 (log.c:405-407): the file name with
+            // its two-character extension dropped, then "::", then the function name. Upstream's
+            // caller passes `__FILE__` (`common/log.c`) so the precision trims `.c`; this port's
+            // callers pass either form ("config/load.c" and "config/load"), so a trailing `.c`/`.h`
+            // is dropped when present and the name is used unchanged otherwise. Both give the
+            // display name the C would have produced.
+            text.push_str(&format!("{}::{function_name}: ", log_file_name(file_name)));
         }
 
         Self {
@@ -312,6 +315,20 @@ pub fn split_lines(text: &str, indent_size: usize) -> Vec<String> {
 #[must_use]
 pub fn join_lines(pieces: &[String]) -> String {
     pieces.concat()
+}
+
+/// The display form of a source file name in the debug header (`log.c:405-407`).
+///
+/// Upstream receives `__FILE__` (e.g. `common/log.c`) and prints `strlen(fileName) - 2` characters —
+/// the name with its two-character extension removed. This port's callers pass either the `__FILE__`
+/// form (`config/load.c`) or the already-trimmed form (`config/load`), so a trailing `.c`/`.h` is
+/// removed when present and the name is used unchanged otherwise; both yield the display name the C
+/// would have produced.
+fn log_file_name(file_name: &str) -> &str {
+    file_name
+        .strip_suffix(".c")
+        .or_else(|| file_name.strip_suffix(".h"))
+        .unwrap_or(file_name)
 }
 
 /// Truncate to `len` bytes without splitting a UTF-8 character.

@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
-const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle-65a32af7";
+/// The reference pgBackRest binary. The `-8a411902` link was a broken symlink into scratch/ until
+/// 2026-12-27, so these differentials skipped while reporting "ok"; `pgbackrest-oracle` is now the
+/// rebuilt oracle (`3e8d46b1`), which is what the port is written against. `readlink -f` must
+/// resolve, and the tests below must compare rather than skip.
+const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle";
 const STANZA: &str = "test";
 
 fn oracle() -> Option<&'static str> {
@@ -351,6 +355,76 @@ fn console_and_log_file_differential_for_stanza_create() {
         log_text.starts_with("-------------------PROCESS START-------------------\n"),
         "log file starts with the process banner"
     );
+}
+
+/// The debug source prefix (`file::function: `) matches the reference binary, and the timestamp it
+/// carries is the 24-byte column with zero-padded milliseconds.
+///
+/// `logPre()` renders `"%.*s::%s: "` (`log.c:405-407`); the port used to render
+/// `file:filefunction: `. `DEBUG` is the only place the prefix appears, so this runs `info` at
+/// `debug` and compares the `command begin`/`command end` lines both binaries emit from
+/// `command/command.c` (`cmdBegin`/`cmdEnd`). The lines are normalized only for timestamp, pid,
+/// exec id and elapsed ms, so `command/command::cmdBegin` must match byte for byte.
+#[test]
+fn debug_source_prefix_and_timestamp_match_the_oracle() {
+    if !Path::new(ORACLE).exists() {
+        eprintln!("skipping: reference binary not installed");
+        return;
+    }
+    if !pg_control_exists() {
+        eprintln!("skipping: no pg_control in PGBR_PGDATA");
+        return;
+    }
+
+    let (theirs, ours) = run_pair(&Case {
+        name: "debug-prefix",
+        args: &["info"],
+        console: "debug",
+        file: "off",
+        stderr: "off",
+        pg_path: &pgdata(),
+        prepare: &no_prepare,
+    });
+
+    for (needle, prefix) in [
+        ("command begin", "command/command::cmdBegin: "),
+        ("command end", "command/command::cmdEnd: "),
+    ] {
+        let theirs_line = theirs
+            .stdout
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("oracle {needle} line missing:\n{}", theirs.stdout));
+        let ours_line = ours
+            .stdout
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("our {needle} line missing:\n{}", ours.stdout));
+
+        assert!(
+            ours_line.contains(prefix),
+            "debug prefix must be {prefix:?}, got: {ours_line:?}"
+        );
+
+        // The 24-byte timestamp column (19 date/time bytes, '.', three ms digits, space).
+        let bytes = ours_line.as_bytes();
+        assert!(
+            bytes.len() >= 24
+                && bytes[0..4].iter().all(u8::is_ascii_digit)
+                && bytes[4] == b'-'
+                && bytes[19] == b'.'
+                && bytes[20..23].iter().all(u8::is_ascii_digit)
+                && bytes[23] == b' '
+                && &ours_line[24..27] == "P00",
+            "timestamp column must be YYYY-MM-DD HH:MM:SS.mmm: {ours_line:?}"
+        );
+
+        assert_eq!(
+            normalize(ours_line).trim_end(),
+            normalize(theirs_line).trim_end(),
+            "debug line differs from the oracle"
+        );
+    }
 }
 
 /// Failure and success cases for the other commands: console stdout/stderr and log files are

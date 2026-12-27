@@ -172,19 +172,24 @@ fn run_connection(session: SocketSession) -> Result<()> {
 /// `KernelError` when a syscall (`fork`, `kill`, `signal`, `waitpid`) fails, any server error from
 /// `cmdServerInit()`, and any error serving a child connection.
 pub fn cmd_server(arg_list: &[String]) -> Result<()> {
-    // Initialize server.
-    cmd_server_init()?;
+    // Install the signal handlers BEFORE the listening socket exists. `cmd_server_init()` binds and
+    // listens, so the port becomes observable the moment it returns; a SIGHUP delivered between
+    // `bind()` and the handler install would take the default action (terminate) instead of setting
+    // the reload flag. `server_reloads_on_sighup` observes the first port and signals immediately,
+    // which is exactly that window.
+    os::signal_set_handler(os::SIGHUP, cmd_server_sig_hup).map_err(kernel_error)?;
+    os::signal_set_handler(os::SIGTERM, cmd_server_sig_term).map_err(kernel_error)?;
+    os::signal_set_handler(os::SIGCHLD, cmd_server_sig_child).map_err(kernel_error)?;
 
-    // Set arguments used for reload.
+    // Set arguments used for reload. Recorded before the listener exists so a reload triggered by a
+    // signal that arrived during initialization still has the argument list.
     {
         let mut guard = SERVER.lock().expect("server state lock poisoned");
         guard.get_or_insert_with(ServerLocal::default).arg_list = arg_list.to_vec();
     }
 
-    // Set signal handlers.
-    os::signal_set_handler(os::SIGHUP, cmd_server_sig_hup).map_err(kernel_error)?;
-    os::signal_set_handler(os::SIGTERM, cmd_server_sig_term).map_err(kernel_error)?;
-    os::signal_set_handler(os::SIGCHLD, cmd_server_sig_child).map_err(kernel_error)?;
+    // Initialize server.
+    cmd_server_init()?;
 
     // Accept connections until a signal stops the loop.
     while !SIG_TERM.load(Ordering::SeqCst) {

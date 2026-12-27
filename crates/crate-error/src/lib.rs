@@ -1,10 +1,14 @@
 //! Error types ported from pgBackRest `src/common/error`.
 //!
-//! The error-code table is **generated at build time** by `build.rs` from the upstream definition of
-//! record, `/root/pgbackrest/build/error.yaml` — the same file the upstream build task renders into
-//! `src/common/error/error.auto.h` and `error.auto.c.inc`. That keeps numeric codes locked to
-//! upstream (AGENTS.md R5: exit codes and error codes are a compatibility surface), so adding an
-//! error to the yaml is enough to make it appear here.
+//! The error-code table is **generated at build time** by `build.rs` from the vendored definition of
+//! record, `crates/crate-error/error.yaml` — a byte-identical copy of upstream `build/error.yaml`,
+//! the same file the upstream build task renders into `src/common/error/error.auto.h` and
+//! `error.auto.c.inc`. That keeps numeric codes locked to upstream (AGENTS.md R5: exit codes and
+//! error codes are a compatibility surface), so adding an error to the yaml is enough to make it
+//! appear here. The vendored copy is taken from upstream commit
+//! `3e8d46b14144eb5bd673563b223b86b1e62ecd82`; setting `PGBACKREST_SOURCE` makes `build.rs` read a
+//! live checkout instead. The catalogue's parser lives in [`error_yaml`] and is shared by the build
+//! script and the parity tests.
 //!
 //! # Model
 //!
@@ -64,11 +68,14 @@ use std::sync::OnceLock;
 
 use thiserror::Error;
 
+/// Parser for the error catalogue that `build.rs` renders into the generated table.
+pub mod error_yaml;
+
 /// Maximum message length, i.e. `ERROR_MESSAGE_BUFFER_SIZE - 1` (`error.c:42-46`).
 ///
-/// Upstream formats the message into a 1 KiB static buffer and lets `snprintf()` truncate into it, so
-/// the last byte is reserved for the terminator.
-pub const ERROR_MESSAGE_MAX: usize = 1024 - 1;
+/// Upstream formats the message into an 8 KiB static buffer and lets `vsnprintf()` truncate into it,
+/// so `ERROR_MESSAGE_BUFFER_SIZE` (8192) minus the terminator is the usable byte count (8191).
+pub const ERROR_MESSAGE_MAX: usize = 8192 - 1;
 
 /// Static description of an error type, i.e. one `ERROR_DEFINE()` row in `error.auto.c.inc`.
 ///

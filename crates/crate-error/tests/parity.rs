@@ -1,141 +1,29 @@
 //! Error-code parity tests: the generated table must match the upstream yaml byte for byte.
 //!
-//! The generated table lives in OUT_DIR and is compiled into crate-error. These tests
-//! re-parse the same upstream file the build script reads and compare every field. This is
-//! the round-1 instantiation of AGENTS.md R4/R5: error codes are a compatibility surface.
+//! The generated table lives in OUT_DIR and is compiled into crate-error. These tests re-parse the
+//! same catalogue the build script reads — the vendored `crates/crate-error/error.yaml`, or a live
+//! checkout when `PGBACKREST_SOURCE` is set — with the same parser (`crate_error::error_yaml`, which
+//! `build.rs` compiles as its own module) and compare every field. This is the round-1 instantiation
+//! of AGENTS.md R4/R5: error codes are a compatibility surface.
 
 use std::path::PathBuf;
 
+use crate_error::error_yaml::parse_error_yaml;
 use crate_error::{
-    ERROR_TYPE_LIST, ERROR_TYPE_TOTAL, Error, error_type_by_code, error_type_by_name,
-    error_type_from_code, throw_code,
+    ERROR_MESSAGE_MAX, ERROR_TYPE_LIST, ERROR_TYPE_TOTAL, Error, error_type_by_code,
+    error_type_by_name, error_type_from_code, throw_code,
 };
 
-/// Locate the upstream error definitions, same resolution as build.rs.
+/// Locate the error catalogue, same resolution as build.rs: vendored by default, overridable with
+/// `PGBACKREST_SOURCE`.
 fn error_yaml_path() -> PathBuf {
-    std::env::var("PGBACKREST_SOURCE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/root/pgbackrest"))
-        .join("build/error.yaml")
-}
-
-/// One entry parsed from the yaml, in declaration order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct YamlEntry {
-    name: String,
-    code: i32,
-    fatal: bool,
-}
-
-/// Parse the yaml subset upstream uses: `name: code` or `name:` with nested `code:`/`fatal:`.
-fn parse_error_yaml(content: &str) -> Vec<YamlEntry> {
-    let lines: Vec<&str> = content
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| {
-            let body = line.trim_start();
-            !body.is_empty() && !body.starts_with('#') && body != "---" && body != "..."
-        })
-        .collect();
-
-    let mut entries = Vec::new();
-    let mut idx = 0;
-
-    while idx < lines.len() {
-        let line = lines[idx];
-        let indent = line.len() - line.trim_start().len();
-
-        // Top-level entries only. Anything deeper than 0 without a "code:" key is an error.
-        let (key, value) = split_colon(line);
-        let key = unquote(key.trim());
-        if value.trim().is_empty() && indent != 0 {
-            panic!("unexpected indented line in error.yaml: {line}");
-        }
-
-        // Collect nested detail lines.
-        let mut code: Option<String> = None;
-        let mut fatal: Option<String> = None;
-        idx += 1;
-
-        while idx < lines.len() {
-            let detail = lines[idx];
-            let detail_indent = detail.len() - detail.trim_start().len();
-            if detail_indent <= indent {
-                break;
-            }
-            let (detail_key, detail_value) = split_colon(detail);
-            match unquote(detail_key.trim()) {
-                "code" => code = Some(unquote(detail_value.trim()).to_string()),
-                "fatal" => fatal = Some(unquote(detail_value.trim()).to_string()),
-                other => panic!("unknown error definition key: {other}"),
-            }
-            idx += 1;
-        }
-
-        if !value.trim().is_empty() {
-            code = Some(unquote(value.trim()).to_string());
-        }
-
-        let code = code.unwrap_or_else(|| panic!("error '{key}' requires a code"));
-        let code: i32 = code
-            .parse()
-            .unwrap_or_else(|_| panic!("bad code for '{key}'"));
-        let fatal = match fatal.as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(other) => panic!("bad fatal for '{key}': {other}"),
-        };
-
-        entries.push(YamlEntry {
-            name: key.to_string(),
-            code,
-            fatal,
-        });
-    }
-
-    entries
-}
-
-fn split_colon(line: &str) -> (&str, &str) {
-    let body = strip_comment(line);
-    let content = body.trim();
-    let (key, value) = content
-        .split_once(':')
-        .unwrap_or_else(|| panic!("no colon: {content}"));
-    (key, value)
-}
-
-fn strip_comment(body: &str) -> &str {
-    let bytes = body.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-
-    for (idx, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single
-                && !in_double
-                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
-            {
-                return &body[..idx];
-            }
-            _ => {}
+    if let Ok(root) = std::env::var("PGBACKREST_SOURCE") {
+        if !root.trim().is_empty() {
+            return PathBuf::from(root).join("build/error.yaml");
         }
     }
 
-    body
-}
-
-fn unquote(value: &str) -> &str {
-    for quote in ['\'', '"'] {
-        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return &value[1..value.len() - 1];
-        }
-    }
-    value
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("error.yaml")
 }
 
 /// `bld_enum()` from upstream build/lib/common/render.py (dash deleted, next char upper-cased).
@@ -167,8 +55,11 @@ fn err_ident(name: &str) -> String {
 
 #[test]
 fn parity_with_upstream_error_yaml() {
-    let yaml = std::fs::read_to_string(error_yaml_path()).expect("upstream error.yaml readable");
-    let entries = parse_error_yaml(&yaml);
+    let path = error_yaml_path();
+    let yaml = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("error catalogue {} readable: {error}", path.display()));
+    let entries =
+        parse_error_yaml(&yaml, &path.display().to_string()).expect("catalogue must parse");
     assert!(!entries.is_empty(), "yaml must declare errors");
 
     // Total and order must match exactly (declaration order is the upstream array order).
@@ -203,6 +94,75 @@ fn parity_with_upstream_error_yaml() {
             entry.name
         );
     }
+}
+
+/// An indented whole-line comment, an indented blank line, and a comment after a value all parse.
+///
+/// This is the build.rs `split_key_value` defect: an indented comment (or a whitespace-only line)
+/// used to reach `split_once(':')` with empty content and abort the build with "expected a key".
+#[test]
+fn indented_comments_blank_lines_and_inline_comments_parse() {
+    let yaml = concat!(
+        "# Error Definitions\n",
+        "\n",
+        "# a top-level comment\n",
+        "assert:\n",
+        "  code: 25\n",
+        "  fatal: true\n",
+        "\n",
+        "  # an indented comment inside the assert block\n",
+        "\n",
+        "checksum: 26   # an inline comment after a value\n",
+        "   \n",
+        "file-open: 41\n",
+    );
+
+    let entries = parse_error_yaml(yaml, "fixture.yaml").expect("fixture must parse");
+    assert_eq!(entries.len(), 3, "three entries expected: {entries:?}");
+
+    assert_eq!(entries[0].name, "assert");
+    assert_eq!(entries[0].code, 25);
+    assert!(entries[0].fatal);
+
+    assert_eq!(entries[1].name, "checksum");
+    assert_eq!(entries[1].code, 26);
+    assert!(
+        !entries[1].fatal,
+        "an inline comment must not become part of the value"
+    );
+
+    assert_eq!(entries[2].name, "file-open");
+    assert_eq!(entries[2].code, 41);
+}
+
+/// A comment-only catalogue is rejected as empty rather than silently accepted, which also proves
+/// the indented comment line was skipped instead of being reported as a malformed pair.
+#[test]
+fn comment_only_catalogue_is_rejected() {
+    let error = parse_error_yaml("# only comments\n\n   # indented\n", "fixture.yaml")
+        .expect_err("an empty catalogue must be rejected");
+    assert!(
+        error.contains("does not declare any errors"),
+        "got: {error}"
+    );
+}
+
+/// A genuinely malformed content line is rejected, and the message names the file and line.
+#[test]
+fn malformed_line_is_rejected_with_its_position() {
+    let missing = parse_error_yaml("assert 25\n", "fixture.yaml").expect_err("must reject");
+    assert!(
+        missing.contains("'fixture.yaml' line 1"),
+        "message must name the file and line: {missing}"
+    );
+    assert!(
+        missing.contains("expected a key"),
+        "message must say what was expected: {missing}"
+    );
+    assert!(
+        missing.contains("assert 25"),
+        "message must name the offending content: {missing}"
+    );
 }
 
 #[test]
@@ -240,13 +200,27 @@ fn unknown_name_raises_assert() {
 
 #[test]
 fn message_is_clamped_to_buffer_size() {
-    // errorInternalThrowFmt() clamps at ERROR_MESSAGE_BUFFER_SIZE - 1 bytes.
-    let long = "x".repeat(5000);
+    // errorInternalThrowFmt() formats into an 8192-byte buffer, so 8191 bytes survive and the 8192nd
+    // is dropped (error.c:93-97 defines ERROR_MESSAGE_BUFFER_SIZE 8192; error.c:452-462 uses it).
+    assert_eq!(ERROR_MESSAGE_MAX, 8191);
+
+    let fits = "x".repeat(ERROR_MESSAGE_MAX);
     let error = Error::throw(
         error_type_by_name("file-open").expect("file-open exists"),
-        long,
+        fits.clone(),
     );
-    assert_eq!(error.message().len(), 1023);
+    assert_eq!(error.message(), fits, "8191 bytes must survive intact");
+
+    let too_long = "y".repeat(ERROR_MESSAGE_MAX + 1);
+    let error = Error::throw(
+        error_type_by_name("file-open").expect("file-open exists"),
+        too_long,
+    );
+    assert_eq!(error.message().len(), ERROR_MESSAGE_MAX);
+    assert!(
+        error.message().bytes().all(|byte| byte == b'y'),
+        "truncation must keep the first 8191 bytes"
+    );
 }
 
 #[test]

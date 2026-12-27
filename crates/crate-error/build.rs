@@ -1,9 +1,9 @@
-//! Build script for `crate-error`: generates the error-code table from the upstream definition of
-//! record, `/root/pgbackrest/build/error.yaml`.
+//! Build script for `crate-error`: generates the error-code table from the vendored error catalogue,
+//! `crates/crate-error/error.yaml` — a byte-identical copy of upstream `build/error.yaml`.
 //!
 //! This is the Rust equivalent of the upstream build task
-//! `/root/pgbackrest/build/lib/exec/error.yaml` → `build/lib/error/render.py`, which renders
-//! `src/common/error/error.auto.h` and `src/common/error/error.auto.c.inc`. Parity points:
+//! `build/error.yaml` → `build/lib/error/render.py`, which renders `src/common/error/error.auto.h`
+//! and `src/common/error/error.auto.c.inc`. Parity points:
 //!
 //! - **Declaration order is the order.** `build/lib/error/parse.py:1-6`: "The order they are
 //!   declared in is the order they are rendered in, since the generated array is indexed by nothing
@@ -18,33 +18,35 @@
 //!   hard failures that stop the build, and the messages are byte-identical to the upstream
 //!   `ToolError` messages so a bad yaml fails the same way in both tools.
 //!
-//! ## YAML subset
+//! The YAML subset parser itself lives in the library at [`error_yaml`], shared with the parity
+//! tests, so the build and the tests cannot disagree about what a valid catalogue is.
 //!
-//! Upstream reads the file with PyYAML `SafeLoader` minus implicit typing (`build/lib/common/yaml.py`),
-//! so every scalar is text and mappings are ordered pair lists. The parser below accepts the subset
-//! that file actually uses: block mappings, one nesting level, `#` comments, blank lines, and bare
-//! or single/double-quoted keys and scalars. It is deliberately strict: anything it does not
-//! understand aborts the build rather than being silently skipped, so the generated table can never
-//! disagree with what the upstream tool would have produced.
+//! ## Provenance
+//!
+//! `error.yaml` is vendored from upstream commit `3e8d46b14144eb5bd673563b223b86b1e62ecd82`
+//! (path `build/error.yaml`, sha256 `85eaab7a335d00aa2e8270348c2f1b5daf359b7017a60cdcc1bf6ba86c76ee4e`).
+//! Vendoring it means a fresh clone builds with no pgBackRest checkout present. Setting
+//! `PGBACKREST_SOURCE` to a pgBackRest tree reads that tree's `build/error.yaml` instead (the
+//! upstream build harness convention), for cross-checking a newer upstream revision.
 
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Error codes an error may use. Mirrors `CODE_MIN`/`CODE_MAX` in `build/lib/error/parse.py:15-16`.
-const CODE_MIN: i32 = 25;
-const CODE_MAX: i32 = 125;
+#[path = "src/error_yaml.rs"]
+mod error_yaml;
 
-/// An error definition parsed from the yaml. Mirrors `BldErrError` in `build/lib/error/parse.py`.
-struct BldErrError {
-    name: String,
-    code: i32,
-    fatal: bool,
-}
+use error_yaml::{BldErrError, parse_error_yaml};
+
+/// The upstream commit the vendored `error.yaml` was taken from.
+///
+/// `RUSTC_ERROR_YAML_COMMIT` is compiled into the crate so the provenance is queryable at runtime.
+const UPSTREAM_ERROR_YAML_COMMIT: &str = "3e8d46b14144eb5bd673563b223b86b1e62ecd82";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=RUSTC_ERROR_YAML_COMMIT={UPSTREAM_ERROR_YAML_COMMIT}");
 
     let path = error_yaml_path();
     println!("cargo:rerun-if-changed={}", path.display());
@@ -56,8 +58,8 @@ fn main() {
         ));
     });
 
-    let error_list = parse_error_yaml(&content, &path);
-    check_errors(&error_list);
+    let error_list = parse_error_yaml(&content, &path.display().to_string())
+        .unwrap_or_else(|error| fail(&error));
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR is always set for a build script");
     let dest = Path::new(&out_dir).join("error_code_table.rs");
@@ -67,29 +69,40 @@ fn main() {
         .unwrap_or_else(|error| fail(&format!("unable to write '{}': {error}", dest.display())));
 }
 
-/// Locate the upstream error declarations, i.e. the single source of truth for error codes.
+/// Locate the error declarations, i.e. the single source of truth for error codes.
 ///
-/// `PGBACKREST_SOURCE` matches the upstream build harness convention (`--pgbackrest-source` is
-/// exported by the real build, and used here by the golden tests). The default is the reference
-/// clone documented in AGENTS.md section 1.
+/// The default is the vendored copy next to this build script, so a fresh clone builds with no
+/// pgBackRest checkout. `PGBACKREST_SOURCE` overrides with a live upstream tree (`--pgbackrest-source`
+/// is exported by the real build harness and used here by the golden tests). A missing file is a
+/// clear error naming the path, never a silent fallback to one machine's directory layout.
 fn error_yaml_path() -> PathBuf {
-    let root = env::var("PGBACKREST_SOURCE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/root/pgbackrest"));
+    if let Ok(root) = env::var("PGBACKREST_SOURCE") {
+        if !root.trim().is_empty() {
+            let path = PathBuf::from(&root).join("build/error.yaml");
 
-    let path = root.join("build/error.yaml");
+            if !path.is_file() {
+                fail(&format!(
+                    "error declarations not found at '{}' (from PGBACKREST_SOURCE='{root}')",
+                    path.display()
+                ));
+            }
 
-    if !path.is_file() {
+            return path;
+        }
+    }
+
+    let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("error.yaml");
+
+    if !vendored.is_file() {
         fail(&format!(
-            "upstream error declarations not found at '{}' \
-             (set PGBACKREST_SOURCE to the pgBackRest reference tree)",
-            path.display()
+            "vendored error declarations not found at '{}'; the repository is incomplete. \
+             Restore it from upstream commit {UPSTREAM_ERROR_YAML_COMMIT}, or set \
+             PGBACKREST_SOURCE to a pgBackRest tree",
+            vendored.display()
         ));
     }
 
-    path
+    vendored
 }
 
 /// Abort the build with the message the upstream build tool would report.
@@ -130,227 +143,6 @@ fn bld_enum(value: &str) -> String {
 /// `_err_name()` from `build/lib/error/render.py:17-21`: "file-open" becomes "FileOpenError".
 fn err_name(name: &str) -> String {
     bld_enum(name) + "Error"
-}
-
-/// A `key: value` line split into its halves, with comments and quotes removed.
-///
-/// Returns `None` only for a blank line, a comment line, or a document marker. Because upstream
-/// disables implicit typing (`build/lib/common/yaml.py:48`), values stay text and the caller
-/// converts them. A content line without a colon aborts the build rather than being skipped, so a
-/// generated table can never silently omit an entry.
-fn split_key_value<'a>(line: &'a str, path: &'a Path) -> Option<(&'a str, &'a str, usize)> {
-    let trimmed = line.trim_end();
-
-    // A comment line has no content; '#' starts a comment when it is the first non-space character
-    let body = trimmed.strip_prefix(char::is_whitespace).unwrap_or(trimmed);
-    if body.is_empty() || body.starts_with('#') || body == "---" || body == "..." {
-        return None;
-    }
-
-    // Comments may only be stripped outside a quoted scalar (YAML rule), so scan for an unquoted '#'
-    let body = strip_comment(body);
-    let indent = body.len() - body.trim_start().len();
-    let content = body.trim();
-
-    let Some((key, value)) = content.split_once(':') else {
-        fail(&format!(
-            "'{}': expected a key, found '{content}'",
-            path.display()
-        ));
-    };
-
-    Some((unquote(key.trim()), unquote(value.trim()), indent))
-}
-
-/// Remove a trailing `# comment` that is not inside quotes.
-fn strip_comment(body: &str) -> &str {
-    let bytes = body.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut idx = 0;
-
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single
-                && !in_double
-                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
-            {
-                // '#' only starts a comment when preceded by whitespace or at the start of the line
-                return &body[..idx];
-            }
-            _ => {}
-        }
-
-        idx += 1;
-    }
-
-    body
-}
-
-fn unquote(value: &str) -> &str {
-    for quote in ['\'', '"'] {
-        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return &value[1..value.len() - 1];
-        }
-    }
-
-    value
-}
-
-/// One yaml key/value pair with its indentation, in file order.
-struct Item<'a> {
-    indent: usize,
-    key: &'a str,
-    value: &'a str,
-}
-
-/// Extract the `key: value` pairs of the block mapping, skipping comments and blank lines.
-fn items<'a>(content: &'a str, path: &'a Path) -> Vec<Item<'a>> {
-    let mut result = Vec::new();
-
-    for line in content.lines() {
-        if let Some((key, value, indent)) = split_key_value(line, path) {
-            result.push(Item { indent, key, value });
-        }
-    }
-
-    result
-}
-
-/// Parse `build/error.yaml` the way `bld_err_parse()` does (`build/lib/error/parse.py:44-69`).
-///
-/// The upstream loop walks the ordered top-level map and, for each entry, either takes a scalar as
-/// the code or reads a nested map of `code`/`fatal`. The same shape is expressed here over the flat
-/// item list: an entry starts at indentation 0 and its detail items are the following more-indented
-/// lines.
-fn parse_error_yaml(content: &str, path: &Path) -> Vec<BldErrError> {
-    let item_list = items(content, path);
-    let mut result: Vec<BldErrError> = Vec::new();
-    let mut idx = 0;
-
-    while idx < item_list.len() {
-        let item = &item_list[idx];
-
-        if item.indent != 0 {
-            fail(&format!(
-                "'{}': unexpected indentation at '{key}'",
-                path.display(),
-                key = item.key
-            ));
-        }
-
-        if let Some(seen) = result.iter().find(|entry| entry.name == item.key) {
-            fail(&format!(
-                "'{}' has duplicate key '{}'",
-                path.display(),
-                seen.name
-            ));
-        }
-
-        // Collect the detail items of this entry: everything indented deeper than the entry key
-        let mut code: Option<String> = None;
-        let mut fatal: Option<String> = None;
-        idx += 1;
-
-        while idx < item_list.len() && item_list[idx].indent > item.indent {
-            let detail = &item_list[idx];
-
-            match detail.key {
-                // A scalar detail means `name: code`, which the caller already handled when
-                // item.value is non-empty; a nested map gives `code:`/`fatal:` keys
-                "code" => {
-                    check_unused(&code, detail.key, path);
-                    code = Some(detail.value.to_string());
-                }
-                "fatal" => {
-                    check_unused(&fatal, detail.key, path);
-                    fatal = Some(detail.value.to_string());
-                }
-                _ => fail(&format!(
-                    "'{}': unknown error definition '{}'",
-                    path.display(),
-                    detail.key
-                )),
-            }
-
-            idx += 1;
-        }
-
-        if !item.value.is_empty() {
-            // A scalar is the code on its own
-            check_unused(&code, "code", path);
-            code = Some(item.value.to_string());
-        }
-
-        result.push(finish_entry(item.key.to_string(), code, fatal));
-    }
-
-    if result.is_empty() {
-        fail(&format!("'{}' does not declare any errors", path.display()));
-    }
-
-    result
-}
-
-/// Upstream `yaml_map_dict()` rejects a duplicate key with "'{path}' has duplicate key '{key}'".
-fn check_unused(existing: &Option<String>, key: &str, path: &Path) {
-    if existing.is_some() {
-        fail(&format!("'{}' has duplicate key '{key}'", path.display(),));
-    }
-}
-
-/// Turn the parsed detail of one entry into a `BldErrError`, applying `_code_parse()` semantics.
-fn finish_entry(name: String, code: Option<String>, fatal: Option<String>) -> BldErrError {
-    let Some(code) = code else {
-        fail(&format!("error '{name}' requires a code"));
-    };
-
-    let parsed = code.parse::<i32>().unwrap_or_else(|_| {
-        fail(&format!("error '{name}' code '{code}' is not an integer"));
-    });
-
-    if !(CODE_MIN..=CODE_MAX).contains(&parsed) {
-        fail(&format!(
-            "error '{name}' code must be >= {CODE_MIN} and <= {CODE_MAX}"
-        ));
-    }
-
-    let fatal = match fatal.as_deref() {
-        None => false,
-        // yaml_bool() (`build/lib/common/yaml.py:71-77`) accepts only the exact strings
-        Some("true") => true,
-        Some("false") => false,
-        Some(value) => fail(&format!(
-            "invalid boolean '{value}' for error '{name}' fatal"
-        )),
-    };
-
-    BldErrError {
-        name,
-        code: parsed,
-        fatal,
-    }
-}
-
-/// Post-parse invariants. A duplicate code or name cannot be represented by the upstream lookup
-/// functions without losing an error type, so it must fail the build.
-fn check_errors(error_list: &[BldErrError]) {
-    for (idx, entry) in error_list.iter().enumerate() {
-        for other in &error_list[idx + 1..] {
-            if entry.code == other.code {
-                fail(&format!(
-                    "error '{}' and '{}' have the same code {}",
-                    entry.name, other.name, entry.code
-                ));
-            }
-
-            if entry.name == other.name {
-                fail(&format!("error '{}' is declared twice", entry.name));
-            }
-        }
-    }
 }
 
 /// Render the generated table. Emitted with the entries in declaration order.

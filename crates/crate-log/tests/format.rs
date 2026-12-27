@@ -182,6 +182,35 @@ fn signal_line_has_fixed_prefix() {
 }
 
 #[test]
+fn debug_header_source_prefix_matches_the_c() {
+    // logPre() renders "%.*s::%s: " with precision strlen(fileName) - 2 (log.c:405-407); the
+    // upstream test asserts the same line for "test.c"/"test_func" (logTest.c:240).
+    let header = Header::format(
+        LogLevel::Debug,
+        999,
+        3,
+        "test.c",
+        "test_func",
+        0,
+        None,
+        false,
+    );
+    assert_eq!(header.text(), "P999  DEBUG:     test::test_func: ");
+}
+
+#[test]
+fn pinned_record_date_and_milliseconds_render_exactly() {
+    // 2023-11-14 00:00:00 UTC = 1_699_920_000 seconds since the epoch.
+    let stamp = crate_log::time::date_time_with_offset(1_699_920_000_000, 0);
+    assert_eq!(stamp.format_log_second(), "2023-11-14 00:00:00");
+    assert_eq!(stamp.format_log_timestamp(), "2023-11-14 00:00:00.000 ");
+
+    // 7 ms must zero-pad to three digits in the 24-byte column (log.c:372-373).
+    let stamp = crate_log::time::date_time_with_offset(1_699_920_000_007, 0);
+    assert_eq!(stamp.format_log_timestamp(), "2023-11-14 00:00:00.007 ");
+}
+
+#[test]
 fn timestamp_rendering_matches_the_civil_calendar() {
     // 2026-12-23 16:49:36.028 UTC: the millisecond field is zero-padded to three digits.
     let stamp = crate_log::time::date_time_with_offset(1_798_044_576_028, 0);
