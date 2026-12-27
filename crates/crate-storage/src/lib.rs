@@ -10,6 +10,7 @@
 //! | module | upstream source |
 //! | --- | --- |
 //! | [`storage`] | `src/storage/storage.intern.h`, `src/storage/storage.h` |
+//! | [`versioned`] | `src/storage/storage.c` (target-time reads), `src/storage/readMulti.c` |
 //! | [`write`] | `src/storage/write.c`, `src/storage/posix/write.c` |
 //! | [`helper`] | `src/storage/helper.c` |
 //! | [`posix`] | `src/storage/posix/storage.c`, `posix/read.c`, `posix/write.c` |
@@ -55,6 +56,7 @@ pub mod read_multi;
 pub mod remote;
 pub mod sftp;
 pub mod storage;
+pub mod versioned;
 pub mod write;
 
 /// Shared lock for unit tests that publish to the process-wide config (`cfg_init`). The POSIX

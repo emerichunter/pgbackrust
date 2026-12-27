@@ -2,6 +2,7 @@
 //!
 //! Parity: `src/storage/storage.intern.h`, `src/storage/storage.h`, `src/storage/info.h`.
 
+use crate_error::name::ASSERT;
 use crate_error::{Error, error_type};
 
 /// Storage capability bits (`StorageFeature`, `src/storage/storage.h`).
@@ -196,6 +197,68 @@ pub trait Storage {
     /// 0 (no read over) when the driver does not set it, as the POSIX driver does not.
     fn read_over(&self) -> u64 {
         0
+    }
+
+    /// Target time for versioned reads (`Storage.targetTime`), or 0 for the current version.
+    ///
+    /// Set at construction from `storageRepoTargetTime()` for the versioned object stores; the
+    /// resolver in [`crate::versioned`] reads it through `storageTargetTime()`. The default 0 is
+    /// the non-versioned drivers, whose storage never carries a target time (`storagePosixNew`'s
+    /// parameter struct has no target time at all, so a POSIX repository ignores
+    /// `--repo-target-time`).
+    fn target_time(&self) -> i64 {
+        0
+    }
+
+    /// List `path` with the object versions current at `target_time`
+    /// (`storageInterfaceListP(..., .targetTime = ...)`).
+    ///
+    /// The default driver does not support versioning, so a nonzero time is the `storageNew`
+    /// invariant (`versioning required for time limit`); the versioned object stores override this
+    /// to send a versioned listing. `target_time == 0` is the ordinary listing.
+    ///
+    /// # Errors
+    /// The driver list error, or the `storageNew` assertion on a nonzero time for a driver without
+    /// the [`StorageFeature::Versioning`] feature.
+    fn info_list_at(
+        &self,
+        path: &str,
+        level: InfoLevel,
+        target_time: i64,
+    ) -> Result<Vec<StorageInfo>, Error> {
+        if target_time == 0 {
+            self.info_list(path, level)
+        } else {
+            Err(Error::throw(
+                error_type(ASSERT),
+                "versioning required for time limit",
+            ))
+        }
+    }
+
+    /// Open a read for a specific object version (`storageNewRead(..., versionId)`).
+    ///
+    /// The default driver does not support versioning, so `version_id == None` is an ordinary read
+    /// and a concrete version is the `storageNew` invariant. The versioned object stores override
+    /// this to send the `versionId` of the read.
+    ///
+    /// # Errors
+    /// The driver read error, or the `storageNew` assertion on a concrete version for a driver
+    /// without the [`StorageFeature::Versioning`] feature.
+    fn open_read_versioned(
+        &self,
+        path: &str,
+        offset: u64,
+        limit: Option<u64>,
+        version_id: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        match version_id {
+            None => self.open_read(path, offset, limit),
+            Some(_) => Err(Error::throw(
+                error_type(ASSERT),
+                "versioning required for time limit",
+            )),
+        }
     }
 
     /// Open a file for reading, returning its contents.
