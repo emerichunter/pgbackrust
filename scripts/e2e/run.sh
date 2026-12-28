@@ -48,6 +48,11 @@ if ! bash "$SCRIPT_DIR/setup.sh"; then
     exit 1
 fi
 
+# The scenarios of closed bugs come first: the first failure ends the run, and the ones below still
+# fail on open bugs.
+run_scenario "tablespace" \
+    bash "$SCRIPT_DIR/tablespace.sh" tablespace
+
 run_scenario "croise-plain" \
     bash "$SCRIPT_DIR/test-croise.sh" plain 6100 ""
 

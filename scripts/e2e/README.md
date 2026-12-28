@@ -23,6 +23,13 @@ All paths are supplied through the environment — there are no machine-local pa
 The scripts run as root (they use `su postgres`, as the review's scripts did) or as the `postgres`
 user. `setup.sh` erases `$E2E_ROOT`; point `E2E_ROOT` at a throwaway directory.
 
+## Bug 4 workaround
+
+Scenarios that set `BUG4_WORKAROUND=1` replace the `restore_command` that PgBackRust writes, which is
+invalid until bug 4 is fixed, by the reference's `archive-get`. This applies only to restores by R.
+All other scenarios leave `restore_command` untouched and fail on bug 4. Remove the variable when
+bug 4 closes.
+
 ## Scripts
 
 - `setup.sh` — creates the test cluster: `initdb -k` (data checksums), `archive_mode=on`, a
@@ -39,6 +46,10 @@ user. `setup.sh` erases `$E2E_ROOT`; point `E2E_ROOT` at a throwaway directory.
 - `iso.sh` — isolates bug 1 (encrypted incremental / resumed backups) and bug 10 (non-UTC labels):
   full then incremental backups, restored by both binaries; with `RES=1`, interrupts a full backup
   and checks the resumed backup's restore. Environment: `SEQ=C,R` and `RES=1`.
+- `tablespace.sh` — bug 2: a full, an incremental and a resumed backup by R of a cluster with two
+  tablespaces. The target, link and path sections of each manifest are compared with those of the
+  reference (owners excepted), then each backup is restored by both binaries. Sets
+  `BUG4_WORKAROUND=1`.
 - `p4.sh` — tablespace backup/restore, `verify` by both binaries, expire-after-backup with
   `repo1-retention-full=1`, point-in-time restore to a target time (started and checked, including
   absence of the post-target table), and interrupted/resumed full backup restored by the reference

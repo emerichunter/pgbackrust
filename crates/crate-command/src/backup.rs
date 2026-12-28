@@ -42,15 +42,16 @@ use crate_info::info_backup::{
 use crate_info::info_pg::pg_version_to_str;
 use crate_info::manifest::{
     BackupType, Manifest, ManifestBlockIncrAgeMap, ManifestBlockIncrChecksumSizeMap,
-    ManifestBlockIncrMap, ManifestBlockIncrSizeMap, manifest_build_complete, manifest_build_incr,
-    manifest_build_validate, manifest_load_file_cipher, manifest_new_build, manifest_path_pg,
-    manifest_validate,
+    ManifestBlockIncrMap, ManifestBlockIncrSizeMap, ManifestTargetType, manifest_build_complete,
+    manifest_build_incr, manifest_build_validate, manifest_load_file_cipher, manifest_new_build,
+    manifest_path_pg, manifest_validate,
 };
 use crate_io::compress::CompressType;
 use crate_io::filter::Filter;
 use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_postgres::page::PgPageSize;
+use crate_postgres::version::pg_tablespace_id;
 use crate_protocol::helper::{
     protocol_free, protocol_keep_alive, protocol_local_get, protocol_local_worker_set,
 };
@@ -708,8 +709,10 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         } else {
             Some(exclude.as_slice())
         },
-        Some(&tablespace_list),
+        // An offline backup has no list, so tablespaces are named after their oid.
+        if online { Some(&tablespace_list) } else { None },
     );
+    check_links(&manifest, &pg_storage, &pg_path)?;
     manifest.data.backup_type = backup_type;
 
     let copy_start = unix_now();
@@ -1231,6 +1234,44 @@ fn select_prior_backup(
     }
 
     Ok(manifest)
+}
+
+/// Fail when a link in the data directory could not be followed (`build.c.inc:388-396` and
+/// `:490-492`). The manifest would otherwise lack a tablespace name, which makes it unrestorable, or
+/// everything the link leads to.
+fn check_links(manifest: &Manifest, pg_storage: &PosixStorage, pg_path: &str) -> Result<()> {
+    let version_path = pg_tablespace_id(manifest.data.pg_version, manifest.data.pg_catalog_version);
+
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.type_ != ManifestTargetType::Link {
+            continue;
+        }
+
+        let mut path = format!("{pg_path}/{}", manifest_path_pg(&target.name).log_text());
+        if target.tablespace_id != 0 {
+            if target.tablespace_name.is_none() {
+                return Err(Error::throw(
+                    error_type("assert"),
+                    format!(
+                        "tablespace with oid {} not found in tablespace map\n\
+HINT: was a tablespace created or dropped during the backup?",
+                        target.tablespace_id
+                    ),
+                ));
+            }
+            path = format!("{path}/{version_path}");
+        }
+
+        if !pg_storage.info(&path, InfoLevel::Exists, true)?.exists {
+            return Err(Error::throw(
+                error_type("file-open"),
+                format!("unable to get info for missing path/file '{path}'"),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// The warning a diff/incr emits when it requests a `compress-type` different from its prior
@@ -5882,6 +5923,61 @@ mod tests {
                 .contains("invalid page checksum found in file"),
             "unexpected message: {}",
             error.message()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A link that leads nowhere, or a tablespace missing from the list, must fail the backup: the
+    /// manifest has no trace of what is not there.
+    #[test]
+    fn check_links_refuses_what_the_manifest_cannot_describe() {
+        let root = temp_root("links");
+        let pg = root.join("pg");
+        let ts = root.join("ts");
+        std::fs::create_dir_all(pg.join("pg_tblspc")).expect("pg dirs");
+        std::fs::create_dir_all(ts.join("PG_16_202307071")).expect("tablespace");
+        std::os::unix::fs::symlink(&ts, pg.join("pg_tblspc/16384")).expect("tablespace link");
+        std::os::unix::fs::symlink(root.join("wal"), pg.join("pg_wal")).expect("dangling link");
+        let pg_path = pg.to_str().unwrap();
+        let storage = PosixStorage::new(pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+
+        let check = |list: &Vec<(u32, PgString)>| {
+            let manifest = crate_info::manifest::manifest_new_build(
+                &storage,
+                160_000,
+                202_307_071,
+                5,
+                1_700_000_000,
+                true,
+                false,
+                false,
+                false,
+                None,
+                None,
+                Some(list),
+            );
+            check_links(&manifest, &storage, pg_path).map_err(|error| error.message().to_string())
+        };
+        let list = vec![(16384, PgString::from_bytes(b"ts1"))];
+
+        assert_eq!(
+            check(&list).unwrap_err(),
+            format!("unable to get info for missing path/file '{pg_path}/pg_wal'")
+        );
+        std::fs::create_dir(root.join("wal")).expect("wal");
+        assert_eq!(check(&list), Ok(()));
+        assert!(
+            check(&Vec::new())
+                .unwrap_err()
+                .starts_with("tablespace with oid 16384 not found in tablespace map")
+        );
+        std::fs::remove_dir(ts.join("PG_16_202307071")).expect("empty the tablespace");
+        assert_eq!(
+            check(&list).unwrap_err(),
+            format!(
+                "unable to get info for missing path/file '{pg_path}/pg_tblspc/16384/PG_16_202307071'"
+            )
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -12,7 +12,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | # | Bug | Gravité | État |
 | --- | --- | --- | --- |
 | 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | À corriger |
-| 2 | Backups avec tablespace irrestaurables | Critique | À corriger |
+| 2 | Backups avec tablespace irrestaurables | Critique | Clos (round 83), `scripts/e2e/tablespace.sh` |
 | 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | À corriger |
 | 4 | `restore_command` invalide après une restauration | Critique | À corriger |
 | 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
@@ -30,6 +30,8 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 17 | Messages d'erreur coupés à 1 023 octets | Mineur | À corriger |
 | 18 | Clippy échoue sur `crate-types` | Mineur | À corriger |
 | 19 | Tests liés à une machine, ou qui passent sans comparer | Mineur | À corriger |
+| 20 | Un lien symbolique hors tablespace (`pg_wal`) fait planter le backup | Critique | Clos (round 83), tests de `crate-info` |
+| 21 | Une seule option `--tablespace-map` est prise en compte | Majeur | À corriger |
 
 ## Critiques
 
@@ -48,6 +50,10 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Constat :** le backup réussit et le `verify` de C aussi. C échoue avec `[025] unable to find 'pg_data/pg_tblspc/16384' in manifest link list`. R échoue avec `[047] unable to create path …/PG_16_202307071/PG_16_202307071`.
 - **Cause :** construction du manifeste, `crates/crate-info/src/manifest.rs` (vers la ligne 2625). La cible écrite est `pg_tblspc/16384/PG_16_…` avec une destination, au lieu du lien `pg_data/pg_tblspc/16384`. Le chemin `PG_16_…` est doublé.
 - **Attendu :** la même section des cibles et des liens que C pour le même cluster.
+
+- **Clos au round 83 :** le bloc des liens de `manifest_build_info` suit `build.c.inc:336`. `scripts/e2e/tablespace.sh` compare les sections des cibles, des liens et des chemins à celles de C, puis restaure par C et par R un full, un incrémental et un full repris, sur un cluster à deux tablespaces. Tests cargo : `manifest_build_tablespaces` et `check_links_refuses_what_the_manifest_cannot_describe`.
+- **Hors de la comparaison :** les noms d'utilisateur et de groupe, que R n'enregistre pas encore (`docs/DECISION_LEDGER.md`, D6).
+- **Attention :** les backups avec tablespace déjà créés par R sont à considérer comme perdus et à refaire.
 
 ### 3. `archive-push` et `verify` refusent les vrais WAL
 
@@ -157,6 +163,22 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Probable, non vérifié :** plusieurs tests `*_oracle` passent sans rien comparer quand pgBackRest est absent. Ils devraient échouer ou s'afficher comme ignorés.
 - **Cluster de test :** l'exécuter avec `archive_mode=on`, un tablespace et un fuseau autre qu'UTC, puis démarrer PostgreSQL après chaque restauration.
 
+## Trouvés au round 83
+
+### 20. Un lien symbolique hors tablespace fait planter le backup
+
+- **Reproduire :** `pg_wal` en lien symbolique vers un autre disque (`initdb --waldir`), puis un backup par R.
+- **Constat :** débordement de pile pendant la construction du manifeste.
+- **Cause :** la même que pour le bug 2. Le parcours relisait le dossier qui contient le lien au lieu de sa cible.
+- **Clos au round 83 :** test cargo `manifest_build_links_outside_tablespaces`. Aucun scénario e2e ne le couvre.
+
+### 21. Une seule option `--tablespace-map` est prise en compte
+
+- **Reproduire :** restauration par R d'un cluster à deux tablespaces, avec deux options `--tablespace-map`.
+- **Constat :** un des deux tablespaces garde son emplacement d'origine. R refuse alors de restaurer si ce dossier contient des fichiers (erreur 40). S'il est vide ou absent, la restauration peut y écrire.
+- **Cause :** `hash_option` (`crates/crate-command/src/restore.rs`) ne lit qu'une paire clé-valeur. `--link-map` utilise la même fonction. Proche du bug 11.
+- **Contournement :** `--tablespace-map-all`.
+
 ## À décider, ce ne sont pas des bugs de portage
 
 - **`repo-get` et `repo-rm` sortent du dépôt avec `../`.** pgBackRest 2.60.2 fait pareil. Le choix est entre la fidélité et un refus.
@@ -171,6 +193,6 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 
 Les scripts de reproduction de la review sont adoptés dans `scripts/e2e/` (voir
 `scripts/e2e/README.md`) : `run.sh` est le point d'entrée unique, `test-croise.sh` couvre les
-bugs 4 et 9, `iso.sh` le bug 1, `p4.sh` les bugs 2 et 6, `p5.sh` les chaînes croisées, les
+bugs 4 et 9, `tablespace.sh` le bug 2, `iso.sh` le bug 1, `p4.sh` les bugs 2 et 6, `p5.sh` les chaînes croisées, les
 dépôts impairs et la commande `server`, et `setup.sh` crée le cluster avec archivage, tablespace
 et un fuseau non UTC.

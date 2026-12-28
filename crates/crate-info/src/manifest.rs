@@ -2285,8 +2285,8 @@ fn to_crate_string(s: &str) -> crate_types::String {
     crate_types::String::from_bytes(s.as_bytes())
 }
 
-/// Recursively process a filesystem entry and add it to the manifest.
-/// This is the Rust equivalent of `manifestBuildInfo()` in build.c.inc.
+/// A filesystem entry to add to the manifest: name, type, size, modification time, mode, user, group
+/// and link destination.
 type SortedEntry = (
     std::string::String,
     FileType,
@@ -2298,11 +2298,47 @@ type SortedEntry = (
     Option<std::string::String>,
 );
 
+/// List a directory for [`manifest_build_info`], sorted by name. A directory that cannot be listed
+/// yields no entries.
+fn manifest_build_entries(storage: &dyn Storage, pg_path: &str) -> Vec<SortedEntry> {
+    let Ok(entries) = storage.info_list(pg_path, InfoLevel::Detail) else {
+        return Vec::new();
+    };
+
+    let mut sorted_entries: Vec<SortedEntry> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry.name.clone()?;
+            (name != "." && name != "..").then(|| manifest_build_entry(name, entry))
+        })
+        .collect();
+    sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted_entries
+}
+
+/// Pair a storage entry with the name it takes in the manifest.
+fn manifest_build_entry(name: std::string::String, info: StorageInfo) -> SortedEntry {
+    (
+        name,
+        info.file_type,
+        info.size,
+        info.time_modified,
+        info.mode,
+        info.user,
+        info.group,
+        info.link_destination,
+    )
+}
+
+/// Add filesystem entries to the manifest, recursing into paths and links.
+/// This is the Rust equivalent of `manifestBuildInfo()` in build.c.inc.
+///
+/// `entries` are children of `pg_path`, known in the manifest as `manifest_parent_name`. They are
+/// usually the whole directory, but a followed link passes only the entry it leads to.
 fn manifest_build_info(
     manifest: &mut Manifest,
     storage: &dyn Storage,
     pg_version: u32,
-    pg_catalog_version: u32,
     online: bool,
     checksum_page: bool,
     bundle: bool,
@@ -2310,6 +2346,7 @@ fn manifest_build_info(
     block_incr_map: Option<&ManifestBlockIncrMap>,
     manifest_parent_name: &[u8],
     pg_path: &str,
+    entries: Vec<SortedEntry>,
     db_path: bool,
     excluded_single: &[Vec<u8>],
     excluded_content: &[Vec<u8>],
@@ -2318,36 +2355,6 @@ fn manifest_build_info(
     tablespace_list: Option<&Vec<(u32, String)>>,
     timestamp_start: i64,
 ) {
-    // Get directory listing
-    let entries_result = storage.info_list(pg_path, InfoLevel::Detail);
-    let entries = match entries_result {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-
-    // Sort entries: filter out . and .. entries, then sort by name
-    let mut sorted_entries: Vec<SortedEntry> = Vec::new();
-    for entry in &entries {
-        let name = match &entry.name {
-            Some(n) => n.clone(),
-            None => continue,
-        };
-        if name == "." || name == ".." {
-            continue;
-        }
-        sorted_entries.push((
-            name,
-            entry.file_type,
-            entry.size,
-            entry.time_modified,
-            entry.mode,
-            entry.user.clone(),
-            entry.group.clone(),
-            entry.link_destination.clone(),
-        ));
-    }
-    sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
     for (
         entry_name,
         entry_type,
@@ -2357,7 +2364,7 @@ fn manifest_build_info(
         entry_user,
         entry_group,
         entry_link_dest,
-    ) in sorted_entries
+    ) in entries
     {
         // Skip pgsql_tmp entries
         if entry_name.starts_with(std::str::from_utf8(PG_PREFIX_PGSQLTMP).unwrap()) {
@@ -2442,7 +2449,6 @@ fn manifest_build_info(
                     manifest,
                     storage,
                     pg_version,
-                    pg_catalog_version,
                     online,
                     checksum_page,
                     bundle,
@@ -2450,6 +2456,7 @@ fn manifest_build_info(
                     block_incr_map,
                     &manifest_name_bytes,
                     &sub_pg_path,
+                    manifest_build_entries(storage, &sub_pg_path),
                     sub_db_path,
                     excluded_single,
                     excluded_content,
@@ -2622,135 +2629,132 @@ fn manifest_build_info(
             FileType::Link => {
                 let link_dest = entry_link_dest.clone().unwrap_or_default();
 
+                // The link is recorded under the name it has in the data directory, tablespaces
+                // included: restore looks up `pg_data/pg_tblspc/<oid>`.
+                manifest.link_add(&ManifestLink {
+                    name: crate_types::String::from_bytes(&manifest_name_bytes),
+                    destination: crate_types::String::from_bytes(link_dest.as_bytes()),
+                    user: cu.clone(),
+                    group: cg.clone(),
+                });
+
+                let mut target = ManifestTarget {
+                    name: crate_types::String::from_bytes(&manifest_name_bytes),
+                    type_: ManifestTargetType::Link,
+                    path: crate_types::String::from_bytes(link_dest.as_bytes()),
+                    file: None,
+                    tablespace_id: 0,
+                    tablespace_name: None,
+                };
+
+                // Where the entry the link leads to is found, and its parent in the manifest. A
+                // regular link is followed in place, under its own name.
+                let mut linked_parent_name = manifest_parent_name.to_vec();
+                let mut linked_pg_path = pg_path.to_string();
+                let mut linked_name = entry_name.clone();
+
                 // Check if this is a tablespace link (in pg_tblspc)
                 let is_tablespace = manifest_parent_name.len()
                     == MANIFEST_TARGET_PGDATA.len() + 1 + MANIFEST_TARGET_PGTBLSPC.len()
                     && manifest_parent_name.ends_with(MANIFEST_TARGET_PGTBLSPC);
 
-                let mut mani_name_bytes = manifest_name_bytes.clone();
-                let mut new_pg_path = pg_path.to_string();
-                let mut link_entry_name = entry_name.clone();
-
                 if is_tablespace {
-                    // Strip pg_data/ prefix from manifest name
-                    let shortened = &manifest_name_bytes[MANIFEST_TARGET_PGDATA.len() + 1..];
-                    mani_name_bytes = shortened.to_vec();
+                    // Strip pg_data off the target name so it begins with pg_tblspc instead. This
+                    // reflects how the files are stored in the backup directory.
+                    let target_name = &manifest_name_bytes[MANIFEST_TARGET_PGDATA.len() + 1..];
+                    target.name = crate_types::String::from_bytes(target_name);
+                    target.tablespace_id = entry_name.parse().unwrap_or(0);
 
-                    // Parse tablespace oid from link name
-                    let ts_id: u32 = entry_name.parse().unwrap_or(0);
-
-                    // Look up tablespace name
-                    let ts_name = if let Some(ref ts_list) = tablespace_list {
+                    // The name comes from the list, or from the oid when there is none (offline)
+                    target.tablespace_name = if let Some(ts_list) = tablespace_list {
                         ts_list
                             .iter()
-                            .find(|(id, _)| *id == ts_id)
+                            .find(|(id, _)| *id == target.tablespace_id)
                             .map(|(_, name)| name.clone())
                     } else {
                         Some(crate_types::String::from_bytes(
-                            format!("ts{}", entry_name).as_bytes(),
+                            format!("ts{entry_name}").as_bytes(),
                         ))
                     };
 
-                    let mtarget = ManifestTarget {
-                        name: crate_types::String::from_bytes(&mani_name_bytes),
-                        type_: ManifestTargetType::Link,
-                        path: crate_types::String::new(),
-                        file: None,
-                        tablespace_id: ts_id,
-                        tablespace_name: ts_name,
-                    };
-                    manifest.target_add(&mtarget);
-
-                    // Add dummy pg_tblspc path if not present
-                    let tblspc_name_bytes = MANIFEST_TARGET_PGTBLSPC;
-                    let has_tblspc_path = manifest
-                        .path_list
-                        .iter()
-                        .any(|p| p.name.bytes() == tblspc_name_bytes);
-                    if !has_tblspc_path {
-                        let base_path_info = manifest
-                            .path_list
-                            .iter()
-                            .find(|p| p.name.bytes() == MANIFEST_TARGET_PGDATA);
-                        let (bmode, buser, bgroup) = if let Some(bp) = base_path_info {
-                            (bp.mode, bp.user.clone(), bp.group.clone())
-                        } else {
-                            (0o700u32, None, None)
-                        };
+                    // Add a dummy pg_tblspc path if not present, with the attributes of pg_data. It
+                    // is ignored by restore but is part of the manifest format.
+                    let tblspc_name = crate_types::String::from_bytes(MANIFEST_TARGET_PGTBLSPC);
+                    if manifest.path_find(&tblspc_name).is_none() {
+                        let base = manifest
+                            .path_find(&crate_types::String::from_bytes(MANIFEST_TARGET_PGDATA))
+                            .expect("pg_data is added before the walk")
+                            .clone();
                         manifest.path_add(&ManifestPath {
-                            name: crate_types::String::from_bytes(tblspc_name_bytes),
-                            mode: bmode,
-                            user: buser.clone(),
-                            group: bgroup.clone(),
-                        });
-                        manifest.path_add(&ManifestPath {
-                            name: crate_types::String::from_bytes(&mani_name_bytes),
-                            mode: bmode,
-                            user: buser,
-                            group: bgroup,
+                            name: tblspc_name,
+                            ..base
                         });
                     }
 
-                    // Update paths for recursing into the tablespace link
-                    new_pg_path = format!("{}/{}", pg_path, entry_name);
+                    // The link destination is not where data is stored, since PostgreSQL creates a
+                    // subpath per version and catalog, so it is also a dummy path. It takes the
+                    // attributes of pg_data/pg_tblspc.
+                    let parent = manifest
+                        .path_find(&crate_types::String::from_bytes(manifest_parent_name))
+                        .expect("a path is added before its contents")
+                        .clone();
+                    manifest.path_add(&ManifestPath {
+                        name: target.name.clone(),
+                        ..parent
+                    });
 
-                    let ts_id_bytes = pg_tablespace_id_str(pg_version, pg_catalog_version);
-                    let ts_id_slice: Vec<u8> = ts_id_bytes.bytes().to_vec();
-                    mani_name_bytes.push(b'/');
-                    mani_name_bytes.extend_from_slice(&ts_id_slice);
-                    link_entry_name =
-                        std::string::String::from_utf8_lossy(&ts_id_slice).to_string();
-                } else {
-                    // Regular link
-                    let mtarget = ManifestTarget {
-                        name: crate_types::String::from_bytes(&mani_name_bytes),
-                        type_: ManifestTargetType::Link,
-                        path: crate_types::String::from_bytes(link_dest.as_bytes()),
-                        file: None,
-                        tablespace_id: 0,
-                        tablespace_name: None,
-                    };
-                    manifest.target_add(&mtarget);
+                    // Only the subpath of this version is part of the cluster
+                    linked_parent_name = target_name.to_vec();
+                    linked_pg_path = format!("{pg_path}/{entry_name}");
+                    linked_name = std::string::String::from_utf8_lossy(tablespace_id).into_owned();
                 }
 
-                // Add link entry
-                let link_dest_str = crate_types::String::from_bytes(link_dest.as_bytes());
-                manifest.link_add(&ManifestLink {
-                    name: crate_types::String::from_bytes(&mani_name_bytes),
-                    destination: link_dest_str,
-                    user: cu.clone(),
-                    group: cg.clone(),
-                });
+                let linked = storage
+                    .info(
+                        &format!("{linked_pg_path}/{linked_name}"),
+                        InfoLevel::Detail,
+                        true,
+                    )
+                    .ok()
+                    .filter(|info| info.exists);
 
-                // Follow the link and recurse if it exists
-                let link_pg_path = format!("{}/{}", new_pg_path, link_entry_name);
-                if let Ok(linked_info) = storage.info(&link_pg_path, InfoLevel::Detail, true) {
-                    if linked_info.exists {
-                        let sub_db_path = is_db_path(&mani_name_bytes, tablespace_id);
+                // The target of a link to a file is the path of that file and its name
+                if linked
+                    .as_ref()
+                    .is_some_and(|info| info.file_type != FileType::Path)
+                {
+                    let (path, file) = match link_dest.rsplit_once('/') {
+                        Some(("", file)) => ("/", file),
+                        Some(split) => split,
+                        None => ("", link_dest.as_str()),
+                    };
+                    target.path = crate_types::String::from_bytes(path.as_bytes());
+                    target.file = Some(crate_types::String::from_bytes(file.as_bytes()));
+                }
+                manifest.target_add(&target);
 
-                        if linked_info.file_type == FileType::Path {
-                            manifest_build_info(
-                                manifest,
-                                storage,
-                                pg_version,
-                                pg_catalog_version,
-                                online,
-                                checksum_page,
-                                bundle,
-                                block_incr,
-                                block_incr_map,
-                                &mani_name_bytes,
-                                &new_pg_path,
-                                sub_db_path,
-                                excluded_single,
-                                excluded_content,
-                                manifest_wal_name,
-                                tablespace_id,
-                                tablespace_list,
-                                timestamp_start,
-                            );
-                        }
-                    }
+                // Add what the link leads to, and nothing else from the directory it is found in
+                if let Some(linked) = linked {
+                    manifest_build_info(
+                        manifest,
+                        storage,
+                        pg_version,
+                        online,
+                        checksum_page,
+                        bundle,
+                        block_incr,
+                        block_incr_map,
+                        &linked_parent_name,
+                        &linked_pg_path,
+                        vec![manifest_build_entry(linked_name, linked)],
+                        db_path,
+                        excluded_single,
+                        excluded_content,
+                        manifest_wal_name,
+                        tablespace_id,
+                        tablespace_list,
+                        timestamp_start,
+                    );
                 }
             }
 
@@ -2967,7 +2971,6 @@ pub fn manifest_new_build(
         &mut this,
         storage_pg,
         pg_version,
-        pg_catalog_version,
         online,
         checksum_page,
         bundle,
@@ -2975,6 +2978,7 @@ pub fn manifest_new_build(
         block_incr_map,
         MANIFEST_TARGET_PGDATA,
         &pg_path,
+        manifest_build_entries(storage_pg, &pg_path),
         false,
         &excluded_single,
         &excluded_content,
