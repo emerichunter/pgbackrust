@@ -32,6 +32,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 19 | Tests liés à une machine, ou qui passent sans comparer | Mineur | À corriger |
 | 20 | Un lien symbolique hors tablespace (`pg_wal`) fait planter le backup | Critique | Clos (round 83), tests de `crate-info` |
 | 21 | Une seule option `--tablespace-map` est prise en compte | Majeur | À corriger |
+| 22 | L'erreur d'une commande distante est parfois remplacée par une erreur de lecture | Mineur | À corriger |
 
 ## Critiques
 
@@ -181,6 +182,13 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Constat :** un des deux tablespaces garde son emplacement d'origine. R refuse alors de restaurer si ce dossier contient des fichiers (erreur 40). S'il est vide ou absent, la restauration peut y écrire.
 - **Cause :** `hash_option` (`crates/crate-command/src/restore.rs`) ne lit qu'une paire clé-valeur. `--link-map` utilise la même fonction. Proche du bug 11.
 - **Contournement :** `--tablespace-map-all`.
+
+### 22. L'erreur d'une commande distante est parfois remplacée par une erreur de lecture
+
+- **Reproduire :** `remote_command_exit_code_propagates` (`crates/crate-protocol/tests/remote_helper.rs`) sur une machine chargée : 5 échecs sur 40. Échec aux deux passages de la CI qui l'ont exécuté. Les six autres échecs du fichier en découlent (verrou empoisonné).
+- **Constat :** erreur `file-read` au lieu du code et du message de la commande.
+- **Cause :** `RemoteChild::check` (`crates/crate-protocol/src/helper.rs`) teste la fin du processus une seule fois, dès la fermeture de sa sortie. Le processus peut ne pas être encore terminé.
+- **Attendu :** après la fermeture de la sortie, attendre brièvement la fin du processus.
 
 ## À décider, ce ne sont pas des bugs de portage
 

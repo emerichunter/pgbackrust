@@ -46,6 +46,7 @@ jobs:
           echo "C_BIN=$C_BIN" >> "$GITHUB_ENV"
 
       - name: Build PgBackRust
+        id: build
         run: cargo build --release -p pgbackrust
 
       - name: Check formatting
@@ -57,7 +58,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      # Also after a failed lint or test step, which still fails the job: the scenarios are the proof
+      # that backups can be restored, and must not be hidden by an unrelated failure.
       - name: Run end-to-end harness
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set +e
           sudo env \
