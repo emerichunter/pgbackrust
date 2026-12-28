@@ -43,7 +43,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 /// Recursively copy a directory tree.
@@ -493,18 +493,19 @@ fn offline_backup_matches_the_oracle() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the offline oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
-    if !Path::new(&pgdata()).join("global/pg_control").exists() {
-        eprintln!("skipping: no pg_control in PGBR_PGDATA");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
+    let pg = pgdata();
+    assert!(
+        !pg.is_empty() && Path::new(&pg).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     let root = temp_root("run");
     let source = root.join("pg");
-    copy_tree(Path::new(&pgdata()), &source);
+    copy_tree(Path::new(&pg), &source);
     remove_unlogged_main_forks(&source);
 
     let control = pg_control_from_path(&source.to_string_lossy()).expect("read copied pg_control");

@@ -32,7 +32,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn pgport() -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
 }
 
 fn write_config(root: &Path, repo: &Path, log: &Path) -> PathBuf {
@@ -41,10 +67,11 @@ fn write_config(root: &Path, repo: &Path, log: &Path) -> PathBuf {
         &conf,
         format!(
             "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-stderr=off\n\n\
-             [{STANZA}]\npg1-path={}\n",
+             [{STANZA}]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             log.display(),
-            pgdata()
+            pgdata(),
+            pgport()
         ),
     )
     .expect("write config");
@@ -53,6 +80,9 @@ fn write_config(root: &Path, repo: &Path, log: &Path) -> PathBuf {
 
 #[test]
 fn stanza_create_writes_both_info_files_for_an_unencrypted_repository() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let root = temp_root("unencrypted");
     let repo = root.join("repo");
     let log = root.join("log");

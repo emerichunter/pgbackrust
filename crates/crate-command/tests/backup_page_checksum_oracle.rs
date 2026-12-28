@@ -40,11 +40,24 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 fn pgport() -> String {
-    std::env::var("PGBR_PGPORT").unwrap_or_else(|_| "55432".to_string())
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 fn os_user() -> String {
@@ -124,15 +137,15 @@ fn page_checksum_error_matches_the_oracle() {
         );
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let pg = PathBuf::from(pgdata());
-    if !pg.join("global/pg_control").exists() {
-        eprintln!("skipping: no PGDATA at {}", pg.display());
-        return;
-    }
+    assert!(
+        !pg.as_os_str().is_empty() && pg.join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
     let pg_path = pg.to_string_lossy().to_string();
 
     // Inject the corrupt relation for the duration of the test.

@@ -9,7 +9,7 @@
 //! The oracle differential that has the reference binary restore a PgBackRust-written encrypted
 //! backup lives in `backup_encrypted_oracle.rs` because it needs the reference binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate_command::backup::cmd_backup;
 use crate_command::restore::{restore_from_repo, save_restart_manifest};
@@ -46,7 +46,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
+}
+
+fn pgport(pg: &str) -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{pg}/postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 fn repo_cipher() -> RepoCipher {
@@ -153,6 +179,9 @@ fn restart_manifest_carries_no_key_material() {
 
 #[test]
 fn encrypted_full_backup_round_trips() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let root = temp_root("roundtrip");
     let repo = root.join("repo");
     let log = root.join("log");
@@ -178,11 +207,12 @@ fn encrypted_full_backup_round_trips() {
         &conf,
         format!(
             "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={}\n\
-             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port=5432\n",
+             log-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             CIPHER_PASS,
             log.display(),
-            pgdata()
+            pgdata(),
+            pgport(&pgdata()),
         ),
     )
     .expect("write config");

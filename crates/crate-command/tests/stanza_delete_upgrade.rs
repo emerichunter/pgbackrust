@@ -50,7 +50,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn pgport() -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
 }
 
 /// A configuration with a repo, log and lock path under `root` and the stanza sections named.
@@ -58,7 +84,11 @@ fn write_conf(root: &Path, stanzas: &[&str], global_extra: &str) -> PathBuf {
     let conf = root.join("pgbackrest.conf");
     let mut sections = std::string::String::new();
     for stanza in stanzas {
-        sections.push_str(&format!("\n[{stanza}]\npg1-path={}\n", pgdata()));
+        sections.push_str(&format!(
+            "\n[{stanza}]\npg1-path={}\npg1-port={}\n",
+            pgdata(),
+            pgport()
+        ));
     }
 
     std::fs::write(
@@ -126,6 +156,9 @@ fn current_control() -> crate_postgres::control::PgControl {
 /// With content in either directory the stop file is required, and `--force` does not bypass it.
 #[test]
 fn delete_requires_stop_file_even_with_force() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("del-stop");
     create_dirs(&root);
@@ -152,6 +185,9 @@ fn delete_requires_stop_file_even_with_force() {
 /// With a stop file and `postmaster.pid` present the delete is refused, then `--force` succeeds.
 #[test]
 fn delete_errors_when_postgres_running_then_force_succeeds() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("del-pg");
     create_dirs(&root);
@@ -185,6 +221,9 @@ fn delete_errors_when_postgres_running_then_force_succeeds() {
 /// An empty stanza is not an error and nothing is removed that was not asked for.
 #[test]
 fn delete_empty_stanza_is_not_an_error() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("del-empty");
     create_dirs(&root);
@@ -202,6 +241,9 @@ fn delete_empty_stanza_is_not_an_error() {
 /// The removed surface: both info files and their `.copy`, both directories and the stop file.
 #[test]
 fn delete_removes_exactly_the_stanza_surface() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("del-surface");
     create_dirs(&root);
@@ -236,6 +278,9 @@ fn delete_removes_exactly_the_stanza_surface() {
 /// Deleting one stanza must not touch a second stanza, and the repository stays readable.
 #[test]
 fn delete_leaves_other_stanza_readable_by_oracle() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("del-other");
     create_dirs(&root);
@@ -286,6 +331,9 @@ fn delete_leaves_other_stanza_readable_by_oracle() {
 /// A version/system-id change updates both info files; an unchanged control file is a no-op.
 #[test]
 fn upgrade_brings_info_files_to_the_current_database() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("upg-version");
     create_dirs(&root);
@@ -345,6 +393,9 @@ fn upgrade_brings_info_files_to_the_current_database() {
 /// The format move to 6 keeps the existing key as id 0 and adds the rotated WAL key at id 1.
 #[test]
 fn upgrade_to_format_6_rotates_the_key() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("upg-format6");
     create_dirs(&root);
@@ -404,6 +455,9 @@ fn upgrade_to_format_6_rotates_the_key() {
 /// An interrupted upgrade (the two files at different formats) is repaired.
 #[test]
 fn upgrade_repairs_an_interrupted_format_mismatch() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("upg-interrupted");
     create_dirs(&root);
@@ -440,6 +494,9 @@ fn upgrade_repairs_an_interrupted_format_mismatch() {
 /// A requested format below the current one is refused with the exact message.
 #[test]
 fn upgrade_refuses_to_downgrade() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("upg-downgrade");
     create_dirs(&root);
@@ -475,6 +532,9 @@ fn upgrade_refuses_to_downgrade() {
 /// A repository upgraded by us is read by the reference binary (`info` and `verify`).
 #[test]
 fn upgrade_repository_is_readable_by_oracle() {
+    if require_pgdata().is_none() {
+        return;
+    }
     if !Path::new(ORACLE).exists() {
         eprintln!("skipping: oracle missing at {ORACLE}");
         return;
@@ -526,6 +586,9 @@ fn upgrade_repository_is_readable_by_oracle() {
 /// `cmd_stanza_create` is used by the setup helpers; this keeps the link explicit for the linter.
 #[test]
 fn create_helper_is_wired() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = lock();
     let root = temp_root("create-wired");
     create_dirs(&root);

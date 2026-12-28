@@ -66,7 +66,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 fn write_conf(root: &Path, who: &str, repo: &Path, pg: &Path) -> PathBuf {
@@ -319,15 +319,15 @@ fn codec_differential_against_the_oracle() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the codec oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let seed = pgdata();
-    if !Path::new(&seed).join("global/pg_control").exists() {
-        eprintln!("skipping: {seed} is not a PostgreSQL data directory");
-        return;
-    }
+    assert!(
+        !seed.is_empty() && Path::new(&seed).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     let root = temp_root("codecs");
     let pg = minimal_pg(&root, &seed);

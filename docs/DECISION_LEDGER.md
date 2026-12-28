@@ -187,6 +187,20 @@ dedicated crate.
 through `/etc/passwd` where available, and a documented gap for NSS-only users. Revisit if a user
 hits it.
 
+### D7. License — CLOSED: MIT (user decision, 2026-12-27)
+
+**Decision: MIT**, the same license as upstream pgBackRest (`meson.build`: `license: 'MIT'`),
+final unless the user says otherwise. `LICENSE` carries the MIT text with PgBackRust's own
+copyright line; upstream's license and copyright notice are preserved unmodified in
+`LICENSE.pgbackrest` (the whole obligation of MIT on a derived work). There is no `NOTICE`
+file: MIT has no such concept, and adding one would create ceremony without a legal purpose.
+
+Reason: there is no commercial intent — this is a drop-in replacement for pgBackRest — and a
+merge upstream is a real possibility. Apache-2.0 would turn that merge into a per-contributor
+consent problem; with MIT on both sides, upstream's notice intact, a merge is a file move rather
+than a legal negotiation. The project is a Rust reimplementation written from pgBackRest's source
+and claims no clean-room provenance.
+
 ## Where each decision leaves us
 
 Reading the three axes together:
@@ -220,3 +234,4 @@ Decisions are made when the round needs them, never in advance, and never silent
   third C dependency and a system-library dependency, so the choice is recorded rather than assumed.
 - **D4** — sftp backend round.
 - **D5, D6** — whenever the affected output is first rendered.
+- **D7** — closed 2026-12-27: MIT, with upstream's license preserved in `LICENSE.pgbackrest`.

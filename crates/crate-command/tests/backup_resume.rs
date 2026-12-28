@@ -49,15 +49,24 @@ fn temp_root(name: &str) -> PathBuf {
 
 /// The data directory of the fixture cluster (`PGBR_PGDATA`).
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
-/// The fixture cluster's port (`PGBR_PGPORT`, frozen listens on 55432).
+/// The fixture cluster's port (`PGBR_PGPORT`, else the cluster's postmaster.pid).
 fn pgport() -> u16 {
-    std::env::var("PGBR_PGPORT")
-        .unwrap_or_else(|_| "55432".to_string())
-        .parse()
-        .expect("pg port")
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port.parse().expect("pg port");
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse().ok())
+        })
+        .unwrap_or(5432)
 }
 
 fn os_user() -> String {
@@ -160,8 +169,8 @@ fn mtime(path: &Path) -> std::time::SystemTime {
 fn resumable_backup_reuses_valid_files_and_recopies_corrupt_ones() {
     let _guard = config_guard();
     let pg = PathBuf::from(pgdata());
-    if !pg.join("global/pg_control").exists() {
-        eprintln!("skipping: no PGDATA at {}", pg.display());
+    if pg.as_os_str().is_empty() || !pg.join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
         return;
     }
 
@@ -273,8 +282,8 @@ fn resumable_backup_reuses_valid_files_and_recopies_corrupt_ones() {
 fn resume_disabled_removes_the_partial_backup() {
     let _guard = config_guard();
     let pg = PathBuf::from(pgdata());
-    if !pg.join("global/pg_control").exists() {
-        eprintln!("skipping: no PGDATA at {}", pg.display());
+    if pg.as_os_str().is_empty() || !pg.join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
         return;
     }
 
@@ -330,8 +339,8 @@ fn resume_disabled_removes_the_partial_backup() {
 fn resume_with_nothing_to_resume_is_silent() {
     let _guard = config_guard();
     let pg = PathBuf::from(pgdata());
-    if !pg.join("global/pg_control").exists() {
-        eprintln!("skipping: no PGDATA at {}", pg.display());
+    if pg.as_os_str().is_empty() || !pg.join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
         return;
     }
 

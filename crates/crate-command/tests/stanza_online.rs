@@ -43,20 +43,45 @@ fn temp_root(name: &str) -> PathBuf {
     path
 }
 
-/// The data directory of the fixture cluster (`PGBR_PGDATA`), defaulting to the frozen copy.
+/// The data directory of the fixture cluster (`PGBR_PGDATA`). The test skips when it is unset.
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
-/// The port of the fixture cluster, read from the environment the same way `pgdata` is and
-/// defaulting to the frozen cluster's 55432.
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
+}
+
+fn port_of(pg: &str) -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{pg}/postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
+}
+
+/// The port of the fixture cluster (`PGBR_PGPORT`, else the cluster's postmaster.pid).
 fn pgport() -> String {
-    std::env::var("PGBR_PGPORT").unwrap_or_else(|_| "55432".to_string())
+    port_of(&pgdata())
 }
 
 /// The data directory of the other cluster on this host, used as the "wrong" port target.
 fn main_pgdata() -> String {
-    std::env::var("PGBR_MAIN_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_MAIN_PGDATA").unwrap_or_default()
 }
 
 fn os_user() -> String {
@@ -121,6 +146,14 @@ fn mismatch_message(
 /// cluster and `pg-port` reaches another — the exact differential failure.
 #[test]
 fn stanza_create_online_aborts_with_058_on_path_port_mismatch() {
+    if require_pgdata().is_none() {
+        return;
+    }
+    let main_pg = main_pgdata();
+    if main_pg.is_empty() || !Path::new(&main_pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_MAIN_PGDATA to a second PostgreSQL data directory");
+        return;
+    }
     let _guard = config_lock();
     let root = temp_root("mismatch");
     let (repo, log) = make_dirs(&root);
@@ -128,14 +161,13 @@ fn stanza_create_online_aborts_with_058_on_path_port_mismatch() {
     let pg_path = pgdata();
     let control = pg_control_from_path(&pg_path).expect("read control from the configured path");
 
-    // The queried cluster is the main one (port 5432) while `pg-path` is the frozen cluster, so the
-    // server reports the main data directory.
-    let main = Db::open_with_port(Path::new(&main_pgdata()), "postgres", &os_user(), 5432)
+    let main_port: u16 = port_of(&main_pg).parse().expect("main port");
+    let main = Db::open_with_port(Path::new(&main_pg), "postgres", &os_user(), main_port)
         .expect("connect to the main cluster");
     let db_path = main.pg_data_path().to_string();
     let db_version = crate_postgres::version::pg_version_to_str(main.pg_version());
 
-    let conf = write_config(&root, &repo, &log, &pg_path, "5432");
+    let conf = write_config(&root, &repo, &log, &pg_path, &main_port.to_string());
     load(&conf, "stanza-create", &[]);
 
     let error = cmd_stanza_create().expect_err("path/port mismatch must abort");
@@ -155,6 +187,9 @@ fn stanza_create_online_aborts_with_058_on_path_port_mismatch() {
 /// `stanza-create` (online) succeeds when `pg-path` and `pg-port` name the same cluster.
 #[test]
 fn stanza_create_online_succeeds_when_path_and_port_agree() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = config_lock();
     let root = temp_root("agree");
     let (repo, log) = make_dirs(&root);
@@ -181,6 +216,9 @@ fn stanza_create_online_succeeds_when_path_and_port_agree() {
 /// actually carries the option, using the same online helper `pgValidate()` now uses.
 #[test]
 fn check_db_config_archive_mode_off_is_reached_from_online_session() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = config_lock();
     let root = temp_root("archive-off");
     let (repo, log) = make_dirs(&root);
@@ -218,6 +256,9 @@ fn check_db_config_archive_mode_off_is_reached_from_online_session() {
 /// required (common.c:77-79).
 #[test]
 fn no_online_reads_the_control_file_without_a_database() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let _guard = config_lock();
     let root = temp_root("offline");
     let (repo, log) = make_dirs(&root);

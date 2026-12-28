@@ -39,7 +39,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
+}
+
+fn pgport(pg: &str) -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{pg}/postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 fn os_user() -> String {
@@ -95,6 +121,9 @@ fn decompress(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn full_backup_writes_a_verifiable_layout_and_releases_the_backup_point() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let root = temp_root("full");
     let repo = root.join("repo");
     let log = root.join("log");
@@ -117,10 +146,11 @@ fn full_backup_writes_a_verifiable_layout_and_releases_the_backup_point() {
     std::fs::write(
         &conf,
         format!(
-            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port=5432\n",
+            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             log.display(),
-            pgdata()
+            pgdata(),
+            pgport(&pgdata()),
         ),
     )
     .expect("write config");
@@ -241,8 +271,13 @@ fn full_backup_writes_a_verifiable_layout_and_releases_the_backup_point() {
     );
 
     // The backup point must have been released. A second start must succeed, then be stopped.
-    let mut db =
-        Db::open(Path::new(&pgdata()), "postgres", &os_user()).expect("connect after backup");
+    let mut db = Db::open_with_port(
+        Path::new(&pgdata()),
+        "postgres",
+        &os_user(),
+        pgport(&pgdata()).parse().expect("pg port"),
+    )
+    .expect("connect after backup");
     db.backup_start("pgbr-backup-full-test", false)
         .expect("cluster must not be left in backup mode");
     db.backup_stop().expect("stop the verification backup");

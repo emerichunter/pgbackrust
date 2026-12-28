@@ -66,7 +66,7 @@ fn pg16_fixture_parses_to_the_values_pg_controldata_reported() {
     let data = read_fixture(16);
     let control = PgControl::from_bytes(&data[..512]).expect("fixture must parse");
 
-    // Recorded from `pg_controldata -D /var/lib/postgresql/16/main` and SQL on 2026-10-22.
+    // Recorded from a PostgreSQL 16 cluster's pg_controldata and SQL on 2026-10-22.
     assert_eq!(control.version, 160000, "version");
     assert_eq!(control.control_version, 1300, "pg_control version number");
     assert_eq!(control.catalog_version, 202307071, "catalog version number");

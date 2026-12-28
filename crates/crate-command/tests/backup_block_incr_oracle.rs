@@ -42,7 +42,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 fn pgdata_port(dir: &str) -> u16 {
@@ -164,15 +164,15 @@ fn block_incremental_differential_against_the_oracle() {
         );
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let live = pgdata();
-    if !Path::new(&live).join("global/pg_control").exists() {
-        eprintln!("skipping: {live} is not a PostgreSQL data directory");
-        return;
-    }
+    assert!(
+        !live.is_empty() && Path::new(&live).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
     let port = pgdata_port(&live);
 
     let root = temp_root("diff");

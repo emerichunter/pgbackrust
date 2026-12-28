@@ -34,7 +34,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 /// A minimal but valid PGDATA: the fixture's `pg_control`, a `PG_VERSION`, and one relation page

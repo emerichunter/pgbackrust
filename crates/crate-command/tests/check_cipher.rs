@@ -54,7 +54,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn pgport() -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
 }
 
 /// Write a config for an encrypted repository whose passphrase is `pass`.
@@ -65,11 +91,12 @@ fn write_encrypted_config(root: &Path, repo: &Path, log: &Path, pass: &str) -> P
         format!(
             "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={}\n\
              log-path={}\nlog-level-console=off\nlog-level-stderr=off\n\n\
-             [{STANZA}]\npg1-path={}\n",
+             [{STANZA}]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             pass,
             log.display(),
-            pgdata()
+            pgdata(),
+            pgport(),
         ),
     )
     .expect("write encrypted config");
@@ -91,6 +118,9 @@ fn load_check_config(conf: &Path) {
 /// the warning names the new HINT with the ` and change it with stanza-rekey.` suffix.
 #[test]
 fn check_warns_on_the_example_passphrase() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let root = temp_root("example");
     let repo = root.join("repo");
     let log = root.join("log");

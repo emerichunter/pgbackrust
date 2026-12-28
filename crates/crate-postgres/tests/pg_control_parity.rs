@@ -5,9 +5,8 @@
 //!
 //! # Pre-requisites
 //!
-//! Set `PGBR_PGDATA` to the cluster data directory, or this test will try the default
-//! `/var/lib/postgresql/16/main`. If neither path exists, the test returns early with
-//! an explicit eprintln — never silently.
+//! Set `PGBR_PGDATA` to the cluster data directory; if it is unset or has no
+//! `global/pg_control`, the test returns early with an explicit eprintln — never silently.
 //!
 //! # Comparisons
 //!
@@ -37,13 +36,7 @@ fn find_pgdata() -> Option<PathBuf> {
         );
         return None;
     }
-    let default = PathBuf::from("/var/lib/postgresql/16/main");
-    if default.join("global/pg_control").exists() {
-        return Some(default);
-    }
-    eprintln!(
-        "[pg_control_parity] no PGDATA found (tried PGBR_PGDATA env and /var/lib/postgresql/16/main) — skipping"
-    );
+    eprintln!("[pg_control_parity] skipping: set PGBR_PGDATA to a PostgreSQL data directory");
     None
 }
 
@@ -52,6 +45,22 @@ fn os_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn port_of(pgdata: &std::path::Path) -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(pgdata.join("postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(5432)
 }
 
 #[test]
@@ -79,8 +88,8 @@ fn pg_control_values_match_cluster() {
 
     // Connect to the cluster to get oracle values
     let user = os_user();
-    let mut client =
-        PgClient::connect(&pgdata, "postgres", &user).expect("failed to connect to PostgreSQL");
+    let mut client = PgClient::connect_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to connect to PostgreSQL");
 
     // 1. system_identifier == pg_control_system()
     let result = client

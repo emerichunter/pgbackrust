@@ -36,7 +36,24 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn pgport() -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 /// A small but valid PGDATA: the fixture's `pg_control`, `PG_VERSION`, one relation page per
@@ -72,9 +89,10 @@ fn write_conf(root: &Path, repo: &Path, pg_path: &str) -> PathBuf {
         &conf,
         format!(
             "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-file=detail\nexpire-auto=n\n\n\
-             [{STANZA}]\npg1-path={pg_path}\npg1-port=5432\n",
+             [{STANZA}]\npg1-path={pg_path}\npg1-port={}\n",
             repo.display(),
             log.display(),
+            pgport(),
         ),
     )
     .expect("write config");

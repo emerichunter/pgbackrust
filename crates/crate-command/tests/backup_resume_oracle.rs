@@ -46,14 +46,23 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 fn pgport() -> u16 {
-    std::env::var("PGBR_PGPORT")
-        .unwrap_or_else(|_| "55432".to_string())
-        .parse()
-        .expect("pg port")
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port.parse().expect("pg port");
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse().ok())
+        })
+        .unwrap_or(5432)
 }
 
 fn os_user() -> String {
@@ -278,15 +287,15 @@ fn resume_differential_and_cross_restore() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the resume oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let pg = PathBuf::from(pgdata());
-    if !pg.join("global/pg_control").exists() {
-        eprintln!("skipping: no PGDATA at {}", pg.display());
-        return;
-    }
+    assert!(
+        !pg.as_os_str().is_empty() && pg.join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     let root = temp_root("diff");
     let our_repo = root.join("our/repo");

@@ -22,7 +22,9 @@ static STAT_LOCAL: Mutex<Option<BTreeMap<String, u64>>> = Mutex::new(None);
 /// A second call resets the collector rather than asserting, so tests and a following command in
 /// the same process start from a clean list.
 pub fn stat_init() {
-    *STAT_LOCAL.lock().expect("stat mutex") = Some(BTreeMap::new());
+    *STAT_LOCAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BTreeMap::new());
 }
 
 /// Increment stat by one (`statInc()`, `stat.c:76-88`).
@@ -31,7 +33,9 @@ pub fn stat_init() {
 /// When [`stat_init`] has not been called, matching upstream's `ASSERT(statLocalData.memContext
 /// != NULL)`.
 pub fn stat_inc(key: &str) {
-    let mut guard = STAT_LOCAL.lock().expect("stat mutex");
+    let mut guard = STAT_LOCAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stats = guard
         .as_mut()
         .expect("statInit() must be called before statInc()");
@@ -46,7 +50,9 @@ pub fn stat_inc(key: &str) {
 /// [`stat_init`] simply has nothing to report.
 #[must_use]
 pub fn stat_to_json() -> Option<CString> {
-    let mut guard = STAT_LOCAL.lock().expect("stat mutex");
+    let mut guard = STAT_LOCAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if guard.is_none() {
         *guard = Some(BTreeMap::new());
@@ -83,14 +89,18 @@ mod tests {
 
     #[test]
     fn empty_collector_has_no_json() {
-        let _guard = TEST_LOCK.lock().expect("test lock");
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         stat_init();
         assert!(stat_to_json().is_none(), "no stats yet");
     }
 
     #[test]
     fn accumulates_and_sorts_by_key() {
-        let _guard = TEST_LOCK.lock().expect("test lock");
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         stat_init();
 
         stat_inc("tls.client");
@@ -107,8 +117,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "statInit() must be called before statInc()")]
     fn stat_inc_before_init_panics() {
-        let _guard = TEST_LOCK.lock().expect("test lock");
-        *STAT_LOCAL.lock().expect("stat mutex") = None;
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *STAT_LOCAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         stat_inc("x");
     }
 }

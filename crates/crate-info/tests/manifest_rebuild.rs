@@ -4,7 +4,7 @@
 //!   1. Always  — load the committed fixture through [`manifest_load`], serialise it back through
 //!      [`manifest_save`], and require **byte equality**. This proves loader and serialiser are
 //!      exact inverses and needs no live PostgreSQL.
-//!   2. Rebuild — when `PGBR_PGDATA` points at a reachable cluster (or the default path exists),
+//!   2. Rebuild — when `PGBR_PGDATA` points at a reachable cluster,
 //!      build a fresh manifest with [`manifest_new_build`] using the header values parsed from the
 //!      fixture, serialise it, and compare it to the fixture. Only the fields set at backup
 //!      *completion* are normalised; everything else must match.
@@ -152,23 +152,54 @@ fn manifest_rebuild_matches_oracle() {
         l.group = group_default.clone();
     }
 
+    // The fixture is a snapshot of a specific cluster state. If a non-volatile file that exists
+    // in the fixture has changed and its live mtime is newer than the fixture snapshot, another
+    // process (typically another test in this workspace) moved the cluster under the fixture;
+    // comparing would measure drift, not the builder. Say so instead of failing obscurely.
+    let fixture_stop = oracle.data.backup_timestamp_stop;
+    let oracle_files: std::collections::BTreeMap<String, (Option<Vec<u8>>, u64)> = oracle
+        .file_list
+        .iter()
+        .map(|file| {
+            (
+                file.name.log_text(),
+                (file.checksum_sha1.clone(), file.size),
+            )
+        })
+        .collect();
+    if let Some(file) = built.file_list.iter().find(|file| {
+        let name = file.name.log_text();
+        if VOLATILE_FILES.contains(&name.as_str()) {
+            return false;
+        }
+        let Some((checksum, size)) = oracle_files.get(&name) else {
+            return false; // live-only files are governed by the capped tolerance above
+        };
+        (checksum != &file.checksum_sha1 || *size != file.size) && file.timestamp > fixture_stop
+    }) {
+        eprintln!(
+            "skipping live rebuild comparison: {} was modified at {} after the fixture snapshot \
+             (timestamp stop {}); the live cluster is not the fixture state",
+            file.name.log_text(),
+            file.timestamp,
+            fixture_stop
+        );
+        return;
+    }
+
     let built_out = manifest_save(&built);
     let oracle_out = manifest_save(&oracle);
 
     compare(oracle_out.bytes(), built_out.bytes());
 }
 
-/// Resolve the cluster data directory: honour `PGBR_PGDATA`, else the host default if it exists.
+/// Resolve the cluster data directory from `PGBR_PGDATA`; None when unset or absent.
 fn resolve_pgdata() -> Option<String> {
-    if let Ok(dir) = std::env::var("PGBR_PGDATA") {
-        if std::path::Path::new(&dir).is_dir() {
-            return Some(dir);
-        }
-    }
-    let default = "/var/lib/postgresql/16/main";
-    if std::path::Path::new(default).is_dir() {
-        Some(default.to_string())
+    let dir = std::env::var("PGBR_PGDATA").ok()?;
+    if std::path::Path::new(&dir).is_dir() {
+        Some(dir)
     } else {
+        eprintln!("skipping manifest rebuild: PGBR_PGDATA={dir} is not a directory");
         None
     }
 }

@@ -58,13 +58,35 @@ fn os_user() -> String {
         .unwrap_or_else(|_| "postgres".to_string())
 }
 
-/// Discover the data directory and port of the live cluster served on port 5432, or skip.
+/// The live cluster port: `PGBR_PGPORT`, else `PGBR_PGDATA/postmaster.pid`, else 5432.
+fn live_port() -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    if let Ok(pgdata) = std::env::var("PGBR_PGDATA") {
+        if let Some(port) = std::fs::read_to_string(format!("{pgdata}/postmaster.pid"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .nth(3)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            })
+        {
+            return port;
+        }
+    }
+    5432
+}
+
+/// Discover the data directory and port of the live cluster, or skip.
 fn discover_live() -> Option<(String, u16)> {
     let mut client = PgClient::connect_port(
         Path::new("/var/run/postgresql"),
         "postgres",
         &os_user(),
-        5432,
+        live_port(),
     )
     .ok()?;
     let dir = client
@@ -239,13 +261,12 @@ fn bundle_differential_against_the_oracle() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the bundle oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let Some((live, port)) = discover_live() else {
-        eprintln!("skipping: no live PostgreSQL cluster on port 5432");
-        return;
+        panic!("PGBR_VERIFY_ORACLE is set but no live PostgreSQL cluster is reachable");
     };
 
     let root = temp_root("diff");

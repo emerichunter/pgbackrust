@@ -39,7 +39,33 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn require_pgdata() -> Option<String> {
+    let pg = pgdata();
+    if pg.is_empty() || !Path::new(&pg).join("global/pg_control").exists() {
+        eprintln!("skipping: set PGBR_PGDATA to a PostgreSQL data directory");
+        return None;
+    }
+    Some(pg)
+}
+
+fn pgport(pg: &str) -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{pg}/postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 fn os_user() -> String {
@@ -68,10 +94,11 @@ fn make_repo(root: &Path, repo: &Path, log: &Path) -> PathBuf {
     std::fs::write(
         &conf,
         format!(
-            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port=5432\n",
+            "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\n\n[test]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             log.display(),
-            pgdata()
+            pgdata(),
+            pgport(&pgdata()),
         ),
     )
     .expect("write config");
@@ -93,8 +120,13 @@ fn run_backup(conf: &Path, backup_type: &str) -> crate_error::Result<()> {
 }
 
 fn run_sql(database: &str, sql: &str) {
-    let mut client = PgClient::connect(Path::new(&pgdata()), database, &os_user())
-        .expect("connect to PostgreSQL");
+    let mut client = PgClient::connect_port(
+        Path::new(&pgdata()),
+        database,
+        &os_user(),
+        pgport(&pgdata()).parse().expect("pg port"),
+    )
+    .expect("connect to PostgreSQL");
     client.simple_query(sql).expect("run SQL");
 }
 
@@ -165,6 +197,9 @@ fn info_references(
 
 #[test]
 fn full_diff_incr_chain_is_referenced_and_round_trips() {
+    if require_pgdata().is_none() {
+        return;
+    }
     let root = temp_root("chain");
     let repo = root.join("repo");
     let log = root.join("log");

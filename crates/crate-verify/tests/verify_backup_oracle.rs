@@ -37,7 +37,24 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+fn pgport() -> String {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 /// Create the repository and run a full backup. Returns the repository root and backup label.
@@ -74,10 +91,11 @@ fn make_backup(root: &Path, repo: &Path, encrypted: bool) -> String {
         &conf,
         format!(
             "[global]\nrepo1-path={}\n{cipher_conf}log-path={}\nlog-level-console=off\n\n\
-             [{STANZA}]\npg1-path={}\npg1-port=5432\n",
+             [{STANZA}]\npg1-path={}\npg1-port={}\n",
             repo.display(),
             root.join("log").display(),
-            pgdata()
+            pgdata(),
+            pgport(),
         ),
     )
     .expect("write config");
@@ -158,10 +176,15 @@ fn verify_matches_the_oracle_on_a_pgbackrust_backup() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the verify oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
+    let pg = pgdata();
+    assert!(
+        !pg.is_empty() && Path::new(&pg).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     // ── Unencrypted ───────────────────────────────────────────────────────────
     let root = temp_root("plain");

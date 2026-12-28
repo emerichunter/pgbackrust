@@ -48,7 +48,7 @@ fn temp_root(name: &str) -> PathBuf {
 
 /// The cluster the backup copies: `PGBR_PGDATA` when set, else the host default.
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
 /// The port the cluster listens on, from `postmaster.pid` (line 4). `None` when the file is absent.

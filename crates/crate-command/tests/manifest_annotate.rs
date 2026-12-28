@@ -574,8 +574,10 @@ fn annotate_then_oracle_verify() {
         return;
     }
     let Some(oracle) = oracle() else {
-        eprintln!("skipping: reference binary not installed");
-        return;
+        panic!(
+            "PGBR_VERIFY_ORACLE is set but the reference binary is missing at \
+             /root/.hermes/tools/pgbackrest-oracle-65a32af7"
+        );
     };
 
     let root = temp_root("annotate-verify-oracle");
@@ -585,6 +587,10 @@ fn annotate_then_oracle_verify() {
 
     // A real repository: an empty stanza, then a full backup read from the live cluster.
     let pg_path = pgdata();
+    assert!(
+        !pg_path.is_empty() && Path::new(&pg_path).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
     let control = pg_control_from_path(&pg_path).expect("read pg_control");
     stanza_create_repo(
         STANZA,
@@ -784,21 +790,25 @@ const CIPHER_PASS: &str = "SOb5SRNoVLdVRtr2K3lr/oDmocARh2c+SObK6H8CtFY=";
 const REPO_FORMAT: u32 = 6;
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
-/// The port of the fixture cluster, read from the environment the way `pgdata` is and defaulting
-/// to the frozen copy's 55432. Read this rather than hardcoding 5432: the frozen cluster that
-/// `PGBR_PGDATA` points at listens on 55432, so a hardcoded 5432 reaches a *different* cluster and
-/// the differential would test the wrong thing (or abort with a `pg-path`/`pg-port` mismatch).
+/// The port of the fixture cluster (`PGBR_PGPORT`, else the cluster's postmaster.pid).
 fn pgport() -> String {
-    std::env::var("PGBR_PGPORT").unwrap_or_else(|_| {
-        if std::env::var("PGBR_PGDATA").is_ok() {
-            "55432".to_string()
-        } else {
-            "5432".to_string()
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
         }
-    })
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 /// Render our JSON manifest for an encrypted repository.
@@ -864,13 +874,19 @@ fn manifest_encrypted_matches_the_oracle() {
         return;
     }
     let Some(oracle) = oracle() else {
-        eprintln!("skipping: reference binary not installed");
-        return;
+        panic!(
+            "PGBR_ENCRYPTED_ORACLE is set but the reference binary is missing at \
+             /root/.hermes/tools/pgbackrest-oracle-65a32af7"
+        );
     };
 
     let root = temp_root("manifest-encrypted-oracle");
     let log = log_dir(&root);
     let pg_path = pgdata();
+    assert!(
+        !pg_path.is_empty() && Path::new(&pg_path).join("global/pg_control").exists(),
+        "PGBR_ENCRYPTED_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
     let pg_port = pgport();
     let control = pg_control_from_path(&pg_path).expect("read pg_control");
 

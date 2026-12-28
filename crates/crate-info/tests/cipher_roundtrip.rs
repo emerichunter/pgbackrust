@@ -189,11 +189,19 @@ fn encrypted_info_file_round_trip_with_wrong_pass_error() {
 /// cipher section reproduces the oracle layout (the `{"1": ...}` + current + rotate keys).
 #[test]
 fn oracle_written_format_6_archive_info_is_readable() {
-    let fixture_dir =
-        std::env::var("PGBR_ORACLE_FIXTURE").unwrap_or_else(|_| "/tmp/f6".to_string());
+    let fixture_dir = match std::env::var("PGBR_ORACLE_FIXTURE") {
+        Ok(dir) if !dir.is_empty() => dir,
+        _ => {
+            eprintln!(
+                "skipping oracle fixture check: set PGBR_ORACLE_FIXTURE to a format-6 fixture directory"
+            );
+            return;
+        }
+    };
     let archive_path = format!("{fixture_dir}/repo/archive/test/archive.info");
     if !std::path::Path::new(&archive_path).exists() {
-        return; // oracle fixture not present; the deterministic layout test above is the deliverable
+        eprintln!("skipping oracle fixture check: {archive_path} does not exist");
+        return;
     }
 
     let pass = std::fs::read_to_string(format!("{fixture_dir}/pass.txt")).expect("pass fixture");

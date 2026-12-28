@@ -41,7 +41,20 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
+}
+
+/// A non-empty pg1-path for differentials that do not touch a live cluster.
+fn non_live_pgdata() -> String {
+    let pg = pgdata();
+    if pg.is_empty() {
+        std::env::temp_dir()
+            .join("pgbr-log-dummy-pgdata")
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        pg
+    }
 }
 
 fn reset_dir(path: &Path) {
@@ -340,7 +353,7 @@ fn console_and_log_file_differential_for_stanza_create() {
         console: "info",
         file: "info",
         stderr: "error",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
     assert_same("stanza-create success", &theirs, &ours);
@@ -382,7 +395,7 @@ fn debug_source_prefix_and_timestamp_match_the_oracle() {
         console: "debug",
         file: "off",
         stderr: "off",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
 
@@ -458,7 +471,7 @@ fn console_stream_matches_oracle_across_commands() {
         ("stop", vec!["stop"], "info", "info", "off"),
     ];
 
-    let pg = pgdata();
+    let pg = non_live_pgdata();
     for (name, args, console, file, stderr) in cases {
         let (theirs, ours) = run_pair(&Case {
             name,
@@ -493,7 +506,7 @@ fn console_and_file_levels_are_filtered_separately() {
         console: "off",
         file: "info",
         stderr: "off",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
     assert_same("console off/file info", &theirs, &ours);
@@ -515,7 +528,7 @@ fn console_and_file_levels_are_filtered_separately() {
         console: "info",
         file: "off",
         stderr: "off",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
     assert_same("console info/file off", &theirs, &ours);
@@ -616,7 +629,7 @@ fn error_codes_survive_formatter_for_three_classes() {
         console: "info",
         file: "off",
         stderr: "off",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
     assert_same("043 class", &theirs, &ours);
@@ -635,7 +648,7 @@ fn error_codes_survive_formatter_for_three_classes() {
         console: "info",
         file: "off",
         stderr: "off",
-        pg_path: &pgdata(),
+        pg_path: &non_live_pgdata(),
         prepare: &no_prepare,
     });
     assert_same("055 class", &theirs, &ours);
@@ -976,7 +989,7 @@ fn run_warn_case(
             repo.display(),
             log.display(),
             lock.display(),
-            pgdata(),
+            non_live_pgdata(),
         ),
     )
     .expect("write config");

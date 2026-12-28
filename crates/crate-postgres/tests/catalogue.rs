@@ -6,8 +6,8 @@
 //!
 //! # Pre-requisites
 //!
-//! Set `PGBR_PGDATA` or fall back to `/var/lib/postgresql/16/main`. Tests are skipped
-//! with an explicit eprintln if no cluster is found.
+//! Set `PGBR_PGDATA` to a live cluster data directory. Tests are skipped with an explicit
+//! eprintln when the variable is unset or the directory has no `global/pg_control`.
 
 use std::path::PathBuf;
 
@@ -25,13 +25,7 @@ fn find_pgdata() -> Option<PathBuf> {
         );
         return None;
     }
-    let default = PathBuf::from("/var/lib/postgresql/16/main");
-    if default.join("global/pg_control").exists() {
-        return Some(default);
-    }
-    eprintln!(
-        "[catalogue] no PGDATA found (tried PGBR_PGDATA env and /var/lib/postgresql/16/main) — skipping"
-    );
+    eprintln!("[catalogue] skipping: set PGBR_PGDATA to a PostgreSQL data directory");
     None
 }
 
@@ -41,11 +35,27 @@ fn os_user() -> String {
         .unwrap_or_else(|_| "postgres".to_string())
 }
 
+fn port_of(pgdata: &std::path::Path) -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(pgdata.join("postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(5432)
+}
+
 /// Run an oracle query through the crate's client and return `(oid, name)` pairs.
 fn oracle_pairs(pgdata: &std::path::Path, query: &str) -> Vec<(u32, String)> {
     let user = os_user();
-    let mut client =
-        PgClient::connect(pgdata, "postgres", &user).expect("failed to connect oracle");
+    let mut client = PgClient::connect_port(pgdata, "postgres", &user, port_of(pgdata))
+        .expect("failed to connect oracle");
 
     let result = client.simple_query(query).expect("oracle query failed");
     assert!(!result.rows.is_empty(), "oracle query returned nothing");
@@ -68,7 +78,8 @@ fn databases_match_catalogue() {
     };
 
     let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     let ours = db.databases().expect("databases() failed");
     assert!(!ours.is_empty(), "databases() must not be empty");
@@ -87,7 +98,8 @@ fn tablespaces_match_catalogue() {
     };
 
     let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     let ours = db.tablespaces().expect("tablespaces() failed");
     assert!(!ours.is_empty(), "tablespaces() must not be empty");

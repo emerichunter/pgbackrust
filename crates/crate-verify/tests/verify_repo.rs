@@ -138,6 +138,10 @@ fn build_repository(root: &Path, corrupt: bool) -> (PathBuf, String, PathBuf) {
     (repo, label, data_path)
 }
 
+fn pg1_path() -> String {
+    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/nonexistent/pgdata".to_string())
+}
+
 fn load_config(root: &Path, repo: &Path) {
     std::fs::create_dir_all(root.join("log")).expect("create log dir");
     crate_log::handler::init(
@@ -158,9 +162,10 @@ fn load_config(root: &Path, repo: &Path) {
         &conf,
         format!(
             "[global]\nrepo1-path={}\nlog-path={}\nlog-level-console=off\nlog-level-file=detail\n\n\
-             [{STANZA}]\npg1-path=/var/lib/postgresql/16/main\n",
+             [{STANZA}]\npg1-path={}\n",
             repo.display(),
             root.join("log").display(),
+            pg1_path(),
         ),
     )
     .expect("write config");
@@ -314,9 +319,10 @@ fn run_oracle(root: &Path, repo: &Path, encrypted: bool) -> std::process::Output
         &conf,
         format!(
             "[global]\nrepo1-path={}\n{cipher}log-path={}\nlog-level-console=off\n\n\
-             [{STANZA}]\npg1-path=/var/lib/postgresql/16/main\n",
+             [{STANZA}]\npg1-path={}\n",
             repo.display(),
             root.join("oracle-log").display(),
+            pg1_path(),
         ),
     )
     .expect("write oracle config");

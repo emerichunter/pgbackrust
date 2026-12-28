@@ -423,18 +423,17 @@ fn barrier_restores_the_same_tree_and_logs_each_filesystem() {
 /// absent). Skipped when the tip oracle or the live cluster is unavailable.
 #[test]
 fn barrier_matches_the_oracle() {
-    const ORACLE: &str = "/root/.hermes/cache/scratch/pgbackrest-tip/bld/src/pgbackrest";
+    const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle";
     if std::env::var("PGBR_VERIFY_ORACLE").is_err() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the barrier oracle differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: tip oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let Some((live, port)) = discover_live() else {
-        eprintln!("skipping: no live PostgreSQL cluster on port 5432");
-        return;
+        panic!("PGBR_VERIFY_ORACLE is set but no live PostgreSQL cluster is reachable");
     };
 
     let root = temp_root("barrier-oracle");
@@ -571,13 +570,40 @@ fn barrier_matches_the_oracle() {
     );
 }
 
-/// Discover the data directory and port of the cluster served on port 5432, or skip.
+/// The live cluster port: `PGBR_PGPORT`, else `PGBR_PGDATA/postmaster.pid`, else 5432.
+fn live_port() -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    if let Ok(pgdata) = std::env::var("PGBR_PGDATA") {
+        if let Some(port) = std::fs::read_to_string(format!("{pgdata}/postmaster.pid"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .nth(3)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            })
+        {
+            return port;
+        }
+    }
+    5432
+}
+
+/// Discover the data directory and port of the live cluster, or skip.
 fn discover_live() -> Option<(String, u16)> {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string());
-    let mut client =
-        PgClient::connect_port(Path::new("/var/run/postgresql"), "postgres", &user, 5432).ok()?;
+    let mut client = PgClient::connect_port(
+        Path::new("/var/run/postgresql"),
+        "postgres",
+        &user,
+        live_port(),
+    )
+    .ok()?;
     let dir = client
         .simple_query("show data_directory")
         .ok()?

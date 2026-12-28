@@ -2,8 +2,8 @@
 //!
 //! # Pre-requisites
 //!
-//! Set `PGBR_PGDATA` or fall back to `/var/lib/postgresql/16/main`. Tests are skipped
-//! with an explicit eprintln if no cluster is found.
+//! Set `PGBR_PGDATA` to a live cluster data directory. Tests are skipped with an explicit
+//! eprintln when the variable is unset or the directory has no `global/pg_control`.
 //!
 //! # Tests
 //!
@@ -29,13 +29,7 @@ fn find_pgdata() -> Option<PathBuf> {
         );
         return None;
     }
-    let default = PathBuf::from("/var/lib/postgresql/16/main");
-    if default.join("global/pg_control").exists() {
-        return Some(default);
-    }
-    eprintln!(
-        "[client_parity] no PGDATA found (tried PGBR_PGDATA env and /var/lib/postgresql/16/main) — skipping"
-    );
+    eprintln!("[client_parity] skipping: set PGBR_PGDATA to a PostgreSQL data directory");
     None
 }
 
@@ -47,8 +41,8 @@ fn test_select_one_returns_one() {
     };
 
     let user = os_user();
-    let mut client =
-        PgClient::connect(&pgdata, "postgres", &user).expect("failed to connect to PostgreSQL");
+    let mut client = PgClient::connect_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to connect to PostgreSQL");
 
     let result = client.simple_query("SELECT 1").expect("SELECT 1 failed");
     assert!(
@@ -70,8 +64,8 @@ fn test_select_databases_matches_oracle() {
     };
 
     let user = os_user();
-    let mut client =
-        PgClient::connect(&pgdata, "postgres", &user).expect("failed to connect to PostgreSQL");
+    let mut client = PgClient::connect_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to connect to PostgreSQL");
 
     let result = client
         .simple_query("SELECT datname FROM pg_database ORDER BY 1")
@@ -115,8 +109,8 @@ fn test_failed_query_returns_error() {
     };
 
     let user = os_user();
-    let mut client =
-        PgClient::connect(&pgdata, "postgres", &user).expect("failed to connect to PostgreSQL");
+    let mut client = PgClient::connect_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to connect to PostgreSQL");
 
     let result = client.simple_query("SELECT * FROM does_not_exist");
     match result {
@@ -141,6 +135,7 @@ fn get_oracle_databases(pgdata: &Path) -> Vec<String> {
         .args(["-Atc", "SELECT datname FROM pg_database ORDER BY 1"])
         .env("PGDATA", pgdata)
         .env("PGHOST", sock_dir)
+        .env("PGPORT", port_of(pgdata).to_string())
         .output()
         .expect("psql not found or failed to run");
 
@@ -157,6 +152,22 @@ fn os_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn port_of(pgdata: &std::path::Path) -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(pgdata.join("postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(5432)
 }
 fn find_socket_dir(pgdata: &Path) -> String {
     let conf_path = pgdata.join("postgresql.conf");

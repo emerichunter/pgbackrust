@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// The tip oracle, built from the same upstream commit as the ported snapshots.
-const TIP_ORACLE: &str = "/root/.hermes/cache/scratch/pgbackrest-tip/bld/src/pgbackrest";
+const TIP_ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle";
 
 fn pgbackrust() -> &'static str {
     env!("CARGO_BIN_EXE_pgbackrust")

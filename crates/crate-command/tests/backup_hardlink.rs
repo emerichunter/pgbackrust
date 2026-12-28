@@ -41,7 +41,30 @@ fn os_user() -> String {
         .unwrap_or_else(|_| "postgres".to_string())
 }
 
-/// Discover the data directory and port of the cluster served on the standard socket port 5432.
+/// The live cluster port: `PGBR_PGPORT`, else `PGBR_PGDATA/postmaster.pid`, else 5432.
+fn live_port() -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    if let Ok(pgdata) = std::env::var("PGBR_PGDATA") {
+        if let Ok(port) = std::fs::read_to_string(format!("{pgdata}/postmaster.pid"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .nth(3)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            })
+            .ok_or(())
+        {
+            return port;
+        }
+    }
+    5432
+}
+
+/// Discover the data directory and port of the live cluster, or skip.
 ///
 /// Returns `None` when no cluster is reachable, so the test skips instead of failing.
 fn discover_live() -> Option<(String, u16)> {
@@ -49,7 +72,7 @@ fn discover_live() -> Option<(String, u16)> {
         Path::new("/var/run/postgresql"),
         "postgres",
         &os_user(),
-        5432,
+        live_port(),
     )
     .ok()?;
     let dir = client
@@ -185,7 +208,7 @@ fn link_count(path: &Path) -> u64 {
 #[cfg(unix)]
 fn repo_hardlink_creates_links_and_matches_the_reference_behaviour() {
     let Some((live, port)) = discover_live() else {
-        eprintln!("skipping: no live PostgreSQL cluster on port 5432");
+        eprintln!("skipping: no live PostgreSQL cluster reachable (set PGBR_PGDATA/PGBR_PGPORT)");
         return;
     };
 

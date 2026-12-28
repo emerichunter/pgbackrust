@@ -45,14 +45,14 @@ fn oracle_and_pgbackrust_select_the_same_database() {
         eprintln!("skipping: set PGBR_SELECT_ORACLE_REPO to a repository with user databases");
         return;
     };
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_SELECT_ORACLE_REPO is set but the reference binary is missing at {ORACLE}"
+    );
     let Some(db) = env("PGBR_SELECT_ORACLE_DB") else {
         eprintln!("skipping: set PGBR_SELECT_ORACLE_DB to the database to include");
         return;
     };
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: oracle missing at {ORACLE}");
-        return;
-    }
 
     let stanza = env("PGBR_SELECT_ORACLE_STANZA").unwrap_or_else(|| "test".to_string());
     let backup_set = env("PGBR_SELECT_ORACLE_SET");
@@ -86,13 +86,11 @@ fn oracle_and_pgbackrust_select_the_same_database() {
     }
 
     let output = oracle_cmd.output().expect("run oracle");
-    if !output.status.success() {
-        eprintln!(
-            "skipping: oracle restore failed (environment):\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
+    assert!(
+        output.status.success(),
+        "PGBR_SELECT_ORACLE_REPO is set but the reference restore failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // ── PgBackRust restore with the same selection ───────────────────────────
     let label = backup_set

@@ -2,8 +2,8 @@
 //!
 //! # Pre-requisites
 //!
-//! Set `PGBR_PGDATA` or fall back to `/var/lib/postgresql/16/main`. Tests are skipped
-//! with an explicit eprintln if no cluster is found.
+//! Set `PGBR_PGDATA` to a live cluster data directory. Tests are skipped with an explicit
+//! eprintln when the variable is unset or the directory has no `global/pg_control`.
 //!
 //! # PostgreSQL 15+ note
 //!
@@ -28,13 +28,7 @@ fn find_pgdata() -> Option<PathBuf> {
         );
         return None;
     }
-    let default = PathBuf::from("/var/lib/postgresql/16/main");
-    if default.join("global/pg_control").exists() {
-        return Some(default);
-    }
-    eprintln!(
-        "[backup_point] no PGDATA found (tried PGBR_PGDATA env and /var/lib/postgresql/16/main) — skipping"
-    );
+    eprintln!("[backup_point] skipping: set PGBR_PGDATA to a PostgreSQL data directory");
     None
 }
 
@@ -42,6 +36,22 @@ fn os_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn port_of(pgdata: &std::path::Path) -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(pgdata.join("postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(5432)
 }
 
 /// Extract the LSN named by `START WAL LOCATION:` in a `backup_label` file.
@@ -65,7 +75,8 @@ fn backup_start_then_stop_round_trip() {
     };
     let user = os_user();
 
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     let start = db
         .backup_start("pgbackrust-c2-test", false)
@@ -121,7 +132,8 @@ fn dropping_session_stops_backup() {
     let user = os_user();
 
     {
-        let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+        let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+            .expect("failed to open session");
         db.backup_start("pgbackrust-c2-guard", false)
             .expect("failed to start backup");
         assert!(db.is_in_backup(), "session must report an open backup");
@@ -130,7 +142,8 @@ fn dropping_session_stops_backup() {
 
     // A fresh session must be able to take and release a backup, proving the cluster was not
     // left in a broken state by the dropped session.
-    let mut fresh = Db::open(&pgdata, "postgres", &user).expect("failed to open fresh session");
+    let mut fresh = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open fresh session");
     assert!(
         !fresh.is_in_backup(),
         "fresh session must not report an open backup"
@@ -151,7 +164,8 @@ fn second_backup_on_same_session_errors() {
     };
     let user = os_user();
 
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     db.backup_start("pgbackrust-c2-double", false)
         .expect("failed to start backup");

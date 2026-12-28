@@ -42,6 +42,28 @@ const UNBUNDLED: usize = 3;
 /// The process configuration is global, so every config-loading test serializes behind this lock.
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
+/// The live cluster port: `PGBR_PGPORT`, else `PGBR_PGDATA/postmaster.pid`, else 5432.
+fn live_port() -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    if let Ok(pgdata) = std::env::var("PGBR_PGDATA") {
+        if let Some(port) = std::fs::read_to_string(format!("{pgdata}/postmaster.pid"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .nth(3)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            })
+        {
+            return port;
+        }
+    }
+    5432
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let unique = format!(
         "pgbr-restore-par-{name}-{}-{}",
@@ -315,10 +337,20 @@ fn restore_with_select(
     process_max: u32,
     select: &RestoreSelect,
 ) -> crate_error::Result<()> {
+    restore_with_select_label(repo, dest, process_max, select, FULL_LABEL)
+}
+
+fn restore_with_select_label(
+    repo: &Path,
+    dest: &Path,
+    process_max: u32,
+    select: &RestoreSelect,
+    label: &str,
+) -> crate_error::Result<()> {
     restore_from_repo_with_options(&RestoreOptions {
         repo_path: repo.to_str().unwrap(),
         stanza: STANZA,
-        backup_label: FULL_LABEL,
+        backup_label: label,
         pg_path: dest.to_str().unwrap(),
         cipher: &CipherSpec::none(),
         delta: RestoreDelta::disabled(),
@@ -615,15 +647,15 @@ fn parallel_sparse_restore_matches_sequential() {
 /// trees are compared byte for byte.
 #[test]
 fn parallel_restore_matches_the_oracle() {
-    const ORACLE: &str = "/root/.hermes/cache/scratch/pgbackrest-tip/bld/src/pgbackrest";
+    const ORACLE: &str = "/root/.hermes/tools/pgbackrest-oracle";
     if std::env::var("PGBR_VERIFY_ORACLE").is_err() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the parallel restore differential");
         return;
     }
-    if !Path::new(ORACLE).exists() {
-        eprintln!("skipping: tip oracle missing at {ORACLE}");
-        return;
-    }
+    assert!(
+        Path::new(ORACLE).exists(),
+        "PGBR_VERIFY_ORACLE is set but the reference binary is missing at {ORACLE}"
+    );
     let _guard = CONFIG_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -632,18 +664,13 @@ fn parallel_restore_matches_the_oracle() {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string());
-    let mut client = match crate_postgres::client::PgClient::connect_port(
+    let mut client = crate_postgres::client::PgClient::connect_port(
         Path::new("/var/run/postgresql"),
         "postgres",
         &user,
-        5432,
-    ) {
-        Ok(client) => client,
-        Err(_) => {
-            eprintln!("skipping: no live PostgreSQL cluster on port 5432");
-            return;
-        }
-    };
+        live_port(),
+    )
+    .expect("PGBR_VERIFY_ORACLE is set but no live PostgreSQL cluster is reachable");
     let live = client
         .simple_query("show data_directory")
         .expect("data_directory")
@@ -746,7 +773,8 @@ fn parallel_restore_matches_the_oracle() {
     .expect("log init");
     let ours_log = root.join("ours.log");
     crate_log::handler::set_file(ours_log.to_str().unwrap()).expect("log file");
-    restore(&repo, &ours_dir, 4).expect("our parallel restore");
+    restore_with_select_label(&repo, &ours_dir, 4, &RestoreSelect::none(), &label)
+        .expect("our parallel restore");
     crate_log::handler::close_file().expect("close log");
 
     // Trees byte for byte (PostgreSQL's own generated files excluded).

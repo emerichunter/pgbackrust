@@ -1708,8 +1708,7 @@ fn oracle_put_request_matches_driver_bytes() {
         eprintln!("skipping: oracle missing at {ORACLE}");
         return;
     }
-    let pgdata =
-        std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/main".to_string());
+    let pgdata = std::env::var("PGBR_PGDATA").unwrap_or_default();
     if !std::path::Path::new(&pgdata)
         .join("global/pg_control")
         .exists()

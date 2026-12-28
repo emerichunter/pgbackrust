@@ -1,0 +1,176 @@
+# Bugs de PgBackRust
+
+Attribution : seconde review indépendante, 27 décembre 2026 (tests reproductibles et messages
+conservés dans l'historique du projet ; scripts adoptés sous `scripts/e2e/`).
+
+État au 27 décembre 2026, commit `941ab98` (`main`). Comparé à pgBackRest 2.60.2 sur PostgreSQL 16, avec `archive_mode=on`.
+
+Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les numéros 1 à 13 sont ceux du document de review. Les lignes de code valent pour `941ab98`.
+
+**Ordre conseillé :** 1, 2, 3, 4, 6, puis 5, puis le reste. Un bug est clos quand un test e2e contre le vrai pgBackRest le couvre et passe. `verify` ne suffit pas : celui de C accepte les backups des bugs 1 et 2.
+
+| # | Bug | Gravité | État |
+| --- | --- | --- | --- |
+| 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | À corriger |
+| 2 | Backups avec tablespace irrestaurables | Critique | À corriger |
+| 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | À corriger |
+| 4 | `restore_command` invalide après une restauration | Critique | À corriger |
+| 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
+| 6 | Pas d'expiration après un backup | Majeur | À corriger |
+| 7 | `check` réussit sans archivage | Majeur | À corriger |
+| 8 | `expire` plante sur un dépôt chiffré en format 5 | Majeur | À corriger |
+| 9 | Backup en ligne d'un dépôt chiffré refusé | Majeur | À corriger |
+| 10 | Labels et logs toujours en UTC | Majeur | À corriger |
+| 11 | `--recovery-option` plante | Majeur | À corriger |
+| 12 | Commande `server` refusée | Majeur | À corriger |
+| 13 | Fichier lz4 corrompu : plantage | Mineur | À corriger |
+| 14 | Préfixe debug et trace faux | Mineur | À corriger |
+| 15 | Le build exige un clone de pgBackRest | Mineur | À corriger |
+| 16 | Un commentaire indenté dans `error.yaml` casse le build | Mineur | À corriger |
+| 17 | Messages d'erreur coupés à 1 023 octets | Mineur | À corriger |
+| 18 | Clippy échoue sur `crate-types` | Mineur | À corriger |
+| 19 | Tests liés à une machine, ou qui passent sans comparer | Mineur | À corriger |
+
+## Critiques
+
+### 1. Backups chiffrés incrémentaux ou repris irrestaurables
+
+- **Reproduire :** dépôt en `aes-256-cbc`, full par C ou par R, modifier des données, incrémental par R, restaurer. Autre cas : tuer un full de R, le relancer, restaurer.
+- **Constat :** le backup réussit et le `verify` de C aussi. La restauration échoue ensuite par C et par R (erreur 95 « unable to flush », ou 29 « zst error » avec C). Avec bundles et blocs, l'incrémental échoue dès le backup (erreur 95). Les mêmes cas sans chiffrement réussissent.
+- **Cause :** `crates/crate-command/src/backup.rs:735` crée une nouvelle clé pour tout backup. À la reprise, le manifeste reçoit bien l'ancienne clé, mais `file_cipher`, utilisé pour chiffrer les fichiers, garde la nouvelle.
+- **Attendu :** ne créer une clé que si aucun backup précédent n'est utilisé (`backup.c:244` dans C). Sinon prendre celle du manifeste précédent (`incr.c.inc:150`). Après une reprise, relire `file_cipher` depuis le manifeste.
+- **À vérifier aussi :** le différentiel. Il semble suivre le même chemin, mais il n'a pas été testé.
+- **Attention :** les backups concernés déjà créés par R sont à considérer comme perdus et à refaire.
+
+### 2. Backups avec tablespace irrestaurables
+
+- **Reproduire :** cluster avec un tablespace, backup par R (full, incrémental ou repris), restauration.
+- **Constat :** le backup réussit et le `verify` de C aussi. C échoue avec `[025] unable to find 'pg_data/pg_tblspc/16384' in manifest link list`. R échoue avec `[047] unable to create path …/PG_16_202307071/PG_16_202307071`.
+- **Cause :** construction du manifeste, `crates/crate-info/src/manifest.rs` (vers la ligne 2625). La cible écrite est `pg_tblspc/16384/PG_16_…` avec une destination, au lieu du lien `pg_data/pg_tblspc/16384`. Le chemin `PG_16_…` est doublé.
+- **Attendu :** la même section des cibles et des liens que C pour le même cluster.
+
+### 3. `archive-push` et `verify` refusent les vrais WAL
+
+- **Reproduire :** `archive-push` d'un segment réel, ou `verify` sur un dépôt qui contient des WAL.
+- **Constat :** erreur 46. C accepte le même segment. Conséquence : un backup en ligne expire (erreur 82) si R archive.
+- **Causes, à corriger ensemble :**
+  - `cfg_option_str_null` rend une chaîne vide au lieu de `None` quand `pg-version-force` est absent (`archive.rs:902`, `1354`, `2699`, et `crate-verify/src/verify.rs:1882`).
+  - `crates/crate-postgres/src/wal.rs` lit `sysid` à l'offset 16 et la taille de segment à l'offset 24. Les bons offsets sont 24 et 32, à cause de l'alignement.
+  - Le même fichier ne connaît que deux numéros magiques, mal attribués.
+- **Numéros magiques attendus :** 9.6 `D093`, 10 `D097`, 11 `D098`, 12 `D101`, 13 `D106`, 14 `D10D`, 15 `D110`, 16 `D113`, 17 `D116`, 18 `D118`, 19 `D122`.
+- **Test :** les tests unitaires de `wal.rs` fabriquent des en-têtes avec les mauvaises valeurs. Les remplacer par de vrais segments.
+
+### 4. `restore_command` invalide après une restauration
+
+- **Reproduire :** restauration par R, puis démarrage de PostgreSQL sans rien modifier.
+- **Constat :** `postgresql.auto.conf` contient `restore_command = 'pgbackrest %f "%p"'`. PostgreSQL ne démarre pas.
+- **Cause :** `crates/crate-command/src/restore.rs:4165-4178` met le nom `pgbackrest` en dur et laisse les paramètres d'`archive-get` vides.
+- **Attendu :** le chemin du binaire, la stanza, les options utiles et `archive-get %f "%p"`, comme `cfgExecParam` dans C.
+
+### 5. Stockages distants et `repo1-host` ignorés en silence
+
+- **Reproduire :** `stanza-create` avec `repo1-type=s3` (ou gcs, azure, sftp), ou avec `repo1-host`.
+- **Constat :** la commande rend 0 et écrit sur le disque local, dans `repo1-path`. L'utilisateur croit sa sauvegarde distante.
+- **Cause :** les crates de stockage ne sont pas des dépendances de `crate-command` ni du binaire, et `crate-command` n'utilise jamais `RepoHost`.
+- **Attendu :** tout de suite, une erreur explicite. Ensuite, brancher les pilotes.
+
+## Majeurs
+
+### 6. Pas d'expiration après un backup
+
+- **Reproduire :** `repo1-retention-full=1`, deux full par R.
+- **Constat :** il reste 2 full, C en garde 1. Le dépôt grossit sans limite.
+- **Cause :** `cmd_expire` n'est appelé que par la commande `expire`. C l'appelle après le backup dans `main.c`, si `expire-auto` est actif.
+
+### 7. `check` réussit sans archivage
+
+- **Reproduire :** `archive_command = '/bin/true pgbackrest'`, puis `check`.
+- **Constat :** C rend l'erreur 82, R rend 0.
+- **Cause :** `crates/crate-command/src/check` ne force pas de bascule de WAL et n'attend pas son arrivée dans le dépôt.
+
+### 8. `expire` plante sur un dépôt chiffré en format 5
+
+- **Reproduire :** `expire` par R sur un dépôt chiffré créé par C, même avec `--dry-run`.
+- **Constat :** panique sur l'assertion « format ≥ 6 ».
+- **Cause :** `expire.rs:1608-1615` lance la rotation de clé sans vérifier le format, et `info_archive.rs:177` refuse le format 5.
+- **À faire avant ou avec le bug 6 :** sinon l'expiration automatique plantera après chaque backup chiffré.
+
+### 9. Backup en ligne d'un dépôt chiffré refusé
+
+- **Reproduire :** backup en ligne par R sur un dépôt chiffré, avec le contrôle d'archive actif.
+- **Constat :** `[029] repository format not found`. Le backup passe avec `--no-archive-check`.
+- **Cause :** non isolée. Le message vient de `crates/crate-info/src/lib.rs:298`. Commencer par la lecture d'`archive.info` pendant le contrôle d'archive.
+
+### 10. Labels et logs toujours en UTC
+
+- **Reproduire :** `TZ=Europe/Paris`, un full par C, puis un incrémental par R.
+- **Constat :** l'incrémental de R est daté avant son full. Un full par R est refusé : `[106] new backup label … is not later than latest`.
+- **Cause :** `set_local_offset_hook` (`crates/crate-log/src/time.rs:58`) n'est jamais appelé.
+- **Attendu :** l'heure locale, changements d'heure compris.
+
+### 11. `--recovery-option` plante
+
+- **Constat :** panique « option type Hash but String was requested ».
+- **Cause :** `restore.rs:4096-4125` lit l'option comme une chaîne, puis la découpe sur les espaces. Une valeur avec des espaces serait donc aussi mal lue.
+- **Attendu :** lire la table clé-valeur.
+
+### 12. Commande `server` refusée
+
+- **Constat :** « invalid command », alors que `crate-server` existe.
+- **Cause :** `crates/pgbackrust/src/main.rs` ne traite pas `server`. Vérifier aussi `server-ping`.
+
+## Mineurs
+
+### 13. Fichier lz4 corrompu : plantage
+
+- **Constat :** panique, code de sortie 101. C rend l'erreur 29.
+- **Cause :** `crates/crate-io/src/compress/lz4.rs:175`.
+
+### 14. Préfixe debug et trace faux
+
+- **Constat :** `common/log.c:common/loglogInit:` au lieu de `common/log::logInit:`.
+- **Cause :** `crates/crate-log/src/format.rs:146`. Il faut le nom de fichier sans son extension, puis `::`, puis la fonction.
+
+### 15. Le build exige un clone de pgBackRest
+
+- **Constat :** `error.yaml not found` sur un clone neuf, sans la variable `PGBACKREST_SOURCE`.
+- **Attendu :** copier `error.yaml` dans le dépôt, avec sa provenance.
+
+### 16. Un commentaire indenté dans `error.yaml` casse le build
+
+- **Constat :** `expected a key, found ''`.
+- **Cause :** `crates/crate-error/build.rs`, `split_key_value`. Une ligne qui devient vide sans son commentaire doit être ignorée.
+
+### 17. Messages d'erreur coupés à 1 023 octets
+
+- **Cause :** `ERROR_MESSAGE_MAX` (`crates/crate-error/src/lib.rs:71`). Le buffer de C fait 8 192 octets, donc 8 191 utiles.
+- **Test :** un test actuel vérifie la mauvaise limite, il faut le changer aussi.
+
+### 18. Clippy échoue sur `crate-types`
+
+- **Constat :** 4 erreurs « loop variable `i` is used to index » avec cargo 1.100.1.
+- **Attendu :** corriger, et fixer la version de Rust dans `rust-toolchain.toml`.
+
+### 19. Tests liés à une machine, ou qui passent sans comparer
+
+- **Constat :** 1 287 réussites et 26 échecs dans un environnement neuf. La plupart viennent de chemins en dur, comme `/var/lib/postgresql/16/frozen`. Quelques échecs restent inexpliqués (4 tests d'adresses réseau, 2 tests de la table des options).
+- **Probable, non vérifié :** plusieurs tests `*_oracle` passent sans rien comparer quand pgBackRest est absent. Ils devraient échouer ou s'afficher comme ignorés.
+- **Cluster de test :** l'exécuter avec `archive_mode=on`, un tablespace et un fuseau autre qu'UTC, puis démarrer PostgreSQL après chaque restauration.
+
+## À décider, ce ne sont pas des bugs de portage
+
+- **`repo-get` et `repo-rm` sortent du dépôt avec `../`.** pgBackRest 2.60.2 fait pareil. Le choix est entre la fidélité et un refus.
+- **Nom du binaire.** C refuse un `archive_command` qui ne contient pas « pgbackrest » (erreur 68). Prévoir un lien symbolique pour l'exploitation mixte.
+
+## Déjà corrigés
+
+- Dates fausses dans les logs.
+- Millisecondes sans zéros devant.
+
+## Scripts
+
+Les scripts de reproduction de la review sont adoptés dans `scripts/e2e/` (voir
+`scripts/e2e/README.md`) : `run.sh` est le point d'entrée unique, `test-croise.sh` couvre les
+bugs 4 et 9, `iso.sh` le bug 1, `p4.sh` les bugs 2 et 6, `p5.sh` les chaînes croisées, les
+dépôts impairs et la commande `server`, et `setup.sh` crée le cluster avec archivage, tablespace
+et un fuseau non UTC.

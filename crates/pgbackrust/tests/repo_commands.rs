@@ -41,12 +41,25 @@ fn temp_root(name: &str) -> PathBuf {
 
 /// The data directory of the fixture cluster (`PGBR_PGDATA`), defaulting to the frozen copy.
 fn pgdata() -> String {
-    std::env::var("PGBR_PGDATA").unwrap_or_else(|_| "/var/lib/postgresql/16/frozen".to_string())
+    std::env::var("PGBR_PGDATA").unwrap_or_default()
 }
 
-/// The port of the fixture cluster, read the way `PGBR_PGDATA` is (frozen listens on 55432).
+/// The port of the fixture cluster (`PGBR_PGPORT`, else the cluster's postmaster.pid).
 fn pgport() -> String {
-    std::env::var("PGBR_PGPORT").unwrap_or_else(|_| "55432".to_string())
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if !port.is_empty() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(format!("{}/postmaster.pid", pgdata()))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| "5432".to_string())
 }
 
 fn os_user() -> String {
@@ -420,14 +433,21 @@ fn shared_dispatcher_reports_error_code() {
 /// `PGBR_VERIFY_ORACLE=1`; needs the frozen cluster.
 #[test]
 fn repo_commands_read_our_repository() {
-    let Some(oracle) = oracle() else {
-        eprintln!("skipping: reference binary not installed");
-        return;
-    };
     if std::env::var("PGBR_VERIFY_ORACLE").is_err() {
         eprintln!("skipping: set PGBR_VERIFY_ORACLE=1 to run the our-repository differential");
         return;
     }
+    let Some(oracle) = oracle() else {
+        panic!(
+            "PGBR_VERIFY_ORACLE is set but the reference binary is missing at \
+             /root/.hermes/tools/pgbackrest-oracle-65a32af7"
+        );
+    };
+    let pg = pgdata();
+    assert!(
+        !pg.is_empty() && Path::new(&pg).join("global/pg_control").exists(),
+        "PGBR_VERIFY_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     let root = temp_root("our-repo");
     let repo = root.join("repo");
@@ -509,16 +529,23 @@ fn repo_commands_read_our_repository() {
 /// frozen cluster.
 #[test]
 fn repo_get_compressed_and_encrypted() {
-    let Some(oracle) = oracle() else {
-        eprintln!("skipping: reference binary not installed");
-        return;
-    };
     if std::env::var("PGBR_ENCRYPTED_ORACLE").is_err() {
         eprintln!(
             "skipping: set PGBR_ENCRYPTED_ORACLE=1 to run the encrypted repository differential"
         );
         return;
     }
+    let Some(oracle) = oracle() else {
+        panic!(
+            "PGBR_ENCRYPTED_ORACLE is set but the reference binary is missing at \
+             /root/.hermes/tools/pgbackrest-oracle-65a32af7"
+        );
+    };
+    let pg = pgdata();
+    assert!(
+        !pg.is_empty() && Path::new(&pg).join("global/pg_control").exists(),
+        "PGBR_ENCRYPTED_ORACLE is set but PGBR_PGDATA does not point at a PostgreSQL data directory"
+    );
 
     let root = temp_root("encrypted");
     let repo = root.join("repo");

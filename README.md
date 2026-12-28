@@ -1,7 +1,7 @@
 # PgBackRust
 
-A from-scratch Rust rewrite of [pgBackRest](https://github.com/pgbackrest/pgbackrest), built for
-**byte-level compatibility** rather than rough equivalence.
+A Rust reimplementation written from [pgBackRest](https://github.com/pgbackrest/pgbackrest)'s
+source, aiming for **byte-level compatibility**.
 
 - **Read compatibility**: it must read every artifact pgBackRest has ever written.
 - **Write compatibility**: everything it writes must be readable by pgBackRest ≥ 2.59.
@@ -20,18 +20,28 @@ Start here: [AGENTS.md](AGENTS.md) — the operating manual, and mandatory readi
 - [Benchmarks](docs/BENCHMARKS.md) — the measurement protocol results, once a command runs end to end
 - [Upstream sync](docs/UPSTREAM_SYNC.md) — the daily duty of tracking upstream changes
 - [Security policy](docs/SECURITY.md) — how to report a vulnerability privately, and what is in scope
+- [Known bugs](docs/BUGS.md) — the second review's defect list, status and attribution
+- [End-to-end harness](scripts/e2e/README.md) — the real-cluster cross-restore scenarios and their configuration
 
 ## Status
 
-In development. Ported and proven: the foundation layer (crypto byte-identical against the
-`openssl` CLI, IO and compression interoperable in both directions with `gzip`, `bzip2`, `lz4` and
-`zstd`, the type layer, JSON, format detection, time/exec/encode, storage), `info` (byte-identical
-output across five repository shapes), `stanza-create`, and `backup` for full, differential and
-incremental in a chained repository.
+In development, with the command surface ported: `info`, `stanza-create`, `stanza-delete`,
+`stanza-upgrade`, `backup` (full, differential and incremental, including bundles, block
+incremental, hardlinks, encryption and resume), `restore`, `verify`, `expire`, `archive-push`,
+`archive-get`, `check`, `annotate`, `manifest`, the `repo-*` commands, `start`/`stop`, `server`
+and `help`. The foundation layer (crypto byte-identical against the `openssl` CLI, IO and
+compression interoperable in both directions with `gzip`, `bzip2`, `lz4` and `zstd`, the type
+layer, JSON, format detection, time/exec/encode, storage) is proven by the workspace suite.
 
-`scripts/t1-backup-compat.sh` passes in **both directions**: pgBackRest 2.60 reads and verifies a
-repository this code wrote, and our `info --output=json` is byte-identical on one it wrote.
-Restore, verify, expire, archive and the remote storage backends are not implemented yet.
+The known defects and their status live in [docs/BUGS.md](docs/BUGS.md). The end-to-end harness
+(`scripts/e2e/`) runs a real archived cluster with a tablespace and a non-UTC timezone, restores
+with both binaries and starts PostgreSQL to compare the data; it is the instrument that keeps
+those defects fixed.
+
+## License
+
+PgBackRust is licensed under the MIT License (`LICENSE`), the same license as pgBackRest.
+Upstream's license and copyright notice are preserved unmodified in `LICENSE.pgbackrest`.
 
 ## Design in one paragraph
 

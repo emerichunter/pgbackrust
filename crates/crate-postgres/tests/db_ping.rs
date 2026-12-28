@@ -2,9 +2,9 @@
 //!
 //! # Pre-requisites
 //!
-//! Set `PGBR_PGDATA` or fall back to `/var/lib/postgresql/16/main`. Tests are skipped
-//! with an explicit `eprintln!` if no cluster is found.  A primary (non-recovery)
-//! cluster is required.
+//! Set `PGBR_PGDATA` to a live cluster data directory. Tests are skipped with an explicit
+//! `eprintln!` when the variable is unset or the directory has no `global/pg_control`. A
+//! primary (non-recovery) cluster is required.
 
 use std::path::PathBuf;
 
@@ -21,13 +21,7 @@ fn find_pgdata() -> Option<PathBuf> {
         );
         return None;
     }
-    let default = PathBuf::from("/var/lib/postgresql/16/main");
-    if default.join("global/pg_control").exists() {
-        return Some(default);
-    }
-    eprintln!(
-        "[db_ping] no PGDATA found (tried PGBR_PGDATA env and /var/lib/postgresql/16/main) — skipping"
-    );
+    eprintln!("[db_ping] skipping: set PGBR_PGDATA to a PostgreSQL data directory");
     None
 }
 
@@ -35,6 +29,22 @@ fn os_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn port_of(pgdata: &std::path::Path) -> u16 {
+    if let Ok(port) = std::env::var("PGBR_PGPORT") {
+        if let Ok(port) = port.parse() {
+            return port;
+        }
+    }
+    std::fs::read_to_string(pgdata.join("postmaster.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .nth(3)
+                .and_then(|port| port.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(5432)
 }
 
 #[test]
@@ -45,7 +55,8 @@ fn ping_on_primary_returns_ok() {
     };
 
     let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     // First ping — must query the server
     let result = db.ping(false);
@@ -70,7 +81,8 @@ fn ping_force_on_primary_returns_ok() {
     };
 
     let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     // Force-ping — always queries the server
     let result = db.ping(true);
@@ -88,7 +100,8 @@ fn replay_wait_on_primary_errors_not_a_standby() {
     };
 
     let user = os_user();
-    let mut db = Db::open(&pgdata, "postgres", &user).expect("failed to open session");
+    let mut db = Db::open_with_port(&pgdata, "postgres", &user, port_of(&pgdata))
+        .expect("failed to open session");
 
     // replay_wait on a primary: either the checkpoint-ahead check fires first
     // (because checkpoint > target) or the null-lsn check fires.  Both are
