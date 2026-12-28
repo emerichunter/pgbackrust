@@ -29,6 +29,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git \
             "$RUNNER_TEMP/pgbackrest-src"
+          # The option table test reads the synced commit (.upstream/state.json) from this clone
+          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin \
+            "$(python3 -c 'import json; print(json.load(open(".upstream/state.json"))["last_processed"])')"
+          echo "PGBR_UPSTREAM=$RUNNER_TEMP/pgbackrest-src" >> "$GITHUB_ENV"
           meson setup "$RUNNER_TEMP/pgbackrest-build" "$RUNNER_TEMP/pgbackrest-src" \
             -Dbuildtype=release
           meson compile -C "$RUNNER_TEMP/pgbackrest-build"

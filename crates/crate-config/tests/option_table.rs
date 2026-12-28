@@ -276,10 +276,13 @@ fn test_option_count() {
     assert_eq!(COMMANDS.len(), 23, "expected 23 commands");
 }
 
+/// Read the header from the pgBackRest clone at `PGBR_UPSTREAM` (default `/root/pgbackrest`), which
+/// must contain the synced commit.
 fn read_upstream_auto_h() -> String {
+    let upstream = std::env::var_os("PGBR_UPSTREAM").unwrap_or_else(|| "/root/pgbackrest".into());
     let output = Command::new("git")
         .arg("-C")
-        .arg("/root/pgbackrest")
+        .arg(upstream)
         .arg("show")
         .arg("3e8d46b14144:src/config/config.auto.h")
         .output()
