@@ -6,7 +6,8 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04, now ubuntu-latest, has no postgresql-16 package
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

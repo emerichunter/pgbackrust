@@ -58,12 +58,10 @@ impl<T: Clone> Object<T> {
     /// Find the index of the first object with the given name, or `None` if not found.
     #[must_use]
     pub fn find_idx(&self, name: &String) -> Option<u32> {
-        for i in 0..self.items.len() {
-            if self.items[i].name.eq(name) {
-                return Some(i as u32);
-            }
-        }
-        None
+        self.items
+            .iter()
+            .position(|item| item.name.eq(name))
+            .map(|idx| idx as u32)
     }
 
     /// Find an object by name, or `None`.

@@ -9,7 +9,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-crate-error = { workspace = true }
 crate-types = { workspace = true }
 # POSIX syscall layer (AGENTS.md section 3, docs/DECISION_LEDGER.md D1, user-approved 2026-10-18).
 # `std` cannot `poll(2)` a raw descriptor, so `crate-system::os` uses rustix (pure Rust, raw

@@ -1229,12 +1229,12 @@ pub fn build_config(arg_list: &[String], param: &CfgParseParam) -> Result<Config
             index_name: vec![String::new(); index_total],
         };
 
-        for idx in 0..index_total {
-            let key_idx = if group {
-                option_groups[group_id].index_map[idx]
-            } else {
-                0
-            };
+        let index_map = if group {
+            &option_groups[group_id].index_map[..index_total]
+        } else {
+            &[0]
+        };
+        for &key_idx in index_map {
             let pv = option_list[opt]
                 .index_list
                 .get(key_idx)

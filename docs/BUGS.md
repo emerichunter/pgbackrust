@@ -28,7 +28,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 15 | Le build exige un clone de pgBackRest | Mineur | À corriger |
 | 16 | Un commentaire indenté dans `error.yaml` casse le build | Mineur | À corriger |
 | 17 | Messages d'erreur coupés à 1 023 octets | Mineur | À corriger |
-| 18 | Clippy échoue sur `crate-types` | Mineur | À corriger |
+| 18 | Clippy échoue sur `crate-types` | Mineur | Corrigé au round 83, sauf la version de Rust à fixer |
 | 19 | Tests liés à une machine, ou qui passent sans comparer | Mineur | À corriger |
 | 20 | Un lien symbolique hors tablespace (`pg_wal`) fait planter le backup | Critique | Clos (round 83), tests de `crate-info` |
 | 21 | Une seule option `--tablespace-map` est prise en compte | Majeur | À corriger |
@@ -158,6 +158,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 
 - **Constat :** 4 erreurs « loop variable `i` is used to index » avec cargo 1.100.1.
 - **Attendu :** corriger, et fixer la version de Rust dans `rust-toolchain.toml`.
+- **Round 83 :** clippy ne signale plus rien avec 1.100.1. `rust-toolchain.toml` reste à ajouter.
 
 ### 19. Tests liés à une machine, ou qui passent sans comparer
 

@@ -149,12 +149,10 @@ impl<T> List<T> {
     /// [`LIST_NOT_FOUND`]. Mirrors `lstFindIdx()`.
     #[must_use]
     pub fn find_idx(&self, item: &T, comparator: ListComparator<T>) -> u32 {
-        for i in 0..self.items.len() {
-            if comparator(item, &self.items[i]) == 0 {
-                return i as u32;
-            }
-        }
-        LIST_NOT_FOUND
+        self.items
+            .iter()
+            .position(|other| comparator(item, other) == 0)
+            .map_or(LIST_NOT_FOUND, |idx| idx as u32)
     }
 
     /// Find the first item equal to `item` under `comparator`. Mirrors `lstFind()`.

@@ -55,12 +55,10 @@ impl KeyValue {
     /// Index of the key's pair, or [`KEY_NOT_FOUND`]. Mirrors `kvGetIdx()`.
     #[must_use]
     pub fn get_idx(&self, key: &String) -> u32 {
-        for i in 0..self.pairs.len() {
-            if self.pairs[i].key.bytes() == key.bytes() {
-                return i as u32;
-            }
-        }
-        KEY_NOT_FOUND
+        self.pairs
+            .iter()
+            .position(|pair| pair.key.bytes() == key.bytes())
+            .map_or(KEY_NOT_FOUND, |idx| idx as u32)
     }
 
     /// Put a key/value pair, replacing the value when the key exists and adding it otherwise.
