@@ -46,6 +46,9 @@ bug 4 closes.
 - `iso.sh` — isolates bug 1 (encrypted incremental / resumed backups) and bug 10 (non-UTC labels):
   full then incremental backups, restored by both binaries; with `RES=1`, interrupts a full backup
   and checks the resumed backup's restore. Environment: `SEQ=C,R` and `RES=1`.
+- `cipher.sh` — bug 1: in an encrypted repository, a full by C or R (`FULL`), then an incremental and
+  a differential by R, each restored by both binaries. `RES=1` adds a full by R that is interrupted
+  and resumed, and fails unless files of the interrupted run were reused. Sets `BUG4_WORKAROUND=1`.
 - `tablespace.sh` — bug 2: a full, an incremental and a resumed backup by R of a cluster with two
   tablespaces. The target, link and path sections of each manifest are compared with those of the
   reference (owners excepted), then each backup is restored by both binaries. Sets

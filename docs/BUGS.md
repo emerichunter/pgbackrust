@@ -11,7 +11,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 
 | # | Bug | Gravité | État |
 | --- | --- | --- | --- |
-| 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | À corriger |
+| 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | Clos (round 83), `scripts/e2e/cipher.sh` |
 | 2 | Backups avec tablespace irrestaurables | Critique | Clos (round 83), `scripts/e2e/tablespace.sh` |
 | 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | À corriger |
 | 4 | `restore_command` invalide après une restauration | Critique | À corriger |
@@ -42,6 +42,8 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Cause :** `crates/crate-command/src/backup.rs:735` crée une nouvelle clé pour tout backup. À la reprise, le manifeste reçoit bien l'ancienne clé, mais `file_cipher`, utilisé pour chiffrer les fichiers, garde la nouvelle.
 - **Attendu :** ne créer une clé que si aucun backup précédent n'est utilisé (`backup.c:244` dans C). Sinon prendre celle du manifeste précédent (`incr.c.inc:150`). Après une reprise, relire `file_cipher` depuis le manifeste.
 - **À vérifier aussi :** le différentiel. Il semble suivre le même chemin, mais il n'a pas été testé.
+- **Clos au round 83 :** un seul jeu de fichiers, une seule clé. `scripts/e2e/cipher.sh` restaure par C et par R l'incrémental, le différentiel (touché lui aussi), le full repris, et l'incrémental et le différentiel avec bundles et blocs. Test cargo : `a_backup_set_keeps_the_key_of_its_full_backup`, qui couvre aussi le format 6.
+- **Limite :** les scénarios utilisent `--no-archive-check`, car le bug 9 empêche encore le backup en ligne chiffré avec contrôle d'archive.
 - **Attention :** les backups concernés déjà créés par R sont à considérer comme perdus et à refaire.
 
 ### 2. Backups avec tablespace irrestaurables
@@ -193,6 +195,6 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 
 Les scripts de reproduction de la review sont adoptés dans `scripts/e2e/` (voir
 `scripts/e2e/README.md`) : `run.sh` est le point d'entrée unique, `test-croise.sh` couvre les
-bugs 4 et 9, `tablespace.sh` le bug 2, `iso.sh` le bug 1, `p4.sh` les bugs 2 et 6, `p5.sh` les chaînes croisées, les
+bugs 4 et 9, `cipher.sh` le bug 1, `tablespace.sh` le bug 2, `iso.sh` les bugs 1 et 10, `p4.sh` les bugs 2 et 6, `p5.sh` les chaînes croisées, les
 dépôts impairs et la commande `server`, et `setup.sh` crée le cluster avec archivage, tablespace
 et un fuseau non UTC.

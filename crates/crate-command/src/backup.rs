@@ -733,10 +733,13 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         manifest_build_incr(&mut manifest, prior, backup_type, start_wal.as_ref());
     }
 
-    // Cipher for the backup data files. A new backup set gets a fresh key; a resumed backup replaces
-    // it with the key stored in the manifest it is resuming so the files that are reused decrypt.
-    let file_cipher = cipher_spec_gen(cipher_type, format)?;
-    manifest.cipher_spec_set(Some(&file_cipher));
+    // One key for the data files of a whole backup set: a diff/incr takes the key of its prior
+    // (`incr.c.inc:150`), and only a backup without a prior creates one (`backup.c:244`).
+    let set_cipher = match prior.as_ref() {
+        Some(prior) => prior.cipher_spec()?,
+        None => cipher_spec_gen(cipher_type, format)?,
+    };
+    manifest.cipher_spec_set(Some(&set_cipher));
 
     // Resume a backup when possible (`backupResume()`, resume.c.inc:305-348). When it succeeds the
     // manifest keeps the resumed label and cipher, and the repository files that are still valid
@@ -772,6 +775,10 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
             info_backup_save_to_storage(&info_backup, &storage, &info_backup_path, &repo_spec)?;
         }
     }
+
+    // Read the data file key back from the manifest: a resume replaced it with the key the reused files
+    // are encrypted with.
+    let file_cipher = manifest.cipher_spec()?;
 
     // Key the manifest itself is encrypted with: the per-set key at format >= 6, else the shared
     // key, else none. A resumed backup keeps its own set.
