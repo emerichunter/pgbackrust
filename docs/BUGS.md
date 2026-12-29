@@ -14,7 +14,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | Clos (round 83), `scripts/e2e/cipher.sh` |
 | 2 | Backups avec tablespace irrestaurables | Critique | Clos (round 83), `scripts/e2e/tablespace.sh` |
 | 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | Clos (round A), `scripts/e2e/p5.sh` et `test-croise.sh` |
-| 4 | `restore_command` invalide après une restauration | Critique | À corriger |
+| 4 | `restore_command` invalide après une restauration | Critique | Clos (round B), `scripts/e2e/test-croise.sh`, `p4.sh`, `iso.sh` |
 | 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
 | 6 | Pas d'expiration après un backup | Majeur | À corriger |
 | 7 | `check` réussit sans archivage | Majeur | À corriger |
@@ -105,9 +105,12 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 ### 4. `restore_command` invalide après une restauration
 
 - **Reproduire :** restauration par R, puis démarrage de PostgreSQL sans rien modifier.
-- **Constat :** `postgresql.auto.conf` contient `restore_command = 'pgbackrest %f "%p"'`. PostgreSQL ne démarre pas.
-- **Cause :** `crates/crate-command/src/restore.rs:4165-4178` met le nom `pgbackrest` en dur et laisse les paramètres d'`archive-get` vides.
+- **Constat :** `postgresql.auto.conf` contient `restore_command = 'pgbackrest %f "%p"'`. PostgreSQL ne démarre pas, et le journal dit `could not restore file ... from archive: command not found` (`sh: 1: pgbackrest: not found`).
+- **Cause :** `crates/crate-command/src/restore.rs` mettait le nom `pgbackrest` en dur et laissait les paramètres d'`archive-get` vides, alors que C compose `cfgOptionStr(cfgOptCmd)` (le défaut dynamique `bin` = `argv[0]`, le chemin absolu du binaire) suivi de `cfgExecParam(cfgCmdArchiveGet, cfgCmdRoleMain, optionReplace, true, true)`.
 - **Attendu :** le chemin du binaire, la stanza, les options utiles et `archive-get %f "%p"`, comme `cfgExecParam` dans C.
+
+- **Clos au round B :** le `restore_command` est composé comme la référence le compose. `write_recovery_config` lit désormais le binaire depuis `cfg_bin()` (argv[0], le défaut dynamique de `cmd`) et construit les paramètres avec `cfg_exec_param(archive-get, main, …, local=true, quote=true)`, en nullant les dix options qui n'ont pas à passer de `restore` à `archive-get` (`exec-id`, `job-retry`, `job-retry-interval`, `log-level-console`, `log-level-file`, `log-level-stderr`, `log-subprocess`, `log-timestamp`, `process-max`, `cmd`) comme `config.c.inc:87-98`. `local=true` est ce qui limite les options embarquées à celles de la ligne de commande (`--config`, `--pg1-path`, `--stanza`) au lieu de renvoyer toutes les options du fichier de conf (`repo1-path`, `log-path`, …). Deux corrections de fidélité en découlent : `cfg_exec_param` itère les options dans l'ordre alphabétique de l'énumération C (l'énumération Rust suit l'ordre du source YAML, où `stanza` précède `pg-path`), et le format `"%s %s %%f \"%%p\""` est reproduit à la lettre (l'ancien code oubliait l'espace avant `%f`). Tests cargo : `restore_command_composes_bin_config_pg_path_stanza` et `restore_command_preserves_inner_and_outer_quoting` (`crate-command`), `archive_get_exec_param_keeps_only_command_line_options` (`crate-config`).
+- **Preuve :** `scripts/e2e/test-croise.sh plain 6100 ""` et `… bundle-block-zst 6110 …`, le step « start PostgreSQL after r restored c » passe ; la ligne écrite par R est `restore_command = '/…/r --config=…/c.conf --pg1-path=…/d_c --stanza=d archive-get %f "%p"'`, identique en forme à celle de C. `scripts/e2e/p4.sh` et `iso.sh` démarrent PostgreSQL après chaque restauration par R (full, PITR `--type=time`, incrémental chiffré) ; les seuls échecs restants sont l'expiration (bug 6) et les labels UTC (bug 10), hors de ce round.
 
 ### 5. Stockages distants et `repo1-host` ignorés en silence
 

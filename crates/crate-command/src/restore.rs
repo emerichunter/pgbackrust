@@ -68,6 +68,7 @@
 )]
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -81,7 +82,7 @@ use crate_config::config::{
     cfg_option_idx_test, cfg_option_source, cfg_option_str, cfg_option_str_id, cfg_option_str_null,
     cfg_option_test, cfg_option_uint, cfg_option_uint64,
 };
-use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_config::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 use crate_crypto::cipher_block::{CipherBlock, CipherMode, decrypt_one_shot, decrypt_one_shot_raw};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
@@ -4006,8 +4007,8 @@ fn write_recovery_config(
     cipher: &CipherSpec,
 ) -> Result<()> {
     use crate_config::config::{
-        cfg_option_bool, cfg_option_display, cfg_option_seq, cfg_option_str, cfg_option_str_null,
-        cfg_option_test as cfg_test,
+        cfg_option_bool, cfg_option_display, cfg_option_name, cfg_option_seq, cfg_option_str,
+        cfg_option_str_null, cfg_option_test as cfg_test,
     };
 
     use super::restore_recovery::{
@@ -4162,6 +4163,39 @@ fn write_recovery_config(
 
     let _cmd = cfg_option_str(ConfigOption::Stanza);
 
+    // Compose the command PostgreSQL runs to fetch WAL during recovery, mirroring
+    // `restoreRecoveryOption()` (config.c.inc:84-106): the binary path (`cfgOptionStr(cfgOptCmd)`,
+    // the dynamic `bin` default = argv[0]) followed by the options `archive-get` needs, from
+    // `cfgExecParam(cfgCmdArchiveGet, cfgCmdRoleMain, optionReplace, true, true)`. The `local=true`
+    // argument limits the embedded options to the command line (`--config`, `--pg1-path`,
+    // `--stanza`) rather than forwarding every config-file option (`repo1-path`, log settings)
+    // that archive-get would otherwise inherit. The ten options that do not make sense to pass
+    // from restore to archive-get are nulled out exactly as upstream does (config.c.inc:87-98).
+    let cmd = crate_config::config::cfg_bin();
+    let mut option_replace: HashMap<String, String> = HashMap::new();
+    for nulled in [
+        ConfigOption::ExecId,
+        ConfigOption::JobRetry,
+        ConfigOption::JobRetryInterval,
+        ConfigOption::LogLevelConsole,
+        ConfigOption::LogLevelFile,
+        ConfigOption::LogLevelStderr,
+        ConfigOption::LogSubprocess,
+        ConfigOption::LogTimestamp,
+        ConfigOption::ProcessMax,
+        ConfigOption::Cmd,
+    ] {
+        option_replace.insert(cfg_option_name(nulled), String::new());
+    }
+    let archive_get_params = crate_config::exec::cfg_exec_param(
+        ConfigCommand::ArchiveGet,
+        ConfigCommandRole::Main,
+        Some(&option_replace),
+        true,
+        true,
+    )
+    .join(" ");
+
     let config = RecoveryConfig {
         pg_version,
         backup_online,
@@ -4173,8 +4207,8 @@ fn write_recovery_config(
         archive_mode,
         recovery_options,
         restore_command: None,
-        cmd: String::from("pgbackrest"), // Default binary name
-        archive_get_params: String::new(),
+        cmd,
+        archive_get_params,
     };
 
     // Determine file mode from pg_path
