@@ -16,6 +16,13 @@ use crate_error::{Error, Result, error_type};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // Install the local-time zone provider before anything is logged or labelled. Upstream derives
+    // every timestamp from libc `localtime_r()` (`convert.c:572`), which reads `TZ` and
+    // `/etc/localtime`; without this hook the log layer defaults to UTC and a backup taken in a
+    // non-UTC zone is dated an hour behind the reference's (docs/BUGS.md bug 10). The hook keeps
+    // the first provider, so this is a no-op on any later call.
+    crate_log::time::set_local_offset_hook(&crate_system::os::local_offset_hook);
+
     // Capture the start time before anything else (`cmdInit()`, main.c:77).
     crate_command::command::cmd_init();
     // Initialize the statistics collector (`statInit()`, main.c:84).

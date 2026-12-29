@@ -85,7 +85,6 @@ use crate_crypto::{CIPHER_MODE_ENCRYPT, decrypt_one_shot_raw};
 use crate_format::cipher_block_format::cipher_block_format_new;
 use crate_format::cipher_spec_map::CipherSpecMap;
 use crate_format::format::REPOSITORY_FORMAT_6;
-use crate_system::time::epoch_to_parts;
 use crate_types::encode::decode_hex;
 
 use crate::block_incr::{BlockIncrNew, block_incr_new};
@@ -1138,8 +1137,14 @@ fn compress_ext(compress: CompressType) -> &'static str {
 }
 
 fn format_backup_label(timestamp: i64, suffix: char) -> String {
-    let (year, month, day, hour, minute, second) = epoch_to_parts(timestamp);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}{suffix}")
+    // `backupLabelFormat()` (`common.c:62`) runs `cvtTimeToZP("%Y%m%d-%H%M%S", ...)`, which formats
+    // the UTC `time_t` through `localtime_r()` — so the label is local wall-clock time, not UTC. The
+    // log layer's zone provider (installed at process start) supplies the offset, DST included.
+    let dt = crate_log::time::local_date_time(timestamp * 1000);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}{}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, suffix
+    )
 }
 
 fn compress_to_seq(compress: CompressType) -> u64 {

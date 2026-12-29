@@ -20,7 +20,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 7 | `check` réussit sans archivage | Majeur | À corriger |
 | 8 | `expire` plante sur un dépôt chiffré en format 5 | Majeur | À corriger |
 | 9 | Backup en ligne d'un dépôt chiffré refusé | Majeur | À corriger |
-| 10 | Labels et logs toujours en UTC | Majeur | À corriger |
+| 10 | Labels et logs toujours en UTC | Majeur | Clos (round C), `scripts/e2e/iso.sh` et `p4.sh` |
 | 11 | `--recovery-option` plante | Majeur | À corriger |
 | 12 | Commande `server` refusée | Majeur | À corriger |
 | 13 | Fichier lz4 corrompu : plantage | Mineur | À corriger |
@@ -152,6 +152,18 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Constat :** l'incrémental de R est daté avant son full. Un full par R est refusé : `[106] new backup label … is not later than latest`.
 - **Cause :** `set_local_offset_hook` (`crates/crate-log/src/time.rs:58`) n'est jamais appelé.
 - **Attendu :** l'heure locale, changements d'heure compris.
+
+- **Clos au round C :** le fournisseur de fuseau est installé au démarrage du processus. Le
+  binaire déclare `tzset` et `localtime_r` dans `crate-system::os` (le module `unsafe` désigné,
+  AGENTS.md R7) et expose `local_offset_seconds`/`local_offset_hook`, qui lisent `tm_gmtoff` après
+  `localtime_r` — donc `TZ` et `/etc/localtime`, heure d'été comprise, sans nouvelle dépendance.
+  `main` (et l'entrée du binaire `pgbackrust-server`) installe ce fournisseur via
+  `set_local_offset_hook` avant toute écriture de label ou de log. Test cargo :
+  `local_offset_seconds_reads_tz_with_daylight_saving` (`crate-system`), qui fixe `TZ=Europe/Paris`
+  et vérifie `+3600` en hiver et `+7200` en été — il échouerait contre l'ancien défaut UTC.
+- **Preuve :** `scripts/e2e/iso.sh` et `p4.sh` (avec `TZ=Europe/Paris`, posé par le harnais) ne
+  rendent plus l'erreur 106, et les labels produits par R se comparent et s'ordonnent exactement
+  comme ceux de C.
 
 ### 11. `--recovery-option` plante
 

@@ -56,7 +56,6 @@ use crate_info::info_backup::{
 use crate_info::info_pg::info_pg_archive_id;
 use crate_info::manifest::manifest_load_file_cipher;
 use crate_log::{log_detail, log_error, log_info, log_warn};
-use crate_system::time::epoch_to_parts;
 use crate_types::String as PgString;
 
 use crate::check::common::{check_stanza_info_format, repo_cipher};
@@ -142,8 +141,13 @@ fn backup_label_matches(label: &str, full: bool, diff: bool, incr: bool) -> bool
 
 /// Format a full backup label at `timestamp`, mirroring `backupLabelFormat(backupTypeFull, NULL, ts)`.
 fn backup_label_full(timestamp: i64) -> std::string::String {
-    let (year, month, day, hour, minute, second) = epoch_to_parts(timestamp);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}F")
+    // `backupLabelFormat()` (`common.c:62`) formats the UTC `time_t` through `localtime_r()`, so the
+    // label is local wall-clock time. The log layer's zone provider supplies the offset, DST included.
+    let dt = crate_log::time::local_date_time(timestamp * 1000);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}F",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
 }
 
 /// Is `byte` in the `[0-F]` class pgBackRest uses for WAL segment names?

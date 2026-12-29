@@ -9,6 +9,10 @@ use std::process;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // Install the local-time zone provider before anything is logged (docs/BUGS.md bug 10). The
+    // server is a separate process from the main binary, so it installs the hook itself.
+    crate_log::time::set_local_offset_hook(&crate_system::os::local_offset_hook);
+
     crate_config::load::cfg_load(&args);
 
     if let Err(error) = crate_server::cmd_server(&args) {

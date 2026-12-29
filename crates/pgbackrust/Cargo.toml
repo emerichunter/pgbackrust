@@ -22,6 +22,10 @@ crate-config = { path = "../crate-config" }
 crate-error = { workspace = true }
 crate-types = { workspace = true }
 crate-log = { workspace = true }
+# The local-time zone provider (`os::local_offset_hook`) the log layer installs at process start,
+# so labels and log timestamps are local time (docs/BUGS.md bug 10). Already a transitive dependency
+# through crate-command; declared here so `main` can install the hook directly.
+crate-system = { workspace = true }
 
 [lints]
 workspace = true
