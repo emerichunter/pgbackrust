@@ -13,7 +13,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | --- | --- | --- | --- |
 | 1 | Backups chiffrés incrémentaux ou repris irrestaurables | Critique | Clos (round 83), `scripts/e2e/cipher.sh` |
 | 2 | Backups avec tablespace irrestaurables | Critique | Clos (round 83), `scripts/e2e/tablespace.sh` |
-| 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | À corriger |
+| 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | Clos (round A), `scripts/e2e/p5.sh` et `test-croise.sh` |
 | 4 | `restore_command` invalide après une restauration | Critique | À corriger |
 | 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
 | 6 | Pas d'expiration après un backup | Majeur | À corriger |
@@ -68,6 +68,39 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
   - Le même fichier ne connaît que deux numéros magiques, mal attribués.
 - **Numéros magiques attendus :** 9.6 `D093`, 10 `D097`, 11 `D098`, 12 `D101`, 13 `D106`, 14 `D10D`, 15 `D110`, 16 `D113`, 17 `D116`, 18 `D118`, 19 `D122`.
 - **Test :** les tests unitaires de `wal.rs` fabriquent des en-têtes avec les mauvaises valeurs. Les remplacer par de vrais segments.
+
+- **Clos au round A :** trois correctifs, chacun couvert par un test cargo au niveau de la valeur
+  choisie, et prouvés contre le vrai binaire C (`2.61.0dev`).
+  1. `cfg_option_str_null` renvoie désormais `None` quand l'option n'est pas définie, comme le
+     pointeur `.string` NULL de `cfgOptionStrNull` (`config.c:838-849`). Avant, `pg-version-force`
+     absent était lu comme une chaîne vide, donc comme une version forcée vide. Test :
+     `test_cfg_option_str_null_is_none_when_unset` (`crate-config`).
+  2. `crates/crate-postgres/src/wal.rs` lit `xlp_sysid` à l'offset 24 et `xlp_seg_size` à l'offset 32
+     (l'alignement 8 octets de `XLogLongPageHeaderData` après les 20 octets de
+     `XLogPageHeaderData`), et connaît les onze numéros magiques de
+     `interface/version.vendor.h`. Tests : `test_pg_version_from_wal_magic_table` et
+     `test_pg_wal_from_buffer_reads_real_long_header_offsets` (`crate-postgres`).
+  3. Le contrôle d'archive du backup passait `None` comme passphrase pour lire `archive.info`
+     (`crate-command/src/backup.rs`), donc un dépôt chiffré lisait du texte chiffré sans
+     déchiffrement et rendait `[029] repository format not found`. Il passe maintenant la même
+     passphrase que `backup.info` (`info_pass`), comme `cfgCipherSpecMain()` dans `backup.c:169`.
+     La lecture d'`archive.info` pendant `backup` est couverte par `scripts/e2e/p5.sh` (step
+     `R --repo1-bundle=y --repo1-block=y --type=full backup` après `C stanza-create` sur un dépôt
+     chiffré) et non par un test cargo, car le chemin exige un PostgreSQL vivant.
+  - `verify` accepte un dépôt qui contient des WAL, y compris un dépôt écrit par C. Test cargo :
+    `verify_reads_a_wal_segment_with_a_real_header` (`crate-verify`) ; e2e :
+    `scripts/e2e/test-croise.sh` (steps `repo written by c, verify by r` et
+    `repo written by r, verify by c`) et `scripts/e2e/p5.sh` (steps `R verify`/`C verify`).
+  - Correctif de performance en découle : le déchiffrement découpait le bloc précédent avec un
+    `Vec::drain(..16)` un bloc à la fois (quadratique), ce qui figeait `verify` dès le premier WAL
+    de 16 Mo. `emit_all_but_last_block` chiffre maintenant en un seul `drain`, comme le chemin
+    encrypté (`crate-crypto`). Test : `large_raw_payload_round_trips`.
+- **Comparaison octet à octet :** les `archive.info` et les WAL poussés d'un dépôt **chiffré**
+  ne peuvent pas être identiques octet à octet au binaire C, parce que le sel d'encryption est
+  tiré au hasard à chaque écriture (format 5 : `Salted__` + sel). Le contenu déchiffré, lui, est
+  identique : C et R relisent mutuellement leurs `archive.info` et leurs WAL (voir les steps e2e
+  ci-dessus), et un WAL poussé par R est re-fetché octet pour octet par C
+  (`archive_push_oracle.rs`).
 
 ### 4. `restore_command` invalide après une restauration
 

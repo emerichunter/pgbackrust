@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 
 use crate_crypto::cipher_block::{
     CIPHER_BLOCK_MAGIC, CIPHER_BLOCK_SIZE, CipherBlock, CipherBlockHeader, CipherMode,
-    decrypt_one_shot, encrypt_one_shot, encrypt_one_shot_with_salt,
+    decrypt_one_shot, decrypt_one_shot_raw, encrypt_one_shot, encrypt_one_shot_with_salt,
 };
 use crate_crypto::common::crypto_random_bytes;
 use crate_crypto::evp::evp_bytes_to_key;
@@ -374,6 +374,27 @@ fn round_trip_all_lengths() {
         let plain = decrypt_one_shot(b"passphrase", HASH_TYPE_SHA256, &ciphertext).unwrap();
         assert_eq!(plain, plaintext, "length {len}");
     }
+}
+
+/// A WAL-segment-sized payload must decrypt in one pass, byte for byte. This guards the decryption
+/// loop against the quadratic `Vec::drain(..16)` front removal: a 1 MiB payload would take on the
+/// order of seconds with the old loop and is effectively instant with the batched one.
+#[test]
+fn large_raw_payload_round_trips() {
+    let salt = [0x24u8; 8];
+    let plaintext: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+
+    let ciphertext = encrypt_one_shot_with_salt(
+        b"wal-pass",
+        HASH_TYPE_SHA1,
+        CipherBlockHeader::None,
+        salt,
+        &plaintext,
+    )
+    .unwrap();
+
+    let plain = decrypt_one_shot_raw(b"wal-pass", HASH_TYPE_SHA1, &ciphertext).unwrap();
+    assert_eq!(plain, plaintext);
 }
 
 /// `header: none` omits the magic but keeps the salt.

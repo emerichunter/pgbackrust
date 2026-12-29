@@ -303,13 +303,30 @@ impl CipherBlock {
 
     /// Decrypt every complete block except the last, which is held for padding validation.
     fn emit_all_but_last_block(&mut self, out: &mut Vec<u8>) {
-        while self.pending.len() > CIPHER_BLOCK_SIZE {
+        // Emit `len - 1` complete blocks and hold the final block for padding validation. The
+        // blocks are decrypted from a copy so the cipher borrow and the pending buffer borrow never
+        // overlap, and the processed prefix is removed with a single front `drain` (O(n) once)
+        // rather than one `drain` per block (O(n) each, which made decryption of a WAL segment or
+        // any large artifact quadratic).
+        let blocks = self.pending.len().saturating_sub(CIPHER_BLOCK_SIZE) / CIPHER_BLOCK_SIZE;
+
+        if blocks == 0 {
+            return;
+        }
+
+        let consumed = blocks * CIPHER_BLOCK_SIZE;
+        out.reserve(consumed);
+
+        let batch = self.pending[..consumed].to_vec();
+
+        for chunk in batch.chunks_exact(CIPHER_BLOCK_SIZE) {
             let mut block: Block<Aes256> = Default::default();
-            block.copy_from_slice(&self.pending[..CIPHER_BLOCK_SIZE]);
+            block.copy_from_slice(chunk);
             self.decrypt_block(&mut block);
             out.extend_from_slice(&block[..]);
-            self.pending.drain(..CIPHER_BLOCK_SIZE);
         }
+
+        self.pending.drain(..consumed);
     }
 
     fn encrypt_block(&mut self, block: &mut Block<Aes256>) {

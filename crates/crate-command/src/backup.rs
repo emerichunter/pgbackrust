@@ -525,7 +525,7 @@ HINT: is this the correct stanza?",
 
         archive = if archive_check {
             let path = format!("{repo_path}/archive/{stanza}/{INFO_ARCHIVE}");
-            let info = info_archive_load_file(&path, None)?;
+            let info = info_archive_load_file(&path, info_pass)?;
             let data = info.current_data();
             if data.version != info_pg.version || data.system_id != info_pg.system_id {
                 return Err(Error::throw(

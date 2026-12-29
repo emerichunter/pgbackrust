@@ -10,6 +10,11 @@
 
 use crate_error::{Error, Result, error_type_by_name};
 
+use crate::version::{
+    PG_VERSION_10, PG_VERSION_11, PG_VERSION_12, PG_VERSION_13, PG_VERSION_14, PG_VERSION_15,
+    PG_VERSION_16, PG_VERSION_17, PG_VERSION_18, PG_VERSION_19, PG_VERSION_96, pg_version_from_str,
+};
+
 /// PostgreSQL WAL info, matching `PgWal` in `interface.h:114-118`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PgWal {
@@ -27,16 +32,37 @@ const PG_WAL_LONG_HEADER: u16 = 0x0002;
 /// The upstream project name for error messages.
 const PROJECT_NAME: &str = "pgBackRest";
 
-// WAL magic values from upstream version.auto.c.inc / version.vendor.h.
-// PG 10 uses magic 0xD106; PG 11-19 use magic 0xD105.
-const WAL_MAGIC_PG10: u16 = 0xD106;
-const WAL_MAGIC_PG11_PLUS: u16 = 0xD105;
+// WAL magic values from `src/postgres/interface/version.vendor.h` (`XLOG_PAGE_MAGIC` per
+// version). The `interface.auto.c.inc` generated table pairs each supported PostgreSQL version
+// with exactly the magic below, oldest last:
+//   9.6 D093, 10 D097, 11 D098, 12 D101, 13 D106, 14 D10D, 15 D110,
+//   16 D113, 17 D116, 18 D118, 19 D122.
+const WAL_MAGIC_PG96: u16 = 0xD093;
+const WAL_MAGIC_PG10: u16 = 0xD097;
+const WAL_MAGIC_PG11: u16 = 0xD098;
+const WAL_MAGIC_PG12: u16 = 0xD101;
+const WAL_MAGIC_PG13: u16 = 0xD106;
+const WAL_MAGIC_PG14: u16 = 0xD10D;
+const WAL_MAGIC_PG15: u16 = 0xD110;
+const WAL_MAGIC_PG16: u16 = 0xD113;
+const WAL_MAGIC_PG17: u16 = 0xD116;
+const WAL_MAGIC_PG18: u16 = 0xD118;
+const WAL_MAGIC_PG19: u16 = 0xD122;
 
-/// Determine the PG version from a WAL magic number.
+/// Determine the PG version from a WAL magic number (`pgWalFromBuffer()`, interface.c:488-497).
 fn pg_version_from_wal_magic(magic: u16) -> Option<u32> {
     match magic {
-        WAL_MAGIC_PG10 => Some(100000),
-        WAL_MAGIC_PG11_PLUS => Some(110000),
+        WAL_MAGIC_PG96 => Some(PG_VERSION_96),
+        WAL_MAGIC_PG10 => Some(PG_VERSION_10),
+        WAL_MAGIC_PG11 => Some(PG_VERSION_11),
+        WAL_MAGIC_PG12 => Some(PG_VERSION_12),
+        WAL_MAGIC_PG13 => Some(PG_VERSION_13),
+        WAL_MAGIC_PG14 => Some(PG_VERSION_14),
+        WAL_MAGIC_PG15 => Some(PG_VERSION_15),
+        WAL_MAGIC_PG16 => Some(PG_VERSION_16),
+        WAL_MAGIC_PG17 => Some(PG_VERSION_17),
+        WAL_MAGIC_PG18 => Some(PG_VERSION_18),
+        WAL_MAGIC_PG19 => Some(PG_VERSION_19),
         _ => None,
     }
 }
@@ -100,42 +126,36 @@ pub fn pg_wal_from_buffer(wal_buffer: &[u8], pg_version_force: Option<&str>) -> 
 
     let magic = u16::from_le_bytes([wal_buffer[0], wal_buffer[1]]);
 
-    // Determine WAL interface details (version, field offsets)
-    struct PgWalInterface {
-        version: u32,
-        system_id_offset: usize,
-        size_offset: usize,
-    }
+    // Resolve the PostgreSQL version: forced directly, else matched from the WAL magic, exactly as
+    // `pgWalFromBuffer()` does (`interface.c:483-508`).
+    let version = if let Some(force_version_str) = pg_version_force {
+        // `pgVersionFromStr()` first, then the version must be in the interface table
+        // (`pgInterfaceVersion()`). The table spans 9.6 through PG_VERSION_MAX, so the check is
+        // against the WAL magics this code knows rather than `pg_version_check()`, whose
+        // `PG_VERSION_MIN` excludes 9.6 while the interface does not.
+        let force_version = pg_version_from_str(force_version_str)
+            .map_err(|_| version_not_supported(force_version_str))?;
 
-    let interface = if let Some(force_version_str) = pg_version_force {
-        let force_version =
-            crate::version::pg_version_from_str(force_version_str).map_err(|_| {
-                let error_type = error_type_by_name("version-not-supported")
-                    .expect("version-not-supported error type is registered");
-                Error::throw(
-                    error_type,
-                    format!(
-                        "invalid {} version {}\n\
-                         HINT: is this version of {} supported?\n\
-                         HINT: is {} up to date on all hosts?",
-                        "PostgreSQL", force_version_str, "PostgreSQL", PROJECT_NAME,
-                    ),
-                )
-            })?;
-
-        // For PG 10-19, the long-header fields (after 4-byte magic+info) are:
-        //   offset  4: xlp_pageaddr (u64)
-        //   offset 12: xlp_rem_len (u32)
-        //   offset 16: xlp_sysid (u64)
-        //   offset 24: xlp_seg_size (u32)
-        //   offset 28: xlp_xlog_blcksz (u32)
-        PgWalInterface {
-            version: force_version,
-            system_id_offset: 16,
-            size_offset: 24,
+        let interface_versions = [
+            PG_VERSION_96,
+            PG_VERSION_10,
+            PG_VERSION_11,
+            PG_VERSION_12,
+            PG_VERSION_13,
+            PG_VERSION_14,
+            PG_VERSION_15,
+            PG_VERSION_16,
+            PG_VERSION_17,
+            PG_VERSION_18,
+            PG_VERSION_19,
+        ];
+        if !interface_versions.contains(&force_version) {
+            return Err(version_not_supported(force_version_str));
         }
+
+        force_version
     } else {
-        let pg_version = pg_version_from_wal_magic(magic).ok_or_else(|| {
+        pg_version_from_wal_magic(magic).ok_or_else(|| {
             let error_type = error_type_by_name("version-not-supported")
                 .expect("version-not-supported error type is registered");
             Error::throw(
@@ -147,17 +167,19 @@ pub fn pg_wal_from_buffer(wal_buffer: &[u8], pg_version_force: Option<&str>) -> 
                     PROJECT_NAME,
                 ),
             )
-        })?;
-
-        PgWalInterface {
-            version: pg_version,
-            system_id_offset: 16,
-            size_offset: 24,
-        }
+        })?
     };
 
-    // Read the WAL header fields (long format, stable across PG 10-19)
-    if wal_buffer.len() < 32 {
+    // `XLogLongPageHeaderData` (`version.vendor.h:1809-1815`) lays the fields out after the 20-byte
+    // `XLogPageHeaderData` (`xlp_magic` 2 + `xlp_info` 2 + `xlp_tli` 4 + `xlp_pageaddr` 8 +
+    // `xlp_rem_len` 4).  `xlp_sysid` is a `uint64`, so C pads to 8-byte alignment: system id lives
+    // at offset 24 and the segment size at 32. These offsets are identical for every supported
+    // version because `XLogLongPageHeaderData` is declared once, outside the version `#if` blocks.
+    const SYSTEM_ID_OFFSET: usize = 24;
+    const SEG_SIZE_OFFSET: usize = 32;
+
+    // Read the WAL header fields (long format, stable across PG 9.6-19)
+    if wal_buffer.len() < SEG_SIZE_OFFSET + 4 {
         let error_type = error_type_by_name("format").expect("format error type is registered");
         return Err(Error::throw(
             error_type,
@@ -166,12 +188,12 @@ pub fn pg_wal_from_buffer(wal_buffer: &[u8], pg_version_force: Option<&str>) -> 
     }
 
     let system_id = u64::from_le_bytes(
-        wal_buffer[interface.system_id_offset..interface.system_id_offset + 8]
+        wal_buffer[SYSTEM_ID_OFFSET..SYSTEM_ID_OFFSET + 8]
             .try_into()
             .unwrap(),
     );
     let size = u32::from_le_bytes(
-        wal_buffer[interface.size_offset..interface.size_offset + 4]
+        wal_buffer[SEG_SIZE_OFFSET..SEG_SIZE_OFFSET + 4]
             .try_into()
             .unwrap(),
     );
@@ -180,10 +202,26 @@ pub fn pg_wal_from_buffer(wal_buffer: &[u8], pg_version_force: Option<&str>) -> 
     wal_segment_size_check(size)?;
 
     Ok(PgWal {
-        version: interface.version,
+        version,
         size,
         system_id,
     })
+}
+
+/// Build the `version-not-supported` error for a forced version that is invalid or unsupported,
+/// matching `pgInterfaceVersion()` (`interface.c:122-131`).
+fn version_not_supported(version: &str) -> Error {
+    let error_type = error_type_by_name("version-not-supported")
+        .expect("version-not-supported error type is registered");
+    Error::throw(
+        error_type,
+        format!(
+            "invalid {} version {}\n\
+             HINT: is this version of {} supported?\n\
+             HINT: is {} up to date on all hosts?",
+            "PostgreSQL", version, "PostgreSQL", PROJECT_NAME,
+        ),
+    )
 }
 
 /// Get info from a WAL file.
@@ -243,8 +281,8 @@ mod tests {
         // A buffer that is valid length but has no long header flag
         let mut buf = vec![0u8; 512];
         // Set info/flag byte to 0 (not long header)
-        // magic = 0xD105 (valid), flag = 0 (not long)
-        buf[0..2].copy_from_slice(&0xD105u16.to_le_bytes());
+        // magic = 0xD113 (PG 16), flag = 0 (not long)
+        buf[0..2].copy_from_slice(&0xD113u16.to_le_bytes());
         buf[2..4].copy_from_slice(&0u16.to_le_bytes());
 
         let err = pg_wal_from_buffer(&buf, None).unwrap_err();
@@ -277,5 +315,88 @@ mod tests {
     fn test_pg_wal_from_buffer_too_short() {
         let err = pg_wal_from_buffer(&[0u8; 3], None).unwrap_err();
         assert_eq!(err.name(), "version-not-supported");
+    }
+
+    /// Every magic the C interface table knows maps to that version's numeric encoding.
+    #[test]
+    fn test_pg_version_from_wal_magic_table() {
+        let cases = [
+            (WAL_MAGIC_PG96, PG_VERSION_96),
+            (WAL_MAGIC_PG10, PG_VERSION_10),
+            (WAL_MAGIC_PG11, PG_VERSION_11),
+            (WAL_MAGIC_PG12, PG_VERSION_12),
+            (WAL_MAGIC_PG13, PG_VERSION_13),
+            (WAL_MAGIC_PG14, PG_VERSION_14),
+            (WAL_MAGIC_PG15, PG_VERSION_15),
+            (WAL_MAGIC_PG16, PG_VERSION_16),
+            (WAL_MAGIC_PG17, PG_VERSION_17),
+            (WAL_MAGIC_PG18, PG_VERSION_18),
+            (WAL_MAGIC_PG19, PG_VERSION_19),
+        ];
+
+        for (magic, version) in cases {
+            assert_eq!(
+                pg_version_from_wal_magic(magic),
+                Some(version),
+                "magic {magic:#06x} maps to version {version}"
+            );
+        }
+
+        assert_eq!(pg_version_from_wal_magic(0xFFFF), None);
+    }
+
+    /// A long header built with the real `XLogLongPageHeaderData` layout. `xlp_sysid` is a `uint64`
+    /// so C pads `XLogPageHeaderData` (20 bytes) up to 24, placing the system id at 24 and the
+    /// segment size at 32. Both are little-endian, and the offsets are the same for every version.
+    #[test]
+    fn test_pg_wal_from_buffer_reads_real_long_header_offsets() {
+        let segment_size = 16 * 1024 * 1024u32;
+        let system_id = 0x0123_4567_89AB_CDEFu64;
+
+        for (magic, version) in [
+            (WAL_MAGIC_PG10, PG_VERSION_10),
+            (WAL_MAGIC_PG16, PG_VERSION_16),
+            (WAL_MAGIC_PG19, PG_VERSION_19),
+        ] {
+            let mut buf = vec![0u8; 512];
+            buf[0..2].copy_from_slice(&magic.to_le_bytes());
+            buf[2..4].copy_from_slice(&PG_WAL_LONG_HEADER.to_le_bytes());
+            buf[24..32].copy_from_slice(&system_id.to_le_bytes());
+            buf[32..36].copy_from_slice(&segment_size.to_le_bytes());
+
+            let wal = pg_wal_from_buffer(&buf, None).unwrap();
+            assert_eq!(wal.version, version, "version for magic {magic:#06x}");
+            assert_eq!(wal.system_id, system_id);
+            assert_eq!(wal.size, segment_size);
+        }
+    }
+
+    /// `--pg-version-force` skips the magic lookup and reads the same offsets as the matched path;
+    /// the buffered magic may be garbage as long as the long-header flag is set.
+    #[test]
+    fn test_pg_wal_from_buffer_force_version_ignores_magic() {
+        let segment_size = 16 * 1024 * 1024u32;
+        let system_id = 0xFACE_CAFE_FACE_CAFEu64;
+
+        let mut buf = vec![0u8; 512];
+        buf[0..2].copy_from_slice(&777u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&PG_WAL_LONG_HEADER.to_le_bytes());
+        buf[24..32].copy_from_slice(&system_id.to_le_bytes());
+        buf[32..36].copy_from_slice(&segment_size.to_le_bytes());
+
+        let wal = pg_wal_from_buffer(&buf, Some("15")).unwrap();
+        assert_eq!(wal.version, PG_VERSION_15);
+        assert_eq!(wal.system_id, system_id);
+        assert_eq!(wal.size, segment_size);
+
+        // An unsupported forced version still errors like `pgInterfaceVersion()`.
+        let err = pg_wal_from_buffer(&buf, Some("20")).unwrap_err();
+        assert_eq!(err.name(), "version-not-supported");
+        assert_eq!(
+            err.message(),
+            "invalid PostgreSQL version 20\n\
+             HINT: is this version of PostgreSQL supported?\n\
+             HINT: is pgBackRest up to date on all hosts?"
+        );
     }
 }
