@@ -18,7 +18,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
 | 6 | Pas d'expiration après un backup | Majeur | Clos (round D), `scripts/e2e/p4.sh` |
 | 7 | `check` réussit sans archivage | Majeur | À corriger |
-| 8 | `expire` plante sur un dépôt chiffré en format 5 | Majeur | À corriger |
+| 8 | `expire` plante sur un dépôt chiffré en format 5 | Majeur | Clos (round E), `scripts/e2e/cipher.sh`, `iso.sh`, `p4.sh` |
 | 9 | Backup en ligne d'un dépôt chiffré refusé | Majeur | À corriger |
 | 10 | Labels et logs toujours en UTC | Majeur | Clos (round C), `scripts/e2e/iso.sh` et `p4.sh` |
 | 11 | `--recovery-option` plante | Majeur | À corriger |
@@ -154,6 +154,29 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Constat :** panique sur l'assertion « format ≥ 6 ».
 - **Cause :** `expire.rs:1608-1615` lance la rotation de clé sans vérifier le format, et `info_archive.rs:177` refuse le format 5.
 - **À faire avant ou avec le bug 6 :** sinon l'expiration automatique plantera après chaque backup chiffré.
+
+- **Clos au round E :** la rotation automatique appelée après un backup réussi (round D) atteignait
+  pour la première fois le chemin de rotation sur un dépôt chiffré, et la panique était :
+  `thread 'main' panicked at crates/crate-info/src/info_archive.rs:177:5: assertion
+  'infoArchiveFormat(this) >= REPOSITORY_FORMAT_6' failed`, sortie 101, sur le backup incrémental
+  par R d'un dépôt format 5 chiffré (`Salted__`) créé par C. La cause n'est ni le lecteur (le
+  format lu est bien 5, comme le fichier l'indique, sous l'en-tête `Salted__`) ni l'écrivain : la
+  référence elle-même ne tourne jamais ici. `expireArchiveCipherRotate()`
+  (`src/command/expire/expire.c:1103-1112`) ne tourne la clé d'archive que si
+  `infoArchiveFormat(infoArchive) >= REPOSITORY_FORMAT_6` ; en format < 6 il avertit (seulement
+  quand `repo-cipher-rotate` n'est pas à sa source par défaut) et ne fait rien — un dépôt format 5
+  n'a qu'une seule clé d'archive, migrée, irremplaçable. Le port manquait ce garde-corps et
+  appelait directement `info_archive_cipher_rotate`, dont l'assertion faisait son travail en
+  refusant le format 5. **Correctif :** `crates/crate-command/src/expire.rs` ajoute le garde
+  `info_archive.format < REPOSITORY_FORMAT_6`, avec le même avertissement que C. Test cargo :
+  `encrypted_format_5_repo_does_not_rotate_archive_key_on_auto_expire` (`crate-command`), qui
+  écrit un `archive.info`/`backup.info` format 5 chiffré (aes-256-cbc, SHA-1, en-tête `Salted__`),
+  vérifie que le lecteur lit le format 5, lance l'expiration automatique sans panique et confirme
+  que `archive.info` reste en format 5 avec sa clé unique non tournée. Preuve de bout en bout :
+  `scripts/e2e/cipher.sh cipher-bundle-block` (step `R --no-archive-check --type=incr backup`,
+  sortie 0) et `scripts/e2e/iso.sh iso-enc` (même step, sortie 0), tous deux passant désormais ;
+  `scripts/e2e/p4.sh p4` reste vert, donc l'expiration automatique du round D est préservée
+  (`R --repo1-retention-full=1 --type=full backup` puis un seul full conservé).
 
 ### 9. Backup en ligne d'un dépôt chiffré refusé
 
