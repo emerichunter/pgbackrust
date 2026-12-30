@@ -15,12 +15,14 @@
 //! [`ProtocolParallelJobProvider::job`]. This is the one place the port deliberately does not mirror
 //! C, and the mapping is the same object the C callback reaches through `callbackData`.
 //!
-//! ## The wait is `select(2)`
+//! ## The wait is `poll(2)`
 //!
 //! Like upstream, `process` builds the set of read descriptors for the clients that are running a
 //! job and waits for any of them with a timeout, instead of busy-waiting or spawning a thread per
 //! job. The syscall lives in `crate_system::os` (the designated `unsafe` module); this module only
-//! calls its safe [`crate_system::os::select_read`].
+//! calls its safe [`crate_system::os::poll_read`], which returns the raw `revents` so the executor
+//! can read on any event (a closed connection may be `POLLHUP` without `POLLIN`) and throw on
+//! `POLLNVAL`.
 
 use std::fmt;
 
@@ -83,8 +85,16 @@ impl fmt::Debug for ProtocolParallel {
 
 impl ProtocolParallel {
     /// New parallel executor (`protocolParallelNew`).
+    ///
+    /// # Panics
+    /// If `timeout` does not fit an `int`, matching the upstream `ASSERT(timeout <= INT_MAX)`.
     #[must_use]
     pub fn new(timeout: u64, provider: Box<dyn ProtocolParallelJobProvider>) -> Self {
+        assert!(
+            timeout <= i32::MAX as u64,
+            "assertion 'timeout <= INT_MAX' failed"
+        );
+
         Self {
             timeout,
             provider,
@@ -97,7 +107,7 @@ impl ProtocolParallel {
 
     /// Add a client (`protocolParallelClientAdd`).
     ///
-    /// A read descriptor is required so the executor can `select(2)` on it; a client whose read
+    /// A read descriptor is required so the executor can `poll(2)` on it; a client whose read
     /// interface has no descriptor is rejected with the upstream `AssertError`.
     ///
     /// # Errors
@@ -129,12 +139,12 @@ impl ProtocolParallel {
     ///
     /// Waits up to the configured timeout for any running job to finish, records the finished jobs,
     /// then hands new jobs to every idle client. Returns the number of jobs completed by this call
-    /// (the count of clients whose descriptor became ready), exactly as upstream returns `select`'s
-    /// result.
+    /// (the count of jobs actually read, incremented per job), exactly as upstream increments
+    /// `result` per job read rather than returning `poll`'s ready-descriptor count.
     ///
     /// # Errors
-    /// The `AssertError` for a failed `select(2)`, or a fatal job error that a C `CATCH_ANY` would
-    /// not have caught.
+    /// The `AssertError` for a failed `poll(2)` or an invalid read descriptor, or a fatal job error
+    /// that a C `CATCH_ANY` would not have caught.
     ///
     /// # Panics
     /// If the executor is already done, matching the upstream `ASSERT(state != done)`.
@@ -169,20 +179,32 @@ impl ProtocolParallel {
         if !busy.is_empty() {
             let fds: Vec<i32> = busy.iter().map(|(_, fd)| *fd).collect();
 
-            let ready = os::select_read(&fds, self.timeout).map_err(|error| {
+            let events = os::poll_read(&fds, self.timeout).map_err(|error| {
                 Error::throw_sys(
                     error_type(name::ASSERT),
                     error.raw_os_error().unwrap_or(0),
-                    "unable to select from parallel client(s)",
+                    "unable to poll parallel client(s)",
                 )
             })?;
 
-            if !ready.is_empty() {
-                for ready_idx in &ready {
-                    self.complete_job(busy[*ready_idx].0)?;
+            for event in &events {
+                let client_idx = busy[event.index].0;
+
+                // An invalid descriptor is not readable; upstream throws rather than reading it.
+                if event.flags.contains(os::PollFlags::NVAL) {
+                    return Err(Error::throw(
+                        error_type(name::ASSERT),
+                        format!(
+                            "invalid read descriptor for parallel client {}",
+                            client_idx + 1
+                        ),
+                    ));
                 }
 
-                result = ready.len() as u32;
+                // Read the result on any event: poll may report a closed connection as POLLHUP
+                // without POLLIN, and the read then surfaces the EOF.
+                self.complete_job(client_idx)?;
+                result += 1;
             }
         }
 
@@ -344,7 +366,7 @@ pub fn protocol_parallel_client_add(
 /// Process jobs (`protocolParallelProcess`). See [`ProtocolParallel::process`].
 ///
 /// # Errors
-/// The `AssertError` for a failed `select(2)`, or a fatal job error.
+/// The `AssertError` for a failed `poll(2)` or an invalid read descriptor, or a fatal job error.
 ///
 /// # Panics
 /// If the executor is already done.

@@ -17,7 +17,11 @@
 
 use std::os::fd::{BorrowedFd, RawFd};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, Timespec, poll};
+
+/// The `poll(2)` event flags, re-exported so callers of [`poll_read`] can inspect `revents`
+/// (`POLLIN`, `POLLHUP`, `POLLNVAL`, ...) without depending on `rustix` themselves.
+pub use rustix::event::PollFlags;
 
 // ---------------------------------------------------------------------------
 // Process and signal syscalls (`cmdServer`, `src/command/server/server.c`)
@@ -444,6 +448,70 @@ pub fn select_read(fds: &[RawFd], timeout_ms: u64) -> Result<Vec<usize>, std::io
     Ok(ready)
 }
 
+/// The raw readiness events `poll(2)` reported for one descriptor.
+///
+/// This is the `struct pollfd.revents` of upstream `protocolParallelProcess()` after its `poll(2)`
+/// call, exposed so the parallel executor can distinguish the events `select(2)` folded together:
+/// a closed connection (`POLLHUP` without `POLLIN`) must still be read, and an invalid descriptor
+/// (`POLLNVAL`) must throw rather than be treated as readable. [`select_read`] folds all of these
+/// into "ready" and is the accept loop's view; this sibling keeps the raw flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollEvent {
+    /// Index into the descriptor slice passed to [`poll_read`].
+    pub index: usize,
+    /// The `revents` flags `poll(2)` set for that descriptor.
+    pub flags: PollFlags,
+}
+
+/// Wait up to `timeout_ms` for any of `fds` to become ready, returning the raw `revents` per
+/// descriptor.
+///
+/// This is the `poll(2)` of upstream `protocolParallelProcess()` — `poll(this->pollList,
+/// lstSize(this->clientList), (int)this->timeout)` — with the `revents` preserved so the caller can
+/// apply upstream's per-event logic: read the result on *any* event (a closed connection may be
+/// reported as `POLLHUP` without `POLLIN`), and throw on `POLLNVAL`. A descriptor with `revents ==
+/// 0` is not returned.
+///
+/// `timeout_ms == 0` polls without blocking; a large value blocks until readiness.
+///
+/// # Errors
+/// The raw `poll(2)` error (`EINTR`, `EINVAL`, ...) with the kernel's errno. The caller maps it to
+/// the upstream `AssertError`.
+pub fn poll_read(fds: &[RawFd], timeout_ms: u64) -> Result<Vec<PollEvent>, std::io::Error> {
+    if fds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut poll_fds: Vec<PollFd<'_>> = Vec::with_capacity(fds.len());
+    for &fd in fds {
+        // SAFETY: each `fd` is a live descriptor owned by a protocol client whose read interface
+        // reports it via `protocolClientIoReadFd()`. `BorrowedFd::borrow_raw` only borrows the
+        // descriptor for the `PollFd` below; the `BorrowedFd` is never dropped (dropping a
+        // `BorrowedFd` is a no-op), the descriptor is never closed through it, and it does not
+        // outlive `poll_fds`, which is local to this call. The caller's descriptors stay valid for
+        // the whole call because the client list outlives it.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        poll_fds.push(PollFd::from_borrowed_fd(borrowed, PollFlags::IN));
+    }
+
+    let timeout = Timespec {
+        tv_sec: (timeout_ms / MSEC_PER_SEC) as i64,
+        tv_nsec: ((timeout_ms % MSEC_PER_SEC) as i64) * NSEC_PER_MSEC,
+    };
+
+    poll(&mut poll_fds, Some(&timeout)).map_err(std::io::Error::from)?;
+
+    let mut ready = Vec::new();
+    for (idx, poll_fd) in poll_fds.iter().enumerate() {
+        let flags = poll_fd.revents();
+        if !flags.is_empty() {
+            ready.push(PollEvent { index: idx, flags });
+        }
+    }
+
+    Ok(ready)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -499,6 +567,139 @@ mod tests {
     #[test]
     fn select_read_empty_is_immediate() {
         assert!(select_read(&[], 100_000).expect("empty").is_empty());
+    }
+
+    /// `poll_read` reports the raw `revents`: a closed peer sets `POLLHUP`, which is the event the
+    /// parallel executor must still read (upstream "read the result on any event" — `poll` may
+    /// report a closed connection as `POLLHUP` without `POLLIN`).
+    #[test]
+    fn poll_read_reports_hup_without_in() {
+        use super::{PollFlags, poll_read};
+
+        let (writer, reader) = UnixStream::pair().expect("socket pair");
+        let fd = reader.as_raw_fd();
+
+        drop(writer);
+
+        let ready = poll_read(&[fd], 1000).expect("poll eof");
+        assert_eq!(ready.len(), 1, "the closed peer is an event");
+        assert_eq!(ready[0].index, 0);
+        assert!(
+            ready[0].flags.contains(PollFlags::HUP),
+            "a closed peer sets POLLHUP: {:?}",
+            ready[0].flags
+        );
+    }
+
+    /// `poll_read` reports `POLLNVAL` for a closed descriptor, which the parallel executor turns
+    /// into the upstream `invalid read descriptor` error rather than reading it.
+    #[test]
+    fn poll_read_reports_nval_for_a_closed_descriptor() {
+        use super::{PollFlags, poll_read};
+
+        let (writer, reader) = UnixStream::pair().expect("socket pair");
+        let fd = reader.as_raw_fd();
+
+        // Close the descriptor underneath the poll: the kernel reports POLLNVAL.
+        drop(reader);
+        drop(writer);
+
+        let ready = poll_read(&[fd], 1000).expect("poll nval");
+        assert_eq!(ready.len(), 1, "an invalid descriptor is an event");
+        assert_eq!(ready[0].index, 0);
+        assert!(
+            ready[0].flags.contains(PollFlags::NVAL),
+            "a closed descriptor sets POLLNVAL: {:?}",
+            ready[0].flags
+        );
+    }
+
+    /// `poll_read` reports a writable descriptor with `POLLIN`, and a descriptor with no event is
+    /// absent from the result.
+    #[test]
+    fn poll_read_reports_in_and_omits_idle() {
+        use super::{PollFlags, poll_read};
+
+        let (mut writer, reader) = UnixStream::pair().expect("socket pair");
+        let (_idle_writer, idle) = UnixStream::pair().expect("idle pair");
+
+        writer.write_all(b"x").expect("write");
+
+        let fds = [idle.as_raw_fd(), reader.as_raw_fd()];
+        let ready = poll_read(&fds, 1000).expect("poll ready");
+        assert_eq!(ready.len(), 1, "only the writable descriptor is ready");
+        assert_eq!(ready[0].index, 1);
+        assert!(
+            ready[0].flags.contains(PollFlags::IN),
+            "a writable descriptor sets POLLIN: {:?}",
+            ready[0].flags
+        );
+    }
+
+    /// `poll(2)` has no `FD_SETSIZE` ceiling: a descriptor duplicated to `>= FD_SETSIZE` (1024) is
+    /// waited on and reported ready, proving the *absence* of the `select(2)` limit upstream fixed
+    /// in `6aa6d2c45e09` (the port never had the ceiling because it always waited with `poll`).
+    #[test]
+    fn poll_read_waits_on_a_descriptor_at_or_above_fd_setsize() {
+        use super::poll_read;
+
+        const FD_SETSIZE: i32 = 1024;
+
+        let (mut writer, reader) = UnixStream::pair().expect("socket pair");
+
+        // Duplicate the read descriptor to a value >= FD_SETSIZE.
+        let dup_fd = unsafe { fcntl_dupfd(reader.as_raw_fd(), FD_SETSIZE) };
+        assert!(
+            dup_fd >= FD_SETSIZE,
+            "duplicated descriptor {dup_fd} is at or above FD_SETSIZE"
+        );
+
+        // Nothing written yet: the wait times out rather than erroring on the high descriptor.
+        let ready = poll_read(&[dup_fd], 20).expect("poll timeout");
+        assert!(ready.is_empty(), "no data means no readiness");
+
+        // Write a byte: the high descriptor is reported ready.
+        writer.write_all(b"x").expect("write");
+        let ready = poll_read(&[dup_fd], 1000).expect("poll ready");
+        assert_eq!(ready.len(), 1, "the high descriptor is ready");
+        assert_eq!(ready[0].index, 0);
+
+        // SAFETY: `dup_fd` is owned by this test and closed here.
+        unsafe { libc_close(dup_fd) };
+    }
+
+    /// `fcntl(fd, F_DUPFD, min)` — duplicate `fd` to a descriptor `>= min` (the upstream test's
+    /// `F_DUPFD` to `FD_SETSIZE`).
+    ///
+    /// # Safety
+    /// `fd` must be a live descriptor; the returned descriptor is owned by the caller.
+    unsafe fn fcntl_dupfd(fd: i32, min: i32) -> i32 {
+        // SAFETY: `fcntl` is declared against the C runtime the binary already links; `F_DUPFD` is
+        // the Linux value. The caller keeps `fd` alive and owns the returned descriptor.
+        unsafe extern "C" {
+            #[link_name = "fcntl"]
+            fn c_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        }
+
+        const F_DUPFD: i32 = 0;
+
+        let result = unsafe { c_fcntl(fd, F_DUPFD, min) };
+        assert!(result >= 0, "fcntl(F_DUPFD) failed");
+        result
+    }
+
+    /// `close(2)` a descriptor, for the descriptor-duplication test.
+    ///
+    /// # Safety
+    /// `fd` must be a live descriptor the caller will not use again.
+    unsafe fn libc_close(fd: i32) {
+        // SAFETY: `close` is declared against the C runtime; the caller owns `fd` and drops it.
+        unsafe extern "C" {
+            #[link_name = "close"]
+            fn c_close(fd: i32) -> i32;
+        }
+
+        let _ = unsafe { c_close(fd) };
     }
 
     /// The signal disposition helpers round-trip through the kernel: a signal can be ignored and

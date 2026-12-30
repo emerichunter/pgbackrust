@@ -42,7 +42,7 @@ use crate::parallel_job::{protocol_parallel_job_new, protocol_parallel_job_resul
 use crate::protocol::{PROTOCOL_SERVICE_LOCAL, ProtocolStorageType};
 use crate::server::{
     ProtocolServerCommandProcessHandler, ProtocolServerHandler, ProtocolServerResult,
-    protocol_server_process, protocol_server_result_data,
+    protocol_server_process, protocol_server_request, protocol_server_result_data,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,10 @@ fn c2() -> u64 {
 
 fn c_three() -> u64 {
     command(b"c-three")
+}
+
+fn c_four() -> u64 {
+    command(b"c-four")
 }
 
 // ---------------------------------------------------------------------------
@@ -816,4 +820,195 @@ fn free_entry_points_drive_the_executor() {
     drop(parallel);
     drop(client);
     worker.join().expect("join client").expect("server");
+}
+
+/// A client whose server peer reads the request and then disconnects without responding, mirroring
+/// the upstream `c-four` worker (`close(HRN_FORK_CHILD_WRITE_FD())`). The executor must read the
+/// result on the `POLLHUP` event and surface `FormatError "unexpected EOF"` as a job error rather
+/// than hanging.
+#[test]
+fn disconnect_worker_surfaces_unexpected_eof() {
+    let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+    let (client_read, client_write) = client_io(client_stream);
+    let (server_read, server_write) = server_io(server_stream);
+
+    // The server reads one request, then drops everything (closing the write side) without
+    // responding.
+    let worker = thread::spawn(move || -> crate_error::Result<()> {
+        let mut server =
+            protocol_server(None, ProtocolSocketSession::new(server_read, server_write))?;
+        let _request = protocol_server_request(&mut server)?;
+        // Drop the server: the write side closes, so the client sees EOF on its next read.
+        drop(server);
+        Ok(())
+    });
+
+    let client = ProtocolClient::new(
+        "local client 0",
+        PROTOCOL_SERVICE_LOCAL,
+        client_read,
+        client_write,
+    )
+    .expect("client");
+
+    let jobs = vec![ProtocolParallelJob::new(
+        &var_new_str_z(b"job4"),
+        c_four(),
+        None,
+    )];
+    let inner = test_jobs(jobs, 1);
+    let mut parallel = ProtocolParallel::new(2000, Box::new(TestJobs { inner }));
+    parallel.client_add(&client).expect("add client");
+
+    // Dispatch the job; the worker disconnects without responding.
+    assert_eq!(parallel.process().expect("process"), 0);
+
+    // The disconnect must surface as a job error, not a hang. The wait has a timeout so a
+    // regression fails instead of blocking the suite.
+    let started = Instant::now();
+    assert_eq!(parallel.process().expect("process"), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the disconnect must be read, not waited out"
+    );
+
+    let job = parallel.result().expect("job4 result");
+    assert_eq!(var_str(job.key()).log_text(), "job4");
+    assert_eq!(job.error_code(), error_type(name::FORMAT).code);
+    assert_eq!(job.error_message(), Some("unexpected EOF"));
+    assert!(job.result().is_none(), "a disconnected job has no result");
+
+    assert!(parallel.done(), "the disconnected job is done");
+
+    drop(job);
+    drop(parallel);
+    drop(client);
+    worker.join().expect("join worker").expect("server");
+}
+
+/// A closed read descriptor is `POLLNVAL`, which the executor must throw as the upstream
+/// `AssertError "invalid read descriptor for parallel client 1"` rather than reading it.
+#[test]
+fn closed_descriptor_is_invalid_read_descriptor() {
+    let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+
+    // The read side is a `UnixStream` wrapped in `ManuallyDrop` so it reads the greeting normally
+    // but does not close the descriptor on drop; the test closes it explicitly, mirroring
+    // upstream's `close(clientReadFd[0])`.
+    let read_stream = client_stream.try_clone().expect("clone read stream");
+    let read_fd = read_stream.as_raw_fd();
+
+    let read = ReadObject::new_open(ManuallyDropStreamDriver {
+        stream: std::mem::ManuallyDrop::new(read_stream),
+        eof: false,
+    })
+    .expect("open raw read");
+    let write = WriteObject::new_open(StreamDriver {
+        stream: client_stream,
+        eof: false,
+    })
+    .expect("open client write");
+
+    let (server_read, server_write) = server_io(server_stream);
+    // The server reads one request and then exits; the client's read descriptor is closed before
+    // the executor polls it, so the server's response is irrelevant.
+    let worker = thread::spawn(move || -> crate_error::Result<()> {
+        let mut server =
+            protocol_server(None, ProtocolSocketSession::new(server_read, server_write))?;
+        let _request = protocol_server_request(&mut server)?;
+        drop(server);
+        Ok(())
+    });
+
+    let client = ProtocolClient::new(
+        "local client 0",
+        PROTOCOL_SERVICE_LOCAL,
+        Box::new(read),
+        Box::new(write),
+    )
+    .expect("client");
+
+    let jobs = vec![ProtocolParallelJob::new(
+        &var_new_str_z(b"job1"),
+        c_one(),
+        None,
+    )];
+    let inner = test_jobs(jobs, 1);
+    let mut parallel = ProtocolParallel::new(2000, Box::new(TestJobs { inner }));
+    parallel.client_add(&client).expect("add client");
+
+    // Dispatch the job so the client is running (and its descriptor is polled).
+    assert_eq!(parallel.process().expect("process"), 0);
+
+    // Close the client's read descriptor underneath the executor.
+    crate_system::os::close_fd(read_fd);
+
+    let error = parallel
+        .process()
+        .expect_err("a closed descriptor must error");
+    assert_eq!(error.name(), "assert");
+    assert_eq!(
+        error.message(),
+        "invalid read descriptor for parallel client 1"
+    );
+
+    drop(parallel);
+    drop(client);
+    worker.join().expect("join client").expect("server");
+}
+
+/// A read driver over a `UnixStream` that does not close the descriptor on drop (the test closes it
+/// explicitly), for the closed-descriptor case. It reads normally so the greeting check succeeds.
+struct ManuallyDropStreamDriver {
+    stream: std::mem::ManuallyDrop<UnixStream>,
+    eof: bool,
+}
+
+impl IoReadDriver for ManuallyDropStreamDriver {
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
+    fn eof(&mut self) -> bool {
+        self.eof
+    }
+
+    fn fd(&self) -> Option<i32> {
+        Some(self.stream.as_raw_fd())
+    }
+
+    fn read(&mut self, buffer: &mut Buffer, _block: bool) -> crate_error::Result<usize> {
+        let mut scratch = vec![0u8; buffer.remains()];
+        let read = self
+            .stream
+            .read(&mut scratch)
+            .map_err(|error| io_error(error, error_type(name::FILE_READ), "read"))?;
+        if read == 0 {
+            self.eof = true;
+        }
+        let _ = buffer.append(&scratch[..read]);
+        Ok(read)
+    }
+}
+
+/// `ProtocolParallel::new` asserts the timeout fits an `int`, matching the upstream
+/// `ASSERT(timeout <= INT_MAX)`.
+#[test]
+fn timeout_must_fit_an_int() {
+    let inner = test_jobs(Vec::new(), 0);
+
+    assert_eq!(
+        panic_message(|| {
+            let _ = ProtocolParallel::new(
+                i32::MAX as u64 + 1,
+                Box::new(TestJobs {
+                    inner: Rc::clone(&inner),
+                }),
+            );
+        }),
+        "assertion 'timeout <= INT_MAX' failed"
+    );
+
+    // The maximum value is accepted.
+    let _parallel = ProtocolParallel::new(i32::MAX as u64, Box::new(TestJobs { inner }));
 }
