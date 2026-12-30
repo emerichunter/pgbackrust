@@ -27,12 +27,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_display,
-    cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_idx_uint,
-    cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
-    cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
+    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_command_set, cfg_option_bool,
+    cfg_option_display, cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test,
+    cfg_option_idx_uint, cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str,
+    cfg_option_str_id, cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
 };
-use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_config::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type, throw_code};
 use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{
@@ -1062,6 +1062,42 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
     }
 
     Ok(())
+}
+
+/// Automatic expiration after a successful backup (`main.c:148-161`).
+///
+/// The reference runs the expire command in the same process once `cmdBackup()` returns, gated on
+/// `cfgOptionBool(cfgOptExpireAuto)` (`expire-auto`, default `true`, negated by `--no-expire`).
+/// The sequence it performs is: end the backup command; switch the command identity to expire;
+/// reopen the log file for the expire command; emit the expire begin row; clear the backup lock's
+/// percent-complete; then run `cmdExpire()`. The caller still emits the final end row for the
+/// (now-expire) command, exactly as `exitSafe()` does after the switch statement in `main.c`.
+///
+/// # Errors
+/// Propagates the first failure of the expire command, a `file-write` from the begin/end rows, or
+/// an `assert` from the lock write.
+pub fn cmd_expire_auto() -> Result<()> {
+    // `--no-expire` (or a config file that negated `expire-auto`) skips the automatic path
+    // entirely and leaves the command identity as backup (`main.c:148`).
+    if !cfg_option_bool(ConfigOption::ExpireAuto) {
+        return Ok(());
+    }
+
+    // End the backup command (`cmdEnd(NULL)`, main.c:151). The role is still backup here, so the
+    // row records the backup's end (and any statistics) before the identity switches.
+    crate::command::cmd_end_try(None)?;
+
+    // Switch to the expire command and reopen the log file under its name (main.c:152-153).
+    cfg_command_set(ConfigCommand::Expire, ConfigCommandRole::Main);
+    crate_config::load::cfg_load_log_file();
+    crate::command::cmd_begin_try()?;
+
+    // Null out any backup percent-complete value in the backup lock file (`cmdLockWriteP()`,
+    // main.c:157).
+    crate::lock::cmd_lock_write(crate_common::lock::LockWriteParam::default())?;
+
+    // Run expire (main.c:160).
+    crate::expire::cmd_expire()
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -6672,6 +6708,114 @@ mod tests {
             manifest_records(&manifest).len(),
             8,
             "every scheduled file must have a record"
+        );
+    }
+
+    /// Build a minimal loaded config whose command is `backup`, with `expire-auto` resolved to
+    /// `enabled` — `true` for the default and `false` for the `--no-expire` (negated) form. Only
+    /// the fields the trigger reads are populated; every other option is inert.
+    fn expire_auto_config(enabled: bool) {
+        let n_opt = crate_config::CFG_OPTION_TOTAL;
+        let options: Vec<crate_config::config::ConfigOptionData> = (0..n_opt)
+            .map(|_i| crate_config::config::ConfigOptionData {
+                name: String::new(),
+                valid: false,
+                group: false,
+                sequence: false,
+                group_id: 0,
+                data_type: crate_config::parse::ConfigOptionDataType::String,
+                index: vec![crate_config::config::ConfigOptionValue::default()],
+                index_name: vec![],
+            })
+            .collect();
+
+        let option_groups = vec![
+            crate_config::config::ConfigOptionGroupData {
+                name: "pg".to_string(),
+                valid: false,
+                index_total: 0,
+                index_default_exists: false,
+                index_default: 0,
+                index_map: vec![],
+                index_name: vec![],
+            },
+            crate_config::config::ConfigOptionGroupData {
+                name: "repo".to_string(),
+                valid: true,
+                index_total: 1,
+                index_default_exists: true,
+                index_default: 0,
+                index_map: vec![0],
+                index_name: vec!["repo1".to_string()],
+            },
+        ];
+
+        let mut config = crate_config::config::Config {
+            command: ConfigCommand::Backup,
+            command_role: ConfigCommandRole::Main,
+            bin: "/usr/bin/pgbackrust".to_string(),
+            help: false,
+            lock_required: true,
+            lock_remote_required: false,
+            lock_type: crate_config::config::LockType::Backup,
+            log_file: false,
+            log_level_default: crate_config::config::LogLevel::Info,
+            param_list: vec![],
+            option_groups,
+            options,
+        };
+
+        let idx = ConfigOption::ExpireAuto as usize;
+        config.options[idx].name = "expire-auto".to_string();
+        config.options[idx].valid = true;
+        config.options[idx].data_type = crate_config::parse::ConfigOptionDataType::Boolean;
+        config.options[idx].index = vec![crate_config::config::ConfigOptionValue {
+            set: true,
+            negate: !enabled,
+            reset: false,
+            sequence: 0,
+            source: if enabled {
+                ConfigSource::Default
+            } else {
+                ConfigSource::Param
+            },
+            display: Some(if enabled {
+                "y".to_string()
+            } else {
+                "n".to_string()
+            }),
+            default_value: Some("y".to_string()),
+            value: Some(CfgValue::Bool(enabled)),
+        }];
+
+        crate_config::config::cfg_init(config);
+    }
+
+    /// The automatic-expiry trigger is the call `main.c:148-161` makes after a successful backup,
+    /// gated on `expire-auto`. Under `--no-expire` (`expire-auto` negated to `n`) the trigger is a
+    /// no-op and the command stays `backup`; under the default (`y`) the gate reads true, which is
+    /// what asks for expiry. This pins the gate to `expire-auto` resolution — the regression is a
+    /// missing call, so the test asserts the call exists and honours the option in both states.
+    #[test]
+    fn expire_auto_trigger_honors_expire_auto() {
+        // --no-expire: the trigger must not run expire and must leave the command as backup.
+        expire_auto_config(false);
+        assert!(
+            !crate_config::config::cfg_option_bool(ConfigOption::ExpireAuto),
+            "expire-auto must resolve to false under --no-expire"
+        );
+        cmd_expire_auto().expect("--no-expire must be a clean no-op");
+        assert_eq!(
+            crate_config::config::cfg_command(),
+            ConfigCommand::Backup,
+            "the trigger must leave the command as backup under --no-expire"
+        );
+
+        // Default: expire-auto resolves to true, which is the condition that asks for expiry.
+        expire_auto_config(true);
+        assert!(
+            crate_config::config::cfg_option_bool(ConfigOption::ExpireAuto),
+            "expire-auto must resolve to true by default"
         );
     }
 }

@@ -160,6 +160,9 @@ fn dispatch_command(command: ConfigCommand) -> Result<i32> {
         }
         ConfigCommand::Backup => {
             crate_command::backup::cmd_backup()?;
+            // Automatic expiration after the backup completes, gated on `expire-auto`
+            // (`main.c:148-161`).
+            crate_command::backup::cmd_expire_auto()?;
             Ok(0)
         }
         ConfigCommand::Check => {

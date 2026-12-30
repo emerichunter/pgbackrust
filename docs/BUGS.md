@@ -16,7 +16,7 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 | 3 | `archive-push` et `verify` refusent les vrais WAL | Critique | Clos (round A), `scripts/e2e/p5.sh` et `test-croise.sh` |
 | 4 | `restore_command` invalide après une restauration | Critique | Clos (round B), `scripts/e2e/test-croise.sh`, `p4.sh`, `iso.sh` |
 | 5 | Stockages distants et `repo1-host` ignorés en silence | Critique | À corriger |
-| 6 | Pas d'expiration après un backup | Majeur | À corriger |
+| 6 | Pas d'expiration après un backup | Majeur | Clos (round D), `scripts/e2e/p4.sh` |
 | 7 | `check` réussit sans archivage | Majeur | À corriger |
 | 8 | `expire` plante sur un dépôt chiffré en format 5 | Majeur | À corriger |
 | 9 | Backup en ligne d'un dépôt chiffré refusé | Majeur | À corriger |
@@ -126,6 +126,21 @@ Dans ce fichier, **C** désigne pgBackRest et **R** désigne PgBackRust. Les num
 - **Reproduire :** `repo1-retention-full=1`, deux full par R.
 - **Constat :** il reste 2 full, C en garde 1. Le dépôt grossit sans limite.
 - **Cause :** `cmd_expire` n'est appelé que par la commande `expire`. C l'appelle après le backup dans `main.c`, si `expire-auto` est actif.
+- **Clos au round D :** l'appel automatique manquant est maintenant fait. Dans `main.c:148-161`,
+  un backup réussi est suivi — si `cfgOptionBool(cfgOptExpireAuto)` est vrai (option
+  `expire-auto`, défaut `true`, niée par `--no-expire`) — de la même séquence que C : `cmdEnd(NULL)`
+  pour clore le backup, bascule de l'identité de commande vers `expire`
+  (`cfgCommandSet(cfgCmdExpire, cfgCmdRoleMain)`), réouverture du fichier de log
+  (`cfgLoadLogFile()`), `cmdBegin()` pour la ligne « expire command begin », effacement du
+  pourcentage de complétion dans le verrou du backup (`cmdLockWriteP()`), puis `cmdExpire()`. Le
+  port est `crate_command::backup::cmd_expire_auto`, appelé par le binaire après `cmd_backup()` ; le
+  `cmd_end` final est émis par la boucle de vie comme `exitSafe()` le fait dans C. La logique de
+  rétention elle-même (round 80) n'est pas modifiée. `--no-expire` et `--set` gardent exactement le
+  comportement de C. Test cargo : `expire_auto_trigger_honors_expire_auto` (`crate-command`), qui
+  vérifie que le déclencheur est un no-op sous `--no-expire` (la commande reste `backup`) et que la
+  porte lit `true` par défaut. Preuve de bout en bout : `scripts/e2e/p4.sh` (step
+  `R --repo1-retention-full=1 --type=full backup`, puis comptage des labels conservés) — un seul full
+  conservé, pas deux.
 
 ### 7. `check` réussit sans archivage
 
