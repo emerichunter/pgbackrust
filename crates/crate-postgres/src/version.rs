@@ -7,6 +7,8 @@
 //!   minor * 100 for older versions.
 //! - [`PG_VERSION_WAL_RENAME`] and [`PG_VERSION_RECOVERY_GUC`] match upstream version thresholds.
 
+/// PostgreSQL version for 9.6.
+pub const PG_VERSION_96: u32 = 90600;
 /// PostgreSQL version for 10.
 pub const PG_VERSION_10: u32 = 100000;
 /// PostgreSQL version for 11.

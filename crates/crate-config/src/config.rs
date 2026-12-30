@@ -630,8 +630,29 @@ pub fn cfg_option_str(opt: ConfigOption) -> String {
 
 #[must_use]
 pub fn cfg_option_idx_str_null(opt: ConfigOption, idx: usize) -> Option<String> {
-    match cfg_option_idx_internal(opt, idx, ConfigOptionDataType::String, true) {
-        CfgValue::Str(s) => Some(s),
+    // `cfgOptionIdxStrNull` (config.c:838-849) returns the union's `.string` pointer, which is
+    // NULL when the option is unset. The port therefore returns `None` for an unset option rather
+    // than an empty string: several callers treat `Some("")` as "a value was supplied", which
+    // breaks `pg-version-force` (an empty forced version is not the same as no forced version).
+    let g = lock();
+    let o = &g.options[opt_idx(opt)];
+    assert!(o.valid, "option not valid for current command");
+    let v = &o.index[idx];
+
+    if !v.set {
+        return None;
+    }
+
+    if o.data_type != ConfigOptionDataType::String {
+        panic!(
+            "option type {:?} but {:?} was requested",
+            o.data_type,
+            ConfigOptionDataType::String
+        );
+    }
+
+    match &v.value {
+        Some(CfgValue::Str(s)) => Some(s.clone()),
         _ => None,
     }
 }
@@ -894,6 +915,27 @@ mod tests {
             Some(CfgValue::Str("demo".to_string())),
         );
         assert_eq!(cfg_option_str(Stanza), "demo");
+    }
+
+    #[test]
+    fn test_cfg_option_str_null_is_none_when_unset() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut cfg = make_test_config();
+        cfg.options[Stanza as usize].valid = true;
+        cfg.options[Stanza as usize].data_type = ConfigOptionDataType::String;
+        cfg_init(cfg);
+
+        // `cfgOptionStrNull()` returns the union's `.string` pointer, which is NULL for an unset
+        // option. An empty string would falsely read as "a value was supplied", which breaks
+        // `pg-version-force` when it is absent.
+        assert_eq!(cfg_option_str_null(Stanza), None);
+
+        cfg_option_set(
+            Stanza,
+            ConfigSource::Config,
+            Some(CfgValue::Str("demo".to_string())),
+        );
+        assert_eq!(cfg_option_str_null(Stanza), Some("demo".to_string()));
     }
 
     #[test]

@@ -180,6 +180,11 @@ set_archive_command_c() {
 # Restore a backup set with binary $1, start PostgreSQL without rewriting restore_command, compare
 # the data checksum with $3, run pg_amcheck and pg_checksums, then stop the restored server.
 # Extra arguments after the checksum are passed to `restore` (for example tablespace maps).
+#
+# BUG4_WORKAROUND=1 is the one exception to "without rewriting": PgBackRust writes an invalid
+# restore_command (docs/BUGS.md, bug 4), so PostgreSQL cannot start from its restores and nothing
+# else about them could be proved. With the variable set, and only for restores by R, the line is
+# replaced by the reference's archive-get. Remove the variable from the scenarios when bug 4 closes.
 restore_and_verify() {
     local b="$1"
     local set="$2"
@@ -200,6 +205,12 @@ restore_and_verify() {
 
     if [ ! -f "$r/postgresql.auto.conf" ]; then
         : >"$r/postgresql.auto.conf"
+    fi
+    if [ "$b" = R ] && [ "${BUG4_WORKAROUND:-}" = 1 ]; then
+        echo "     bug 4 workaround: restore_command replaced after the restore by R"
+        sed -i '/^restore_command/d' "$r/postgresql.auto.conf"
+        printf "restore_command = '%s --config=%s --stanza=db --pg1-path=%s archive-get %%f \"%%p\"'\n" \
+            "$E/bin/pgbackrest" "$W/c.conf" "$r" >>"$r/postgresql.auto.conf"
     fi
     {
         printf '\nport=%s\n' "$port"
@@ -249,4 +260,57 @@ restore_and_verify() {
         step_fail "$b restore $set pg_checksums check failed"
         [ -f "$W/cs" ] && head -4 "$W/cs" | sed 's/^/    /'
     fi
+}
+
+# Print the files of a backup set as "inode mtime path", without the manifests.
+backup_files() {
+    find "$W/repo/backup/db/$1" -type f ! -name 'backup.manifest*' -printf '%i %T@ %P\n' | sort
+}
+
+# Interrupt a full backup by R after it has stored several files, then run it again. The kill waits
+# for stored files instead of a fixed delay, and the step fails unless the second run resumed the
+# same set and kept files written by the first: without reuse, a resume proves nothing about the key
+# those files were encrypted with. Only files whose checksum reached backup.manifest.copy are reused,
+# so --manifest-save-threshold makes the first run save that copy often.
+# Leaves the label in $RESUMED_LABEL. Arguments go to both runs.
+RESUMED_LABEL=""
+interrupt_and_resume_full() {
+    local set="" kept=0 pid
+    RESUMED_LABEL=""
+    sleep 1
+    run_pg timeout 120 "$E/bin/R" --config="$W/c.conf" --stanza=db "$@" --type=full \
+        --compress-level="${SLOW_LEVEL:-9}" --manifest-save-threshold=1B backup >"$W/k" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 600); do
+        set="$(latest_label)"
+        if [ -n "$set" ] && [ ! -f "$W/repo/backup/db/$set/backup.manifest" ] &&
+            [ -f "$W/repo/backup/db/$set/backup.manifest.copy" ] &&
+            [ "$(backup_files "$set" | wc -l)" -ge 20 ]; then
+            break
+        fi
+        set=""
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    pkill -KILL -f "$E/bin/R --config=$W/c.conf" >/dev/null 2>&1 || true
+    wait "$pid" 2>/dev/null || true
+    if [ -z "$set" ] || [ -f "$W/repo/backup/db/$set/backup.manifest" ]; then
+        step_fail "could not interrupt the full backup by R"
+        head -c 600 "$W/k" | sed 's/^/    /'
+        return 1
+    fi
+    backup_files "$set" >"$W/before"
+    sleep 1
+    X R "$@" --type=full backup || return 1
+    if [ "$(latest_label)" != "$set" ]; then
+        step_fail "R did not resume $set"
+        return 1
+    fi
+    kept="$(backup_files "$set" | comm -12 "$W/before" - | wc -l)"
+    if [ "$kept" -gt 0 ]; then
+        step_ok "R resumed $set and reused $kept file(s)"
+    else
+        step_fail "R resumed $set but reused no file"
+    fi
+    RESUMED_LABEL="$set"
 }

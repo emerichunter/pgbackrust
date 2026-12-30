@@ -491,11 +491,6 @@ fn info_load_missing_then_crypto_resolves_to_crypto() {
 /// A successful load returns Ok.
 #[test]
 fn info_load_success() {
-    let result = info_load("unable to load info file", &mut |try_no| {
-        if try_no >= 1 {
-            return Ok(false);
-        }
-        Ok(true)
-    });
+    let result = info_load("unable to load info file", &mut |try_no| Ok(try_no < 1));
     assert!(result.is_ok());
 }

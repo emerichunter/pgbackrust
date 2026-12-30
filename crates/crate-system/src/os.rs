@@ -29,6 +29,27 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 // adds no dependency and the argument types are simple integers. Every call is wrapped in a safe
 // function, so callers never see `unsafe`.
 
+/// `struct tm` as glibc lays it out, including the `tm_gmtoff`/`tm_zone` extensions.
+///
+/// `localtime_r(3)` writes the broken-down local time into this struct. Only `tm_gmtoff` — the
+/// seconds the local zone is ahead of UTC, DST already applied — is read back; the other fields
+/// exist so the layout matches the C struct the libc writes. `tm_gmtoff` is a `long` (8 bytes on
+/// the 64-bit targets this workspace builds for) and `tm_zone` is a `const char *`.
+#[repr(C)]
+struct CTm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const std::os::raw::c_char,
+}
+
 unsafe extern "C" {
     /// `fork(2)` — returns 0 in the child, the child pid in the parent, -1 on error.
     #[link_name = "fork"]
@@ -51,6 +72,12 @@ unsafe extern "C" {
     /// `syncfs(2)` — flush a filesystem by any descriptor on it (Linux).
     #[link_name = "syncfs"]
     fn c_syncfs(fd: i32) -> i32;
+    /// `tzset(3)` — (re)read `TZ` and `/etc/localtime` into the process zone state.
+    #[link_name = "tzset"]
+    fn c_tzset();
+    /// `localtime_r(3)` — convert a `time_t` to a broken-down local time in the caller's `struct tm`.
+    #[link_name = "localtime_r"]
+    fn c_localtime_r(timep: *const i64, result: *mut CTm) -> *mut CTm;
 }
 
 /// `SIGHUP` (`signal.h`).
@@ -311,6 +338,54 @@ pub fn close_fd(fd: RawFd) {
     let _ = unsafe { c_close(fd) };
 }
 
+// ---------------------------------------------------------------------------
+// Local time zone (`localtime_r(3)`) — the zone source for log and label timestamps
+// ---------------------------------------------------------------------------
+//
+// Upstream derives every log timestamp and backup label from `localtime_r()` (`convert.c:572`),
+// which reads `TZ` and `/etc/localtime` through the libc zone database, daylight-saving changes
+// included. `std` has no equivalent, so this module declares `localtime_r` directly against the C
+// runtime the binary already links (no new dependency, AGENTS.md R8) and exposes the one value the
+// log layer needs: the seconds the local zone is ahead of UTC at a given instant. The log layer
+// installs this as its zone provider via `crate_log::time::set_local_offset_hook`.
+
+/// Seconds the local zone is ahead of UTC at `unix_sec`, DST already applied.
+///
+/// This is `localtime_r(&unix_sec, &tm).tm_gmtoff`, the same value `strftime("%z")` would print.
+/// `localtime_r` consults the libc zone database (re-reading `TZ`/`/etc/localtime` when they
+/// change), so a zone with daylight saving returns a different offset inside and outside summer
+/// time. `0` is returned only when the conversion fails (an out-of-range `time_t`), which is the
+/// UTC default the log layer already had.
+#[must_use]
+pub fn local_offset_seconds(unix_sec: i64) -> i32 {
+    // SAFETY: `tzset` takes no arguments and has no memory preconditions; it (re)reads `TZ` and
+    // `/etc/localtime` into the process zone state, so a zone set after process start is observed.
+    unsafe { c_tzset() };
+
+    // SAFETY: `localtime_r` writes the broken-down time into `tm`, a live local of the correct
+    // `#[repr(C)]` layout for the duration of the call, and reads `unix_sec` (a `time_t`, `i64` on
+    // 64-bit targets). The returned pointer is either `&tm` or null; only `tm.tm_gmtoff` is read
+    // back, and only after a non-null result. No memory is retained past the call.
+    let mut tm: CTm = unsafe { std::mem::zeroed() };
+    let result = unsafe { c_localtime_r(&unix_sec, &mut tm) };
+
+    if result.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff as i32
+    }
+}
+
+/// The zone provider the log layer installs: [`local_offset_seconds`] as a plain function.
+///
+/// `crate_log::time::set_local_offset_hook` takes a `&'static dyn Fn(i64) -> i32`, and a
+/// `&'static fn(i64) -> i32` coerces to it. Exposed as a function (not a closure) so the binary's
+/// `main` can install it with a single static reference.
+#[must_use]
+pub fn local_offset_hook(unix_sec: i64) -> i32 {
+    local_offset_seconds(unix_sec)
+}
+
 /// Milliseconds in one second, for the `timeval`/`timespec` split.
 const MSEC_PER_SEC: u64 = 1000;
 /// Nanoseconds in one millisecond.
@@ -494,5 +569,23 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(20), "ENOTDIR");
 
         std::fs::remove_file(&path).expect("remove temp file");
+    }
+
+    /// `local_offset_seconds` consults the libc zone database: with `TZ=Europe/Paris` the offset is
+    /// `+3600` in winter and `+7200` in summer (daylight saving), not the fixed `0` the log layer
+    /// defaulted to before the zone provider was installed.
+    #[test]
+    fn local_offset_seconds_reads_tz_with_daylight_saving() {
+        use super::local_offset_seconds;
+
+        // SAFETY: this test is single-threaded and the process is not otherwise reading `TZ`, so
+        // setting it here cannot race another reader. `localtime_r` re-reads the zone on the next
+        // call, so the change is observed without a separate `tzset`.
+        unsafe { std::env::set_var("TZ", "Europe/Paris") };
+
+        // 2026-01-15 12:00:00 UTC — winter, CET (+0100).
+        assert_eq!(local_offset_seconds(1_768_478_400), 3_600, "winter offset");
+        // 2026-07-15 12:00:00 UTC — summer, CEST (+0200).
+        assert_eq!(local_offset_seconds(1_784_116_800), 7_200, "summer offset");
     }
 }

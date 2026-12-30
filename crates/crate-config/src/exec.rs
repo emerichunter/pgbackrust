@@ -18,7 +18,7 @@ use crate::config::{
 };
 use crate::parse::{
     cfg_parse_command_role_name, cfg_parse_option_group, cfg_parse_option_group_id,
-    cfg_parse_option_secure, cfg_parse_option_valid,
+    cfg_parse_option_name, cfg_parse_option_secure, cfg_parse_option_valid,
 };
 use crate::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 
@@ -40,7 +40,15 @@ pub fn cfg_exec_param(
 ) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
 
-    for &opt in OPTION_BY_IDX.iter() {
+    // The upstream `ConfigOption` enum is emitted alphabetically by option name
+    // (`build/lib/config/parse.py:199` "Options, sorted"), and `cfgExecParam()` walks that enum in
+    // order, so the produced options are alphabetical (`--config`, `--pg1-path`, `--stanza`).
+    // `OPTION_BY_IDX` here follows the source order of `build/config.yaml` (which is grouped by
+    // section, so `stanza` precedes `pg-path`), so sort a local copy to reproduce the enum walk.
+    let mut option_order: Vec<ConfigOption> = OPTION_BY_IDX.to_vec();
+    option_order.sort_by_key(|opt| cfg_parse_option_name(*opt));
+
+    for &opt in option_order.iter() {
         // Skip if not valid for the specified command, or is secure, or is repo-cipher-type
         if !cfg_parse_option_valid(command_id, command_role_id, opt)
             || cfg_parse_option_secure(opt)
@@ -138,19 +146,86 @@ pub fn cfg_exec_param(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{TEST_LOCK, cfg_option_name};
+    use crate::load::cfg_load;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
-    #[test]
-    fn test_cfg_exec_param_generates_command() {
-        // Stub: without a fully loaded config, the result just has the command name
-        // But we can test the function signature compiles and works
-        let params = cfg_exec_param(
-            ConfigCommand::Backup,
-            ConfigCommandRole::Main,
-            None,
-            false,
-            false,
+    /// A temp directory with a config file, so `cfg_load` has something to read.
+    fn temp_conf(name: &str) -> PathBuf {
+        let unique = format!(
+            "pgbr-exec-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock before epoch")
+                .as_nanos()
         );
-        // Even without config loaded, should produce the command name at minimum
-        assert!(!params.is_empty());
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let conf = root.join("pgbackrest.conf");
+        std::fs::write(
+            &conf,
+            "[global]\nrepo1-path=/var/lib/pgbackrest\nlog-path=/var/log/pgbackrest\n\
+             [demo]\npg1-path=/var/lib/postgresql/16/demo\n",
+        )
+        .expect("write config");
+        conf
+    }
+
+    /// The option list `archive-get` embeds in `restore_command`, exactly as
+    /// `restoreRecoveryOption()` builds it (`config.c.inc:84-106`): the binary is supplied
+    /// separately by the caller, `cfg_exec_param` returns the `--option=value` words plus the
+    /// trailing `archive-get` name. With `local=true` only command-line (param-sourced) options are
+    /// kept, so the config-file options (`repo1-path`, `log-path`, `pg1-port`…) are omitted and only
+    /// `--config`, `--pg1-path` and `--stanza` remain. Values containing a space are double-quoted.
+    #[test]
+    fn archive_get_exec_param_keeps_only_command_line_options() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let conf = temp_conf("archive-get");
+        let args = vec![
+            "/usr/bin/pgbackrust".to_string(),
+            format!("--config={}", conf.display()),
+            "--stanza=demo".to_string(),
+            "--pg1-path=/var/lib/postgresql/16/restored".to_string(),
+            "restore".to_string(),
+        ];
+        cfg_load(&args);
+
+        // The ten options that do not make sense to forward to archive-get are nulled out.
+        let mut option_replace: HashMap<String, String> = HashMap::new();
+        for opt in [
+            ConfigOption::ExecId,
+            ConfigOption::JobRetry,
+            ConfigOption::JobRetryInterval,
+            ConfigOption::LogLevelConsole,
+            ConfigOption::LogLevelFile,
+            ConfigOption::LogLevelStderr,
+            ConfigOption::LogSubprocess,
+            ConfigOption::LogTimestamp,
+            ConfigOption::ProcessMax,
+            ConfigOption::Cmd,
+        ] {
+            option_replace.insert(cfg_option_name(opt), String::new());
+        }
+
+        let params = cfg_exec_param(
+            ConfigCommand::ArchiveGet,
+            ConfigCommandRole::Main,
+            Some(&option_replace),
+            true,
+            true,
+        );
+
+        assert_eq!(
+            params,
+            vec![
+                format!("--config={}", conf.display()),
+                "--pg1-path=/var/lib/postgresql/16/restored".to_string(),
+                "--stanza=demo".to_string(),
+                "archive-get".to_string(),
+            ],
+            "archive-get exec params must be the command-line options followed by archive-get"
+        );
     }
 }

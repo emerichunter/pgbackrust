@@ -13,19 +13,19 @@
 //! bytes. The milliseconds add `.{SSS}` plus one space — 5 bytes — for a 24-byte column. This module
 //! reproduces both halves byte for byte.
 //!
-//! # Local time without libc
+//! # Local time via the installed zone provider
 //!
 //! `std` has no local-time conversion, and calling `localtime_r()` would be an `unsafe` FFI call, which
 //! AGENTS.md R7 confines to a designated crate. So the civil-calendar arithmetic is done in safe Rust
 //! (Howard Hinnant's `civil_from_days`, the same proleptic Gregorian calendar `strftime()` uses) and
 //! the UTC offset comes from [`set_local_offset_hook`].
 //!
-//! **Proposed deviation, pending user approval** (`docs/COMPATIBILITY_CONTRACT.md`): with no hook
-//! installed the offset is UTC. Upstream would use the libc zone database, so in a non-UTC zone the
-//! wall-clock stamp differs by the zone offset — the *format* is identical either way. The offset
-//! belongs to the zone handling that ships with `src/common/time.c`'s own crate, not to `crate-log`;
-//! installing the hook is how that crate will take over. Guessing at a TZif reader here would risk
-//! silently wrong stamps, which is worse than an explicit, documented default.
+//! The zone provider is installed at process start by the binary's `main` (and the server binary's
+//! entry point): `crate_system::os::local_offset_hook`, which calls libc `localtime_r()` and reads
+//! `tm_gmtoff`. That consults `TZ` and `/etc/localtime` exactly as upstream does, daylight-saving
+//! changes included, so the offset is the local zone's, not a fixed value. With no hook installed
+//! the offset is UTC, which is the default a library consumer (or a test) sees before the binary
+//! wires the provider in.
 
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,7 +54,9 @@ static LOCAL_OFFSET_HOOK: OnceLock<&'static LocalOffsetHook> = OnceLock::new();
 
 /// Install the zone provider used for log timestamps.
 ///
-/// Calling it twice keeps the first provider, the way `tzset()` caches the zone for the process.
+/// The binary's `main` installs `crate_system::os::local_offset_hook` (libc `localtime_r`) at
+/// process start, so labels and log timestamps are local time. Calling it twice keeps the first
+/// provider, the way `tzset()` caches the zone for the process.
 pub fn set_local_offset_hook(hook: &'static LocalOffsetHook) {
     let _ = LOCAL_OFFSET_HOOK.set(hook);
 }

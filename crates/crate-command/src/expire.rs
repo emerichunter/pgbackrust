@@ -36,15 +36,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate_config::config::{
     CfgValue, ConfigSource, cfg_option_bool, cfg_option_group_idx_default,
     cfg_option_group_idx_total, cfg_option_group_name, cfg_option_idx_name, cfg_option_idx_seq,
-    cfg_option_idx_set, cfg_option_idx_str, cfg_option_idx_str_id, cfg_option_idx_test,
-    cfg_option_idx_uint, cfg_option_idx_uint64, cfg_option_str, cfg_option_test,
+    cfg_option_idx_set, cfg_option_idx_source, cfg_option_idx_str, cfg_option_idx_str_id,
+    cfg_option_idx_test, cfg_option_idx_uint, cfg_option_idx_uint64, cfg_option_str,
+    cfg_option_test,
 };
 use crate_config::{ConfigOption, ConfigOptionGroup};
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CIPHER_TYPE_NONE, CipherSpec};
 use crate_error::{Error, Result, error_type};
 use crate_format::{
-    CIPHER_BLOCK_FORMAT_HEADER_SIZE_MAX, CIPHER_SPEC_MAP_ID_DEFAULT, cipher_block_format_key_id,
-    cipher_spec_map_find,
+    CIPHER_BLOCK_FORMAT_HEADER_SIZE_MAX, CIPHER_SPEC_MAP_ID_DEFAULT, REPOSITORY_FORMAT_6,
+    cipher_block_format_key_id, cipher_spec_map_find,
 };
 use crate_info::info_archive::{
     InfoArchive, info_archive_cipher_rotate, info_archive_load_file, info_archive_save_file,
@@ -56,7 +57,6 @@ use crate_info::info_backup::{
 use crate_info::info_pg::info_pg_archive_id;
 use crate_info::manifest::manifest_load_file_cipher;
 use crate_log::{log_detail, log_error, log_info, log_warn};
-use crate_system::time::epoch_to_parts;
 use crate_types::String as PgString;
 
 use crate::check::common::{check_stanza_info_format, repo_cipher};
@@ -142,8 +142,13 @@ fn backup_label_matches(label: &str, full: bool, diff: bool, incr: bool) -> bool
 
 /// Format a full backup label at `timestamp`, mirroring `backupLabelFormat(backupTypeFull, NULL, ts)`.
 fn backup_label_full(timestamp: i64) -> std::string::String {
-    let (year, month, day, hour, minute, second) = epoch_to_parts(timestamp);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}F")
+    // `backupLabelFormat()` (`common.c:62`) formats the UTC `time_t` through `localtime_r()`, so the
+    // label is local wall-clock time. The log layer's zone provider supplies the offset, DST included.
+    let dt = crate_log::time::local_date_time(timestamp * 1000);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}F",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
 }
 
 /// Is `byte` in the `[0-F]` class pgBackRest uses for WAL segment names?
@@ -1656,6 +1661,27 @@ HINT: archive keys are not removed while a history file cannot be read.",
     if repo_cipher(repo_idx).0 != CIPHER_TYPE_NONE
         && cfg_option_idx_test(ConfigOption::RepoCipherRotate, repo_idx)
     {
+        // Format < 6 has a single archive key that cannot be rotated, exactly as upstream
+        // `expireArchiveCipherRotate()` (src/command/expire/expire.c:1103-1112). Warn only when
+        // the option is not at its default source; never call the rotate helper, whose own
+        // REPOSITORY_FORMAT_6 assertion must be the last line of defense, not a path we take.
+        if info_archive.format < REPOSITORY_FORMAT_6 {
+            if cfg_option_idx_source(ConfigOption::RepoCipherRotate, repo_idx)
+                != ConfigSource::Default
+            {
+                let _ = log_warn(
+                    "command/expire",
+                    "expireArchiveCipher",
+                    &format!(
+                        "option '{}' requires repository format {} or higher",
+                        cfg_option_idx_name(ConfigOption::RepoCipherRotate, repo_idx),
+                        REPOSITORY_FORMAT_6,
+                    ),
+                );
+            }
+            return Ok(());
+        }
+
         let rotate_period =
             cfg_option_idx_uint64(ConfigOption::RepoCipherRotate, repo_idx) / MSEC_PER_SEC;
         if info_archive.cipher_rotate_time() < time_now - rotate_period as i64 {

@@ -1001,3 +1001,152 @@ fn manifest_build_incr_block_size_gate_with_map() {
     assert!(f.block_incr_map_size == 31, "map size 31 from prior");
     assert!(f.size_repo == 37, "size_repo 37 from prior");
 }
+
+/// Build the manifest of a data directory.
+fn build_from(pg: &std::path::Path) -> Manifest {
+    let storage =
+        crate_storage::posix::storage_posix_new(pg.to_str().unwrap(), 0o640, 0o750, false);
+    crate_info::manifest::manifest_new_build(
+        &storage,
+        160_000,
+        202_307_071,
+        REPOSITORY_FORMAT_5,
+        1_700_000_000,
+        true,
+        true,
+        false,
+        false,
+        None,
+        None,
+        Some(&vec![(16384, s("ts1")), (16385, s("ts2"))]),
+    )
+}
+
+/// An empty scratch directory for one test.
+fn build_root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("pgbr-manifest-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// The names in a manifest list that belong to tablespaces.
+fn tablespace_names(names: Vec<std::string::String>) -> Vec<std::string::String> {
+    names.into_iter().filter(|n| n.contains("tblspc")).collect()
+}
+
+#[test]
+fn manifest_build_tablespaces() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = build_root("tablespace");
+    let pg = root.join("pg");
+    std::fs::create_dir_all(pg.join("pg_tblspc")).unwrap();
+    std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(pg.join("pg_tblspc"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::fs::write(pg.join("PG_VERSION"), "16\n").unwrap();
+    for oid in ["16384", "16385"] {
+        let ts = root.join(format!("ts{oid}"));
+        // PostgreSQL 15 left its own directory in the same location
+        for version in ["PG_16_202307071", "PG_15_202209061"] {
+            std::fs::create_dir_all(ts.join(version).join("5")).unwrap();
+            std::fs::write(ts.join(version).join("5/100"), "x").unwrap();
+        }
+        symlink(&ts, pg.join("pg_tblspc").join(oid)).unwrap();
+    }
+
+    let m = build_from(&pg);
+
+    for (oid, id, name) in [("16384", 16384, "ts1"), ("16385", 16385, "ts2")] {
+        let destination = root.join(format!("ts{oid}"));
+        let destination = destination.to_str().unwrap();
+        let target = m.target_find(&s(&format!("pg_tblspc/{oid}"))).unwrap();
+        assert!(target.type_ == ManifestTargetType::Link);
+        assert_eq!(target.path.log_text(), destination);
+        assert!(target.file.is_none());
+        assert_eq!(target.tablespace_id, id);
+        assert_eq!(target.tablespace_name.as_ref().unwrap().log_text(), name);
+        let link = m
+            .link_find(&s(&format!("pg_data/pg_tblspc/{oid}")))
+            .unwrap();
+        assert_eq!(link.destination.log_text(), destination);
+    }
+    assert_eq!(m.link_total(), 2);
+    assert_eq!(m.target_total(), 3);
+
+    assert_eq!(
+        tablespace_names(m.path_list.iter().map(|p| p.name.log_text()).collect()),
+        [
+            "pg_data/pg_tblspc",
+            "pg_tblspc",
+            "pg_tblspc/16384",
+            "pg_tblspc/16384/PG_16_202307071",
+            "pg_tblspc/16384/PG_16_202307071/5",
+            "pg_tblspc/16385",
+            "pg_tblspc/16385/PG_16_202307071",
+            "pg_tblspc/16385/PG_16_202307071/5",
+        ]
+    );
+    // The dummy paths take their modes from pg_data and pg_data/pg_tblspc respectively
+    assert_eq!(m.path_find(&s("pg_tblspc")).unwrap().mode, 0o700);
+    assert_eq!(m.path_find(&s("pg_tblspc/16385")).unwrap().mode, 0o750);
+
+    assert_eq!(
+        tablespace_names(m.file_list.iter().map(|f| f.name.log_text()).collect()),
+        [
+            "pg_tblspc/16384/PG_16_202307071/5/100",
+            "pg_tblspc/16385/PG_16_202307071/5/100",
+        ]
+    );
+    // Relations in a tablespace get page checksums like those in base
+    assert!(
+        m.file_list
+            .iter()
+            .filter(|f| f.name.log_text().contains("tblspc"))
+            .all(|f| f.checksum_page)
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn manifest_build_links_outside_tablespaces() {
+    use std::os::unix::fs::symlink;
+
+    let root = build_root("link");
+    let pg = root.join("pg");
+    std::fs::create_dir_all(&pg).unwrap();
+    std::fs::create_dir_all(root.join("wal/archive_status")).unwrap();
+    std::fs::create_dir_all(root.join("conf")).unwrap();
+    std::fs::write(root.join("conf/main.conf"), "a=1\n").unwrap();
+    std::fs::write(root.join("conf/other.conf"), "b=1\n").unwrap();
+    std::fs::write(pg.join("PG_VERSION"), "16\n").unwrap();
+    symlink(root.join("wal"), pg.join("pg_wal")).unwrap();
+    symlink("../conf/main.conf", pg.join("postgresql.conf")).unwrap();
+
+    let m = build_from(&pg);
+
+    let wal = m.target_find(&s("pg_data/pg_wal")).unwrap();
+    assert_eq!(wal.path.log_text(), root.join("wal").to_str().unwrap());
+    assert!(wal.file.is_none());
+    let conf = m.target_find(&s("pg_data/postgresql.conf")).unwrap();
+    assert_eq!(conf.path.log_text(), "../conf");
+    assert_eq!(conf.file.as_ref().unwrap().log_text(), "main.conf");
+    assert_eq!(
+        m.link_find(&s("pg_data/postgresql.conf"))
+            .unwrap()
+            .destination
+            .log_text(),
+        "../conf/main.conf"
+    );
+
+    let paths: Vec<_> = m.path_list.iter().map(|p| p.name.log_text()).collect();
+    assert_eq!(
+        paths,
+        ["pg_data", "pg_data/pg_wal", "pg_data/pg_wal/archive_status"]
+    );
+    let files: Vec<_> = m.file_list.iter().map(|f| f.name.log_text()).collect();
+    assert_eq!(files, ["pg_data/PG_VERSION", "pg_data/postgresql.conf"]);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

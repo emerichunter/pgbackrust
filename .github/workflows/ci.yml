@@ -6,7 +6,8 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04, now ubuntu-latest, has no postgresql-16 package
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +29,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git \
             "$RUNNER_TEMP/pgbackrest-src"
+          # The option table test reads the synced commit (.upstream/state.json) from this clone
+          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin \
+            "$(python3 -c 'import json; print(json.load(open(".upstream/state.json"))["last_processed"])')"
+          echo "PGBR_UPSTREAM=$RUNNER_TEMP/pgbackrest-src" >> "$GITHUB_ENV"
           meson setup "$RUNNER_TEMP/pgbackrest-build" "$RUNNER_TEMP/pgbackrest-src" \
             -Dbuildtype=release
           meson compile -C "$RUNNER_TEMP/pgbackrest-build"
@@ -41,6 +46,7 @@ jobs:
           echo "C_BIN=$C_BIN" >> "$GITHUB_ENV"
 
       - name: Build PgBackRust
+        id: build
         run: cargo build --release -p pgbackrust
 
       - name: Check formatting
@@ -52,7 +58,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      # Also after a failed lint or test step, which still fails the job: the scenarios are the proof
+      # that backups can be restored, and must not be hidden by an unrelated failure.
       - name: Run end-to-end harness
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set +e
           sudo env \

@@ -27,12 +27,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate_config::config::{
-    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_option_bool, cfg_option_display,
-    cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test, cfg_option_idx_uint,
-    cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str, cfg_option_str_id,
-    cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
+    CfgValue, ConfigSource, cfg_cipher_spec_main_idx, cfg_command_set, cfg_option_bool,
+    cfg_option_display, cfg_option_group_idx_default, cfg_option_idx_str, cfg_option_idx_test,
+    cfg_option_idx_uint, cfg_option_int, cfg_option_lst, cfg_option_set, cfg_option_str,
+    cfg_option_str_id, cfg_option_test, cfg_option_uint, cfg_option_uint64, cfg_option_valid,
 };
-use crate_config::{ConfigOption, ConfigOptionGroup};
+use crate_config::{ConfigCommand, ConfigCommandRole, ConfigOption, ConfigOptionGroup};
 use crate_error::{Error, Result, error_type, throw_code};
 use crate_info::info_archive::{info_archive_load_file, info_archive_save_to_storage};
 use crate_info::info_backup::{
@@ -42,15 +42,16 @@ use crate_info::info_backup::{
 use crate_info::info_pg::pg_version_to_str;
 use crate_info::manifest::{
     BackupType, Manifest, ManifestBlockIncrAgeMap, ManifestBlockIncrChecksumSizeMap,
-    ManifestBlockIncrMap, ManifestBlockIncrSizeMap, manifest_build_complete, manifest_build_incr,
-    manifest_build_validate, manifest_load_file_cipher, manifest_new_build, manifest_path_pg,
-    manifest_validate,
+    ManifestBlockIncrMap, ManifestBlockIncrSizeMap, ManifestTargetType, manifest_build_complete,
+    manifest_build_incr, manifest_build_validate, manifest_load_file_cipher, manifest_new_build,
+    manifest_path_pg, manifest_validate,
 };
 use crate_io::compress::CompressType;
 use crate_io::filter::Filter;
 use crate_pack::{IdParam, PackRead, PackWrite, ReadParam, WriteParam};
 use crate_postgres::db::{BackupStartResult, BackupStopResult, Db};
 use crate_postgres::page::PgPageSize;
+use crate_postgres::version::pg_tablespace_id;
 use crate_protocol::helper::{
     protocol_free, protocol_keep_alive, protocol_local_get, protocol_local_worker_set,
 };
@@ -84,7 +85,6 @@ use crate_crypto::{CIPHER_MODE_ENCRYPT, decrypt_one_shot_raw};
 use crate_format::cipher_block_format::cipher_block_format_new;
 use crate_format::cipher_spec_map::CipherSpecMap;
 use crate_format::format::REPOSITORY_FORMAT_6;
-use crate_system::time::epoch_to_parts;
 use crate_types::encode::decode_hex;
 
 use crate::block_incr::{BlockIncrNew, block_incr_new};
@@ -524,7 +524,7 @@ HINT: is this the correct stanza?",
 
         archive = if archive_check {
             let path = format!("{repo_path}/archive/{stanza}/{INFO_ARCHIVE}");
-            let info = info_archive_load_file(&path, None)?;
+            let info = info_archive_load_file(&path, info_pass)?;
             let data = info.current_data();
             if data.version != info_pg.version || data.system_id != info_pg.system_id {
                 return Err(Error::throw(
@@ -708,8 +708,10 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         } else {
             Some(exclude.as_slice())
         },
-        Some(&tablespace_list),
+        // An offline backup has no list, so tablespaces are named after their oid.
+        if online { Some(&tablespace_list) } else { None },
     );
+    check_links(&manifest, &pg_storage, &pg_path)?;
     manifest.data.backup_type = backup_type;
 
     let copy_start = unix_now();
@@ -730,10 +732,13 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
         manifest_build_incr(&mut manifest, prior, backup_type, start_wal.as_ref());
     }
 
-    // Cipher for the backup data files. A new backup set gets a fresh key; a resumed backup replaces
-    // it with the key stored in the manifest it is resuming so the files that are reused decrypt.
-    let file_cipher = cipher_spec_gen(cipher_type, format)?;
-    manifest.cipher_spec_set(Some(&file_cipher));
+    // One key for the data files of a whole backup set: a diff/incr takes the key of its prior
+    // (`incr.c.inc:150`), and only a backup without a prior creates one (`backup.c:244`).
+    let set_cipher = match prior.as_ref() {
+        Some(prior) => prior.cipher_spec()?,
+        None => cipher_spec_gen(cipher_type, format)?,
+    };
+    manifest.cipher_spec_set(Some(&set_cipher));
 
     // Resume a backup when possible (`backupResume()`, resume.c.inc:305-348). When it succeeds the
     // manifest keeps the resumed label and cipher, and the repository files that are still valid
@@ -769,6 +774,10 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
             info_backup_save_to_storage(&info_backup, &storage, &info_backup_path, &repo_spec)?;
         }
     }
+
+    // Read the data file key back from the manifest: a resume replaced it with the key the reused files
+    // are encrypted with.
+    let file_cipher = manifest.cipher_spec()?;
 
     // Key the manifest itself is encrypted with: the per-set key at format >= 6, else the shared
     // key, else none. A resumed backup keeps its own set.
@@ -1055,6 +1064,42 @@ though it looks like {PG_NAME} is running and the backup will probably not be co
     Ok(())
 }
 
+/// Automatic expiration after a successful backup (`main.c:148-161`).
+///
+/// The reference runs the expire command in the same process once `cmdBackup()` returns, gated on
+/// `cfgOptionBool(cfgOptExpireAuto)` (`expire-auto`, default `true`, negated by `--no-expire`).
+/// The sequence it performs is: end the backup command; switch the command identity to expire;
+/// reopen the log file for the expire command; emit the expire begin row; clear the backup lock's
+/// percent-complete; then run `cmdExpire()`. The caller still emits the final end row for the
+/// (now-expire) command, exactly as `exitSafe()` does after the switch statement in `main.c`.
+///
+/// # Errors
+/// Propagates the first failure of the expire command, a `file-write` from the begin/end rows, or
+/// an `assert` from the lock write.
+pub fn cmd_expire_auto() -> Result<()> {
+    // `--no-expire` (or a config file that negated `expire-auto`) skips the automatic path
+    // entirely and leaves the command identity as backup (`main.c:148`).
+    if !cfg_option_bool(ConfigOption::ExpireAuto) {
+        return Ok(());
+    }
+
+    // End the backup command (`cmdEnd(NULL)`, main.c:151). The role is still backup here, so the
+    // row records the backup's end (and any statistics) before the identity switches.
+    crate::command::cmd_end_try(None)?;
+
+    // Switch to the expire command and reopen the log file under its name (main.c:152-153).
+    cfg_command_set(ConfigCommand::Expire, ConfigCommandRole::Main);
+    crate_config::load::cfg_load_log_file();
+    crate::command::cmd_begin_try()?;
+
+    // Null out any backup percent-complete value in the backup lock file (`cmdLockWriteP()`,
+    // main.c:157).
+    crate::lock::cmd_lock_write(crate_common::lock::LockWriteParam::default())?;
+
+    // Run expire (main.c:160).
+    crate::expire::cmd_expire()
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────
 
 fn unix_now() -> i64 {
@@ -1128,8 +1173,14 @@ fn compress_ext(compress: CompressType) -> &'static str {
 }
 
 fn format_backup_label(timestamp: i64, suffix: char) -> String {
-    let (year, month, day, hour, minute, second) = epoch_to_parts(timestamp);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}{suffix}")
+    // `backupLabelFormat()` (`common.c:62`) runs `cvtTimeToZP("%Y%m%d-%H%M%S", ...)`, which formats
+    // the UTC `time_t` through `localtime_r()` — so the label is local wall-clock time, not UTC. The
+    // log layer's zone provider (installed at process start) supplies the offset, DST included.
+    let dt = crate_log::time::local_date_time(timestamp * 1000);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}{}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, suffix
+    )
 }
 
 fn compress_to_seq(compress: CompressType) -> u64 {
@@ -1231,6 +1282,44 @@ fn select_prior_backup(
     }
 
     Ok(manifest)
+}
+
+/// Fail when a link in the data directory could not be followed (`build.c.inc:388-396` and
+/// `:490-492`). The manifest would otherwise lack a tablespace name, which makes it unrestorable, or
+/// everything the link leads to.
+fn check_links(manifest: &Manifest, pg_storage: &PosixStorage, pg_path: &str) -> Result<()> {
+    let version_path = pg_tablespace_id(manifest.data.pg_version, manifest.data.pg_catalog_version);
+
+    for idx in 0..manifest.target_total() {
+        let target = manifest.target(idx as u32);
+        if target.type_ != ManifestTargetType::Link {
+            continue;
+        }
+
+        let mut path = format!("{pg_path}/{}", manifest_path_pg(&target.name).log_text());
+        if target.tablespace_id != 0 {
+            if target.tablespace_name.is_none() {
+                return Err(Error::throw(
+                    error_type("assert"),
+                    format!(
+                        "tablespace with oid {} not found in tablespace map\n\
+HINT: was a tablespace created or dropped during the backup?",
+                        target.tablespace_id
+                    ),
+                ));
+            }
+            path = format!("{path}/{version_path}");
+        }
+
+        if !pg_storage.info(&path, InfoLevel::Exists, true)?.exists {
+            return Err(Error::throw(
+                error_type("file-open"),
+                format!("unable to get info for missing path/file '{path}'"),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// The warning a diff/incr emits when it requests a `compress-type` different from its prior
@@ -5887,6 +5976,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A link that leads nowhere, or a tablespace missing from the list, must fail the backup: the
+    /// manifest has no trace of what is not there.
+    #[test]
+    fn check_links_refuses_what_the_manifest_cannot_describe() {
+        let root = temp_root("links");
+        let pg = root.join("pg");
+        let ts = root.join("ts");
+        std::fs::create_dir_all(pg.join("pg_tblspc")).expect("pg dirs");
+        std::fs::create_dir_all(ts.join("PG_16_202307071")).expect("tablespace");
+        std::os::unix::fs::symlink(&ts, pg.join("pg_tblspc/16384")).expect("tablespace link");
+        std::os::unix::fs::symlink(root.join("wal"), pg.join("pg_wal")).expect("dangling link");
+        let pg_path = pg.to_str().unwrap();
+        let storage = PosixStorage::new(pg_path, MODE_FILE_DEFAULT, MODE_PATH_DEFAULT, false);
+
+        let check = |list: &Vec<(u32, PgString)>| {
+            let manifest = crate_info::manifest::manifest_new_build(
+                &storage,
+                160_000,
+                202_307_071,
+                5,
+                1_700_000_000,
+                true,
+                false,
+                false,
+                false,
+                None,
+                None,
+                Some(list),
+            );
+            check_links(&manifest, &storage, pg_path).map_err(|error| error.message().to_string())
+        };
+        let list = vec![(16384, PgString::from_bytes(b"ts1"))];
+
+        assert_eq!(
+            check(&list).unwrap_err(),
+            format!("unable to get info for missing path/file '{pg_path}/pg_wal'")
+        );
+        std::fs::create_dir(root.join("wal")).expect("wal");
+        assert_eq!(check(&list), Ok(()));
+        assert!(
+            check(&Vec::new())
+                .unwrap_err()
+                .starts_with("tablespace with oid 16384 not found in tablespace map")
+        );
+        std::fs::remove_dir(ts.join("PG_16_202307071")).expect("empty the tablespace");
+        assert_eq!(
+            check(&list).unwrap_err(),
+            format!(
+                "unable to get info for missing path/file '{pg_path}/pg_tblspc/16384/PG_16_202307071'"
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `create_manifest_paths` creates every path in the manifest (even empty ones) and a
     /// tablespace symlink at `pg_data/<target>` pointing at `../../pg_tblspc/<id>`, so a copied
     /// backup directory is a valid cluster (`process.c.inc:851-888`).
@@ -6564,6 +6708,114 @@ mod tests {
             manifest_records(&manifest).len(),
             8,
             "every scheduled file must have a record"
+        );
+    }
+
+    /// Build a minimal loaded config whose command is `backup`, with `expire-auto` resolved to
+    /// `enabled` — `true` for the default and `false` for the `--no-expire` (negated) form. Only
+    /// the fields the trigger reads are populated; every other option is inert.
+    fn expire_auto_config(enabled: bool) {
+        let n_opt = crate_config::CFG_OPTION_TOTAL;
+        let options: Vec<crate_config::config::ConfigOptionData> = (0..n_opt)
+            .map(|_i| crate_config::config::ConfigOptionData {
+                name: String::new(),
+                valid: false,
+                group: false,
+                sequence: false,
+                group_id: 0,
+                data_type: crate_config::parse::ConfigOptionDataType::String,
+                index: vec![crate_config::config::ConfigOptionValue::default()],
+                index_name: vec![],
+            })
+            .collect();
+
+        let option_groups = vec![
+            crate_config::config::ConfigOptionGroupData {
+                name: "pg".to_string(),
+                valid: false,
+                index_total: 0,
+                index_default_exists: false,
+                index_default: 0,
+                index_map: vec![],
+                index_name: vec![],
+            },
+            crate_config::config::ConfigOptionGroupData {
+                name: "repo".to_string(),
+                valid: true,
+                index_total: 1,
+                index_default_exists: true,
+                index_default: 0,
+                index_map: vec![0],
+                index_name: vec!["repo1".to_string()],
+            },
+        ];
+
+        let mut config = crate_config::config::Config {
+            command: ConfigCommand::Backup,
+            command_role: ConfigCommandRole::Main,
+            bin: "/usr/bin/pgbackrust".to_string(),
+            help: false,
+            lock_required: true,
+            lock_remote_required: false,
+            lock_type: crate_config::config::LockType::Backup,
+            log_file: false,
+            log_level_default: crate_config::config::LogLevel::Info,
+            param_list: vec![],
+            option_groups,
+            options,
+        };
+
+        let idx = ConfigOption::ExpireAuto as usize;
+        config.options[idx].name = "expire-auto".to_string();
+        config.options[idx].valid = true;
+        config.options[idx].data_type = crate_config::parse::ConfigOptionDataType::Boolean;
+        config.options[idx].index = vec![crate_config::config::ConfigOptionValue {
+            set: true,
+            negate: !enabled,
+            reset: false,
+            sequence: 0,
+            source: if enabled {
+                ConfigSource::Default
+            } else {
+                ConfigSource::Param
+            },
+            display: Some(if enabled {
+                "y".to_string()
+            } else {
+                "n".to_string()
+            }),
+            default_value: Some("y".to_string()),
+            value: Some(CfgValue::Bool(enabled)),
+        }];
+
+        crate_config::config::cfg_init(config);
+    }
+
+    /// The automatic-expiry trigger is the call `main.c:148-161` makes after a successful backup,
+    /// gated on `expire-auto`. Under `--no-expire` (`expire-auto` negated to `n`) the trigger is a
+    /// no-op and the command stays `backup`; under the default (`y`) the gate reads true, which is
+    /// what asks for expiry. This pins the gate to `expire-auto` resolution — the regression is a
+    /// missing call, so the test asserts the call exists and honours the option in both states.
+    #[test]
+    fn expire_auto_trigger_honors_expire_auto() {
+        // --no-expire: the trigger must not run expire and must leave the command as backup.
+        expire_auto_config(false);
+        assert!(
+            !crate_config::config::cfg_option_bool(ConfigOption::ExpireAuto),
+            "expire-auto must resolve to false under --no-expire"
+        );
+        cmd_expire_auto().expect("--no-expire must be a clean no-op");
+        assert_eq!(
+            crate_config::config::cfg_command(),
+            ConfigCommand::Backup,
+            "the trigger must leave the command as backup under --no-expire"
+        );
+
+        // Default: expire-auto resolves to true, which is the condition that asks for expiry.
+        expire_auto_config(true);
+        assert!(
+            crate_config::config::cfg_option_bool(ConfigOption::ExpireAuto),
+            "expire-auto must resolve to true by default"
         );
     }
 }

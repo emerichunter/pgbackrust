@@ -307,6 +307,76 @@ fn oracle_and_pgbackrust_agree_on_the_same_repository() {
     );
 }
 
+/// Build a 1 MiB WAL segment (the smallest legal segment size) with the real
+/// `XLogLongPageHeaderData` layout for PG 10, whose magic `D097` matches the archive version
+/// `build_repository` writes. The system id sits at offset 24 and the segment size at offset 32 —
+/// the offsets the C struct yields once `xlp_sysid`'s 8-byte alignment pads the 20-byte
+/// `XLogPageHeaderData` up to 24.
+fn build_wal_segment(system_id: u64) -> Vec<u8> {
+    let segment_size = 1024 * 1024u32;
+    let mut seg = vec![0u8; segment_size as usize];
+
+    seg[0..2].copy_from_slice(&0xD097u16.to_le_bytes()); // XLOG_PAGE_MAGIC for PG 10
+    seg[2..4].copy_from_slice(&0x0002u16.to_le_bytes()); // XLP_LONG_HEADER
+    seg[4..8].copy_from_slice(&1u32.to_le_bytes()); // timeline id
+    seg[24..32].copy_from_slice(&system_id.to_le_bytes()); // xlp_sysid
+    seg[32..36].copy_from_slice(&segment_size.to_le_bytes()); // xlp_seg_size
+
+    seg
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    hash_one(HASH_TYPE_SHA1, bytes)
+        .expect("sha1")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `verify` reads the WAL header at the correct offsets and matches the version from the WAL magic,
+/// so a repository holding a real segment verifies instead of failing with an invalid-version
+/// error. This is the read side of the archive/WAL defect: stanza-create + archive-push wrote the
+/// segment, verify must accept it.
+#[test]
+fn verify_reads_a_wal_segment_with_a_real_header() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = temp_root("wal");
+    let (repo, label, _data) = build_repository(&root, false);
+
+    let system_id = 6_871_093_892_357_785_529u64;
+    let segment = build_wal_segment(system_id);
+    let checksum = sha1_hex(&segment);
+
+    // archive/<stanza>/<archive-id>/<16-hex timeline>/<24-hex segment>-<40-hex sha1>. The archive
+    // id "10-1" is what `InfoArchive::new(100_000, ...)` derives for PG 10, db id 1.
+    let segment_name = "000000010000000000000001";
+    write_file(
+        &repo
+            .join("archive")
+            .join(STANZA)
+            .join("10-1")
+            .join(&segment_name[..16])
+            .join(format!("{segment_name}-{checksum}")),
+        &segment,
+    );
+
+    load_config(&root, &repo);
+
+    let result = verify_process(true).expect("verify on a repository holding WAL");
+    assert!(
+        result.contains("status: ok"),
+        "verify must accept the repository, got: {result}"
+    );
+    assert!(
+        result.contains("archiveId: 10-1, total WAL checked: 1, total valid WAL: 1"),
+        "verify must read the WAL header and count the segment, got: {result}"
+    );
+    assert!(
+        result.contains(&format!("backup: {label}, status: valid")),
+        "the backup must still verify, got: {result}"
+    );
+}
+
 /// Run the reference binary's `verify` against the hand-built repository.
 fn run_oracle(root: &Path, repo: &Path, encrypted: bool) -> std::process::Output {
     let conf = root.join("oracle.conf");

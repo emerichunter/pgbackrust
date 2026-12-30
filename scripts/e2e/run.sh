@@ -48,6 +48,29 @@ if ! bash "$SCRIPT_DIR/setup.sh"; then
     exit 1
 fi
 
+# The scenarios of closed bugs come first: the first failure ends the run, and the ones below still
+# fail on open bugs.
+run_scenario "tablespace" \
+    bash "$SCRIPT_DIR/tablespace.sh" tablespace
+
+run_scenario "cipher-full-by-c" \
+    env FULL=C bash "$SCRIPT_DIR/cipher.sh" cipher-c \
+    repo1-cipher-type=aes-256-cbc \
+    "repo1-cipher-pass=$CIPHER_PASS" \
+    compress-type=zst
+
+run_scenario "cipher-full-by-r-resume" \
+    env FULL=R RES=1 bash "$SCRIPT_DIR/cipher.sh" cipher-r \
+    repo1-cipher-type=aes-256-cbc \
+    "repo1-cipher-pass=$CIPHER_PASS" \
+    compress-type=zst
+
+run_scenario "cipher-bundle-block" \
+    env FULL=C bash "$SCRIPT_DIR/cipher.sh" cipher-bundle-block \
+    repo1-cipher-type=aes-256-cbc \
+    "repo1-cipher-pass=$CIPHER_PASS" \
+    compress-type=zst repo1-bundle=y repo1-block=y
+
 run_scenario "croise-plain" \
     bash "$SCRIPT_DIR/test-croise.sh" plain 6100 ""
 

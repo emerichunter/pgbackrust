@@ -9,8 +9,11 @@ use std::process::Command;
 
 use crate_command::expire::{cmd_expire, expire_backup_cipher};
 use crate_config::load::cfg_load;
+use crate_crypto::hash::HASH_TYPE_SHA1;
 use crate_crypto::spec::{CIPHER_TYPE_AES_256_CBC, CipherSpec};
-use crate_format::cipher_spec_map::cipher_spec_map_add;
+use crate_format::cipher_spec_map::{
+    CIPHER_SPEC_MAP_ID_DEFAULT, cipher_spec_map_add, cipher_spec_map_new,
+};
 use crate_info::info_archive::{InfoArchive, info_archive_load_file, info_archive_save_file};
 use crate_info::info_backup::{
     BackupType, InfoBackup, InfoBackupData, info_backup_load_file, info_backup_save_file,
@@ -1127,6 +1130,119 @@ fn backup_cipher_removes_expired_keys_and_keeps_retained_and_current() {
         "the expired set's key is removed; the retained sets' keys and the current key are kept"
     );
     assert_eq!(info.cipher_spec_map.id_current(), Some(f2));
+}
+
+/// An encrypted format-5 repository must not rotate the archive key on automatic expiry.
+///
+/// The reference `expireArchiveCipherRotate()` (src/command/expire/expire.c:1103-1112) rotates only
+/// when `infoArchiveFormat >= REPOSITORY_FORMAT_6`; a format-5 repository has a single archive key
+/// that cannot be rotated, so it warns (when the option is not at its default) and does nothing. The
+/// expiry run must succeed without panicking and leave `archive.info` at format 5 with its single
+/// migrated key intact. The format read from the encrypted file is asserted to be 5.
+#[test]
+fn encrypted_format_5_repo_does_not_rotate_archive_key_on_auto_expire() {
+    let _guard = config_lock();
+    let root = temp_root("cipher-rotate-f5");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let repo = root.join("repo");
+    let dir = backup_dir(&repo);
+    std::fs::create_dir_all(&dir).expect("create backup dir");
+    let archive_dir = archive_dir(&repo);
+    std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+
+    // Format 5 derives its info files' keys with SHA-1; the digest is explicit so the writer's
+    // pre-format-6 check passes and the on-disk bytes match what the reference wrote.
+    let spec = CipherSpec::new(
+        CIPHER_TYPE_AES_256_CBC,
+        HASH_TYPE_SHA1,
+        b"cipher-rotate-pass",
+    )
+    .expect("cipher spec");
+    let pass: &[u8] = b"cipher-rotate-pass";
+
+    // One full backup so automatic expiry has something (and archive history) to process.
+    let f1 = "20240101-000000F";
+    let mut info = InfoBackup::new(PG_VERSION, PG_SYSTEM_ID, PG_CATALOG_VERSION, 5, Some(&spec));
+    info.data_add(&backup_data(
+        f1,
+        BackupType::Full,
+        None,
+        1,
+        1_700_000_000,
+        1_700_000_100,
+    ));
+    info_backup_save_file(&mut info, dir.join("backup.info").to_str().unwrap(), &spec)
+        .expect("write encrypted backup.info");
+
+    let backup_path = dir.join(f1);
+    std::fs::create_dir_all(&backup_path).expect("create backup path");
+    std::fs::write(backup_path.join("backup.manifest"), b"").expect("write manifest");
+
+    let mut archive_map = cipher_spec_map_new();
+    cipher_spec_map_add(&mut archive_map, CIPHER_SPEC_MAP_ID_DEFAULT, &spec);
+    let archive = InfoArchive::new(PG_VERSION, PG_SYSTEM_ID, 5, Some(&archive_map));
+    info_archive_save_file(
+        &archive,
+        archive_dir.join("archive.info").to_str().unwrap(),
+        &spec,
+    )
+    .expect("write encrypted archive.info");
+
+    // The file that drives the panic: an encrypted format-5 archive.info. Confirm the loader reads
+    // format 5 from under the `Salted__` header before anything else touches it.
+    let loaded = info_archive_load_file(
+        archive_dir.join("archive.info").to_str().unwrap(),
+        Some(pass),
+    )
+    .expect("load encrypted archive.info");
+    assert_eq!(
+        loaded.format, 5,
+        "the encrypted file is at repository format 5"
+    );
+
+    // Automatic expiry: a retention of one full backup triggers the post-backup expire path. The
+    // cipher passphrase must live in the config file, not the command line (the loader rejects it
+    // there to keep secrets out of the process list).
+    let conf = log.parent().expect("log parent").join("pgbackrest.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[global]\nrepo1-path={}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass=cipher-rotate-pass\n\
+             log-path={}\nlog-level-console=off\nlog-level-stderr=off\n",
+            repo.display(),
+            log.display(),
+        ),
+    )
+    .expect("write config");
+
+    let args = vec![
+        "pgbackrust".to_string(),
+        format!("--config={}", conf.display()),
+        format!("--stanza={STANZA}"),
+        "--allow-root".to_string(),
+        "--repo1-retention-full=1".to_string(),
+        "expire".to_string(),
+    ];
+    cfg_load(&args);
+
+    // Before the fix this panicked with the REPOSITORY_FORMAT_6 assertion in
+    // info_archive_cipher_rotate. It must now complete and skip the rotation.
+    cmd_expire().expect("automatic expiry on an encrypted format-5 repo must not panic");
+
+    // The archive key is not rotated: the file is still format 5 with its single migrated key.
+    let after = info_archive_load_file(
+        archive_dir.join("archive.info").to_str().unwrap(),
+        Some(pass),
+    )
+    .expect("reload encrypted archive.info");
+    assert_eq!(after.format, 5, "archive.info stays at format 5");
+    assert_eq!(
+        after.cipher_spec_map.len(),
+        1,
+        "the single migrated archive key is not rotated"
+    );
 }
 
 // ── Failure consistency ──────────────────────────────────────────────────────────────────────────

@@ -383,12 +383,10 @@ impl String {
     /// Index of the first occurrence of `byte`, or -1. Mirrors `strChr()`.
     #[must_use]
     pub fn chr(&self, byte: u8) -> i32 {
-        for i in 0..self.used {
-            if self.data[i] == byte {
-                return i as i32;
-            }
-        }
-        -1
+        self.data[..self.used]
+            .iter()
+            .position(|&other| other == byte)
+            .map_or(-1, |idx| idx as i32)
     }
 
     /// Replace every occurrence of `find` with `replace`. Mirrors `strReplaceChr()`.

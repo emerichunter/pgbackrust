@@ -44,14 +44,9 @@
 //! These are the only places this port does not emit what `log.c` emits. Each is also recorded in
 //! `docs/COMPATIBILITY_CONTRACT.md`, whose "Approved deviations" section is still empty.
 //!
-//! 1. **The zone source.** Upstream calls libc `localtime_r()`, which reads `TZ` and `/etc/localtime`.
-//!    Rust has no equivalent in `std`, and a tz database reader is a new dependency (R8) needing approval,
-//!    so [`time`] computes local wall-clock time from a UTC offset and defaults that offset to the one
-//!    `std` exposes. With `TZ` unset — or set to a zone whose abbreviation `std` cannot resolve to an
-//!    offset — that is UTC, while upstream resolves `TZ` fully. See [`time::local_offset`].
-//! 2. **No `%z` anywhere.** `log.c:584` uses `%0*d` for the second field of `logLevelDebug`'s `printf`
+//! 1. **No `%z` anywhere.** `log.c:584` uses `%0*d` for the second field of `logLevelDebug`'s `printf`
 //!    format, i.e. the numeric error code; see [`format::Header::format`].
-//! 3. **`log-level-*` name parsing** lives in the config layer upstream, not in `log.c`, so
+//! 2. **`log-level-*` name parsing** lives in the config layer upstream, not in `log.c`, so
 //!    [`level::LogLevel::from_name`]'s error is provisional until `crate-config` is ported.
 //!
 //! ## Not ported here
