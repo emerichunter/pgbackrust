@@ -325,3 +325,5 @@ Encryption row).
   same resolution, so our own and the oracle's (`65a32af7`) format-6 encrypted repositories both
   restore. Verified by the oracle differential in `crates/crate-command/tests/backup_encrypted_oracle.rs`
   (opt-in via `PGBR_ENCRYPTED_ORACLE=1`).
+
+- [SECURITY-assessed] 6aa6d2c45e09 (upstream) "Fix crash with high process-max" — `select(2)`→`poll(2)`, a `POLLNVAL` check and a `timeout <= INT_MAX` assert. No port needed for the crash: `crate-protocol` already waits with `poll(2)` through `crate_system::os::select_read` (round 29) and never had the `FD_SETSIZE` ceiling, so the abort was not reachable here. The two parity items are adopted in the protocol round: `POLLNVAL` → `AssertError "invalid read descriptor for parallel client <n>"`, and `ASSERT(timeout <= INT_MAX)`. Row 92 above still describes the wait as `select(2)`, which has been inaccurate since round 29; this entry supersedes it. (User-approved line, 2026-12-30.)
