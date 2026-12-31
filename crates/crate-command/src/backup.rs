@@ -1714,6 +1714,21 @@ fn write_repo_file(storage: &PosixStorage, path: &str, bytes: &[u8]) -> Result<(
     write.close()
 }
 
+/// Write options for a repository backup data file (`file.c.inc:482-484`).
+///
+/// Upstream writes every data file with `.noAtomic = true, .noSyncPath = true`: a backup data file
+/// is not written through a temp+rename (its checksum is verified on resume, so a partial file left
+/// by an interrupted backup is detected rather than published), and its directory is not synced per
+/// file because [`sync_backup_paths`] fsyncs every path once at the end of the backup. The file
+/// itself is still fsynced on close (`sync_file` stays true); only the two per-file syscalls that
+/// upstream deliberately defers are removed.
+fn repo_data_write_options() -> crate_storage::storage::WriteOptions {
+    let mut opts = write_options_default();
+    opts.atomic = false;
+    opts.sync_path = false;
+    opts
+}
+
 /// Hash a file in bounded chunks.
 fn hash_file(path: &str, buffer_size: usize) -> Result<(Vec<u8>, u64)> {
     use std::io::Read as _;
@@ -3834,7 +3849,7 @@ fn copy_standalone_content(
         None
     };
 
-    let opts = write_options_default();
+    let opts = repo_data_write_options();
     let mut write = context.storage.new_write(&repo_relative, &opts);
     write.set_compression(None);
     write.open()?;
@@ -3887,7 +3902,7 @@ fn copy_bundle(
         "{}/{}/{}",
         context.backup_path, MANIFEST_PATH_BUNDLE, bundle_id
     );
-    let opts = write_options_default();
+    let opts = repo_data_write_options();
     let mut write = context.storage.new_write(&bundle_path, &opts);
     write.set_compression(None);
     write.open()?;
@@ -4320,7 +4335,7 @@ struct BlockIncrCopied {
 /// The super blocks are compressed and encrypted by the filter; the map is encrypted but never
 /// compressed. The stored bytes are hashed for `repo-checksum`, the raw bytes for `checksum`.
 fn copy_file_block_incr(context: BlockIncrCopy<'_>) -> Result<BlockIncrCopied> {
-    let opts = write_options_default();
+    let opts = repo_data_write_options();
     let mut write = context.storage.new_write(context.repo_relative, &opts);
     write.set_compression(None);
     write.open()?;
