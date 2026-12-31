@@ -248,12 +248,16 @@
  "security_patterns": [
   "crypto",
   "cipher",
-  "protocol",
   "permission",
   "tls",
-  "ssh",
-  "lock",
-  "walfile"
+  "ssh"
+ ],
+ "security_message_patterns": [
+  "cve-",
+  "vulnerab",
+  "security fix",
+  "privilege escalation",
+  "authentication bypass"
  ],
  "ignored_paths": [
   "^doc/",
@@ -264,5 +268,5 @@
   "^LICENSE",
   "^CONTRIBUTING"
  ],
- "_note": "Order matters: the classifier takes the first pattern that prefixes the path. Every crate must exist under crates/ unless planned=true, which scripts/upstream-sync.sh enforces."
+ "_note": "Order matters: the classifier takes the first pattern that prefixes the path. Every crate must exist under crates/ unless planned=true, which scripts/upstream-sync.sh enforces. security_patterns matches the file path and security_message_patterns the commit subject: a directory name is not a security signal, because matching 'protocol' against every path stamped every protocol change SECURITY and made the escalation channel noise. Only cryptographic, transport and privilege primitives match by path; anything else needs an explicit marker. The report prints what matched, so a false positive is visible without reading the diff."
 }

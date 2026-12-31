@@ -11,5 +11,10 @@ Cargo.lock
 # OS
 .DS_Store
 
-# Local state (keep .upstream/state.json + reports tracked. they are versioned on purpose)
+# Local state. The sync reports stay tracked: they are the audit trail, one file per run.
+# The state file is NOT tracked, on purpose. scripts/upstream-sync.sh advances it in the working tree on
+# every run, and any git operation on this repository (checkout, reset --hard, stash) rewinds a tracked
+# file. That is exactly what happened on 2026-12-30 and 2026-12-31: the state fell back to its
+# 2026-12-27 value, the monitor re-reported an already-handled commit twice, and nothing said so.
+.upstream/state.json
 .aider*

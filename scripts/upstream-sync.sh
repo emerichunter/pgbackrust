@@ -78,11 +78,27 @@ def matched(f):
             return m
     return None
 security_pat = mod.get("security_patterns", [])
+security_msg_pat = mod.get("security_message_patterns", [])
 ignored_pat = mod.get("ignored_paths", [])
 import re
 ignored_re = [re.compile(p) for p in ignored_pat]
 
-def classify(files):
+def security_hit(subject, f):
+    """What made this a security candidate, or None: a path match first, else a subject match.
+
+    A directory name is not a signal. Testing "protocol" against every path stamped every protocol
+    change SECURITY, which is how an availability fix arrived as a security escalation. The reason is
+    returned and printed, so a false positive is visible without opening the diff.
+    """
+    for p in security_pat:
+        if p in f.lower():
+            return f"path '{p}' in {f}"
+    for p in security_msg_pat:
+        if p in subject.lower():
+            return f"subject '{p}'"
+    return None
+
+def classify(subject, files):
     # Precedence: SECURITY > PORTED > PENDING > INFRA. A commit that touches a ported crate
     # must surface as PORTED even when it also edits a not-started command; otherwise the ported
     # touch is silently filed PENDING and never raises a port plan (this hid d43655685c61,
@@ -93,22 +109,22 @@ def classify(files):
     for f in files:
         if any(r.search(f) for r in ignored_re):
             continue
-        sec = any(p in f.lower() for p in security_pat)
+        sec = security_hit(subject, f)
         hit = matched(f)
         if not hit and not sec:
             continue
         if sec:
-            return ("SECURITY", hit["crate"] if hit else None)
+            return ("SECURITY", hit["crate"] if hit else None, sec)
         if hit["status"] == "ported":
             if ported is None:
                 ported = hit
         elif pending is None:
             pending = hit
     if ported is not None:
-        return ("PORTED", ported["crate"])
+        return ("PORTED", ported["crate"], None)
     if pending is not None:
-        return ("PENDING", pending["crate"])
-    return ("INFRA", None)
+        return ("PENDING", pending["crate"], None)
+    return ("INFRA", None, None)
 
 if not last:
     print("No baseline. Seeding state to tip. Run again tomorrow for a delta report.")
@@ -136,15 +152,36 @@ for line in out.splitlines():
 
 counts = {"PORTED": 0, "PENDING": 0, "SECURITY": 0, "INFRA": 0}
 for r in rows:
-    kind, crate = classify(r["files"])
-    r["kind"], r["crate"] = kind, crate
+    kind, crate, why = classify(r["subject"], r["files"])
+    r["kind"], r["crate"], r["why"] = kind, crate, why
     counts[kind] = counts.get(kind, 0) + 1
+
+# The sync state is deliberately untracked now (see .gitignore): this repository is worked on with git,
+# and a checkout or a reset --hard rewinds tracked files. When that happened on 2026-12-30 and again on
+# 2026-12-31, the state silently fell back a day and the same commit was reported twice without a word.
+# Compare this run's base with the previous report's tip, and say so in the report when they disagree.
+prev_tip = None
+try:
+    rdir = os.path.dirname(report_path)
+    others = sorted(p for p in os.listdir(rdir) if p.endswith(".md") and os.path.join(rdir, p) != report_path)
+    if others:
+        with open(os.path.join(rdir, others[-1])) as g:
+            for line in g:
+                if line.startswith("- upstream tip: "):
+                    prev_tip = line.split()[3].strip()
+                    break
+except Exception:
+    prev_tip = None
 
 os.makedirs(os.path.dirname(report_path), exist_ok=True)
 with open(report_path + ".tmp", "w") as f:
     f.write(f"## {os.path.basename(report_path)[:-3]}\n\n")
     f.write(f"- upstream tip: {tip[:12]} ({subprocess.run(['git','-C',upstream,'log','-1','--format=%ci',tip],capture_output=True,text=True).stdout.strip()})\n")
     f.write(f"- new commits since {last or 'seed'}: {len(rows)}\n")
+    if prev_tip and last and not last.startswith(prev_tip):
+        f.write(f"- WARNING: the base of this run ({last[:12]}) is not the tip of the previous report "
+                f"({prev_tip[:12]}). The state was rewound between the two runs, so a commit may be "
+                f"reported twice. Look for a git operation on this repository (checkout, reset --hard).\n")
     f.write(f"- PORTED: {counts.get('PORTED',0)} | PENDING: {counts.get('PENDING',0)} | SECURITY: {counts.get('SECURITY',0)} | INFRA: {counts.get('INFRA',0)}\n\n")
     if not rows:
         f.write("No commits classified (baseline seed).\n")
@@ -155,6 +192,7 @@ with open(report_path + ".tmp", "w") as f:
         if r["kind"] == "PORTED":
             f.write("  - ACTION: port. parity both directions. benchmark. commit.\n")
         if r["kind"] == "SECURITY":
+            f.write(f"  - matched: {r.get('why') or 'no rule matched'}\n")
             f.write("  - ACTION: assess immediately. escalate to user.\n")
 os.replace(report_path + ".tmp", report_path)
 print(f"report: {report_path}")
