@@ -1,0 +1,13 @@
+# The exact toolchain the workspace is built and checked with.
+#
+# Pinned so every contributor compiles, clippys and tests against the same std and lints, and so
+# a CI run on a fresh checkout cannot drift from what the maintainer merged with. docs/BUGS.md bug
+# 18 records why this is not "stable": a clippy lint that flagged `crate-types` loop indexing
+# stopped firing at 1.100.1, and the workspace lints (`Cargo.toml`, `clippy::all` at deny) mean a
+# newer clippy can, and did, fail a build that an older one let through. The MSRV
+# (`rust-version = "1.85"` in the workspace `Cargo.toml`) is the floor; this file is the exact
+# version the project is checked against today, and it must move forward deliberately, in a review,
+# not incidentally when someone's rustup updates.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

@@ -1,53 +1,27 @@
 name: CI
 
+# Three jobs, three speeds, three audiences. The `fast` job is what a fork's pull request pays on
+# every push. The `cross-restore` and `oracle-differential` jobs build the real reference pgBackRest
+# binary and are what actually proves the compatibility claim. None of them uses a secret: if one
+# ever needs one, that is a separate decision, not a detail of a round.
 on:
   push:
   pull_request:
 
 jobs:
-  build-and-test:
-    # Ubuntu 26.04, now ubuntu-latest, has no postgresql-16 package
+  # -------------------------------------------------------------------------------------- fast
+  # fmt / clippy / tests / the parity surface. Runs on every push and pull request, including
+  # forks, and stays under a few minutes because it never builds the reference binary. The
+  # reference binary is the expensive part; the checks that need it live in the jobs below.
+  fast:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies and PostgreSQL 16
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config python3 \
-            libssl-dev libpq-dev libxml2-dev zlib1g-dev libbz2-dev \
-            liblz4-dev libzstd-dev \
-            postgresql-16 postgresql-client-16
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
         with:
           components: rustfmt, clippy
-
-      - name: Build reference pgBackRest from upstream C source
-        run: |
-          git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git \
-            "$RUNNER_TEMP/pgbackrest-src"
-          # The option table test reads the synced commit (.upstream/state.json) from this clone
-          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin \
-            "$(python3 -c 'import json; print(json.load(open(".upstream/state.json"))["last_processed"])')"
-          echo "PGBR_UPSTREAM=$RUNNER_TEMP/pgbackrest-src" >> "$GITHUB_ENV"
-          meson setup "$RUNNER_TEMP/pgbackrest-build" "$RUNNER_TEMP/pgbackrest-src" \
-            -Dbuildtype=release
-          meson compile -C "$RUNNER_TEMP/pgbackrest-build"
-          C_BIN="$(find "$RUNNER_TEMP/pgbackrest-build" -maxdepth 3 -type f \
-            -name pgbackrest -perm -u+x | head -n 1)"
-          if [ -z "$C_BIN" ]; then
-            echo "reference pgbackrest binary not found after meson build" >&2
-            exit 1
-          fi
-          "$C_BIN" version
-          echo "C_BIN=$C_BIN" >> "$GITHUB_ENV"
-
-      - name: Build PgBackRust
-        id: build
-        run: cargo build --release -p pgbackrust
 
       - name: Check formatting
         run: cargo fmt --check
@@ -58,16 +32,97 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      # Also after a failed lint or test step, which still fails the job: the scenarios are the proof
-      # that backups can be restored, and must not be hidden by an unrelated failure.
-      - name: Run end-to-end harness
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - name: Check the parity surface (option table is complete)
+        run: |
+          # parity-status.sh reads the upstream source through git at the pinned ref. A shallow
+          # clone is enough: the config surface counts options in build/config.yaml.
+          git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git \
+            "$RUNNER_TEMP/pgbackrest-src"
+          commit="$(tr -d '[:space:]' < .upstream/ref)"
+          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin "$commit" 2>/dev/null || true
+          UPSTREAM="$RUNNER_TEMP/pgbackrest-src" UPSTREAM_REF="$commit" \
+            bash scripts/parity-status.sh build/config.yaml
+
+  # ---------------------------------------------------------------------------- cross-restore
+  # The user's explicit ask: build the reference pgBackRest from the pinned commit and exercise the
+  # harness in BOTH directions — our backup restored by the reference, and the reference's backup
+  # restored by us. The reference build is cached keyed on the pinned commit SHA (never a mutable
+  # ref), so warm runs only pay `cargo build`.
+  cross-restore:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve the pinned reference commit
+        id: ref
+        run: |
+          # Prefer the sync's own state when this checkout has run a sync; fall back to the
+          # committed pin (.upstream/ref), which is what a fork or a fresh checkout has.
+          commit=""
+          if [ -f .upstream/state.json ]; then
+            commit="$(python3 -c 'import json; print(json.load(open(".upstream/state.json"))["last_processed"])' 2>/dev/null || true)"
+          fi
+          if [ -z "$commit" ] && [ -f .upstream/ref ]; then
+            commit="$(tr -d '[:space:]' < .upstream/ref)"
+          fi
+          if [ -z "$commit" ]; then
+            echo "no pinned reference commit found" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Pinned reference commit: $commit"
+
+      - name: Cache the built reference binary (keyed on the pinned commit)
+        id: ref-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/pgbackrest-reference
+          key: pgbackrest-reference-${{ steps.ref.outputs.commit }}
+
+      - name: Install build dependencies and PostgreSQL 16
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 python3-yaml \
+            libssl-dev libpq-dev libxml2-dev zlib1g-dev libbz2-dev \
+            liblz4-dev libzstd-dev libyaml-dev cmake \
+            postgresql-16 postgresql-client-16
+
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+
+      - name: Build reference pgBackRest from the pinned commit
+        if: steps.ref-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git "$RUNNER_TEMP/pgbackrest-src"
+          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin "${{ steps.ref.outputs.commit }}"
+          git -C "$RUNNER_TEMP/pgbackrest-src" checkout --detach "${{ steps.ref.outputs.commit }}"
+          # Build out-of-tree: upstream ships a source directory literally named build/, and
+          # meson setup into the source would find no build.ninja (docs/GOLDEN_ORACLE.md).
+          meson setup "$RUNNER_TEMP/pgbackrest-build" "$RUNNER_TEMP/pgbackrest-src" \
+            -Dbuildtype=release
+          meson compile -C "$RUNNER_TEMP/pgbackrest-build"
+          sudo mkdir -p /opt/pgbackrest-reference
+          sudo cp "$RUNNER_TEMP/pgbackrest-build/src/pgbackrest" /opt/pgbackrest-reference/pgbackrest
+          sudo chmod +x /opt/pgbackrest-reference/pgbackrest
+          "/opt/pgbackrest-reference/pgbackrest" version
+
+      - name: Build PgBackRust
+        run: cargo build --release -p pgbackrust
+
+      - name: Run the end-to-end harness (both directions)
+        env:
+          C_BIN: /opt/pgbackrest-reference/pgbackrest
+          R_BIN: ${{ github.workspace }}/target/release/pgbackrust
+          PG_BIN: /usr/lib/postgresql/16/bin
         run: |
           set +e
           sudo env \
             C_BIN="$C_BIN" \
-            R_BIN="$PWD/target/release/pgbackrust" \
-            PG_BIN="/usr/lib/postgresql/16/bin" \
+            R_BIN="$R_BIN" \
+            PG_BIN="$PG_BIN" \
             bash scripts/e2e/run.sh 2>&1 | tee e2e.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
@@ -75,4 +130,117 @@ jobs:
               | tail -n 20 | tr '\n' ';')"
             echo "::error title=End-to-end harness failed::${failed}"
             exit "$rc"
+          fi
+
+  # ------------------------------------------------------------------------ oracle-differential
+  # The slower, fixture-based differentials. The tests that need PGBR_PGDATA, PGBR_ENCRYPTED_ORACLE
+  # and PGBR_VERIFY_ORACLE create their fixture in the job (initdb plus a pgbench load, frozen) —
+  # nothing is committed. They must compare, not skip: a skip is a fail, so this job greps the test
+  # output for "skipping" and fails if any differential quietly dropped out.
+  oracle-differential:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve the pinned reference commit
+        id: ref
+        run: |
+          commit=""
+          if [ -f .upstream/state.json ]; then
+            commit="$(python3 -c 'import json; print(json.load(open(".upstream/state.json"))["last_processed"])' 2>/dev/null || true)"
+          fi
+          if [ -z "$commit" ] && [ -f .upstream/ref ]; then
+            commit="$(tr -d '[:space:]' < .upstream/ref)"
+          fi
+          if [ -z "$commit" ]; then
+            echo "no pinned reference commit found" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the built reference binary (keyed on the pinned commit)
+        id: ref-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/pgbackrest-reference
+          key: pgbackrest-reference-${{ steps.ref.outputs.commit }}
+
+      - name: Install build dependencies and PostgreSQL 16
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 python3-yaml \
+            libssl-dev libpq-dev libxml2-dev zlib1g-dev libbz2-dev \
+            liblz4-dev libzstd-dev libyaml-dev cmake \
+            postgresql-16 postgresql-client-16
+
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+
+      - name: Build reference pgBackRest from the pinned commit
+        if: steps.ref-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/pgbackrest/pgbackrest.git "$RUNNER_TEMP/pgbackrest-src"
+          git -C "$RUNNER_TEMP/pgbackrest-src" fetch --depth 1 origin "${{ steps.ref.outputs.commit }}"
+          git -C "$RUNNER_TEMP/pgbackrest-src" checkout --detach "${{ steps.ref.outputs.commit }}"
+          meson setup "$RUNNER_TEMP/pgbackrest-build" "$RUNNER_TEMP/pgbackrest-src" \
+            -Dbuildtype=release
+          meson compile -C "$RUNNER_TEMP/pgbackrest-build"
+          sudo mkdir -p /opt/pgbackrest-reference
+          sudo cp "$RUNNER_TEMP/pgbackrest-build/src/pgbackrest" /opt/pgbackrest-reference/pgbackrest
+          sudo chmod +x /opt/pgbackrest-reference/pgbackrest
+
+      - name: Make the reference binary visible at every path the oracle tests look for
+        run: |
+          # The oracle tests hardcode /root/.hermes/tools/... paths (the maintainer's oracle home).
+          # In CI we recreate them as symlinks to the reference just built, so the tests compare
+          # instead of skipping.
+          sudo mkdir -p /root/.hermes/tools
+          for name in pgbackrest-oracle pgbackrest-oracle-8a411902 pgbackrest-oracle-65a32af7; do
+            sudo ln -sf /opt/pgbackrest-reference/pgbackrest "/root/.hermes/tools/$name"
+          done
+          ls -l /root/.hermes/tools
+
+      - name: Create the frozen fixture (initdb plus a pgbench load)
+        run: |
+          PGDATA="$RUNNER_TEMP/frozen-pg"
+          PGBIN=/usr/lib/postgresql/16/bin
+          sudo mkdir -p "$PGDATA"
+          sudo chown postgres "$PGDATA"
+          sudo -u postgres "$PGBIN/initdb" -k -D "$PGDATA" >/dev/null
+          sudo -u postgres "$PGBIN/pg_ctl" -D "$PGDATA" -o "-p 5432 -k $RUNNER_TEMP" \
+            -l "$RUNNER_TEMP/pg.log" -w start >/dev/null
+          sudo -u postgres "$PGBIN/createdb" -h "$RUNNER_TEMP" -p 5432 b
+          sudo -u postgres "$PGBIN/pgbench" -h "$RUNNER_TEMP" -p 5432 -qi -s 4 b >/dev/null 2>&1
+          sudo -u postgres "$PGBIN/pg_ctl" -D "$PGDATA" -m fast -w stop >/dev/null
+          # Frozen from here: the differentials read it but never write it. The values land in the
+          # process environment of every later step via GITHUB_ENV.
+          echo "PGBR_PGDATA=$PGDATA" >> "$GITHUB_ENV"
+          echo "PGBR_PGPORT=5432" >> "$GITHUB_ENV"
+          echo "PGBR_VERIFY_ORACLE=1" >> "$GITHUB_ENV"
+          echo "PGBR_ENCRYPTED_ORACLE=1" >> "$GITHUB_ENV"
+          sudo chown -R postgres "$PGDATA"
+
+      - name: Run the oracle differentials (a skip fails the job)
+        run: |
+          set -uo pipefail
+          : "${PGBR_PGDATA:?PGBR_PGDATA was not set by the fixture step}"
+          sudo env \
+            PGBR_PGDATA="$PGBR_PGDATA" \
+            PGBR_PGPORT="$PGBR_PGPORT" \
+            PGBR_VERIFY_ORACLE=1 \
+            PGBR_ENCRYPTED_ORACLE=1 \
+            cargo test --workspace -- --test-threads=1 2>&1 | tee oracle.log
+          rc=${PIPESTATUS[0]}
+          # Round 82's integrity rule: a differential that quietly skips is not a differential.
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Oracle differentials failed::cargo test exited $rc"
+            exit "$rc"
+          fi
+          if grep -qE 'skipping' oracle.log; then
+            echo "::error title=Oracle differential skipped::at least one differential skipped instead of comparing"
+            grep -nE 'skipping' oracle.log
+            exit 1
           fi
