@@ -337,6 +337,33 @@ per-table row counts, 3× repeat, cross-binary restore) is exercised end-to-end 
 `scripts/e2e/run.sh`, which starts PostgreSQL from a restore by each binary and runs `pg_amcheck`
 and `pg_checksums`; it is the harness's compatibility gate, not repeated here.
 
+### 2026-12-31 — axis 9.5 re-measured after the decompress-drain fix (`9c568d8`)
+
+The defect found above is closed. Same machine, same 2.4 GB dataset, same repository the reference
+wrote (`/tmp/restore-bench/repo`, full backup `20261231-201424F`), same method — `restore
+--type=none` into a fresh empty directory, three runs each, medians:
+
+| run | R wall | R RSS | C wall | C RSS |
+|-----|--------|-------|--------|-------|
+| 1 | 9.59 s | 12,544 KB | 11.51 s | 19,712 KB |
+| 2 | 9.47 s | 12,448 KB | 9.85 s | 19,456 KB |
+| 3 | 9.52 s | 12,540 KB | 9.68 s | 19,584 KB |
+| **median** | **9.52 s** | **12,540 KB** | **9.85 s** | **19,584 KB** |
+
+**Peak RSS: 326.7 MB → 12.5 MB, now 0.64× the reference** (12,540 KB vs 19,584 KB). The fix drains
+each codec's output buffer per chunk, so restore memory is bounded by one input chunk instead of the
+largest relation. Wall clock is parity (9.52 s vs 9.85 s — ours slightly ahead this session); the
+reference's own restore wall varied 12.42 s (previous entry) to 9.85 s (this session) for the same
+command and repository, which is page-cache contention on the two-vCPU box, not a change.
+
+Scope note, stated so it is not claimed as a win beyond what it is: this re-measurement used the
+default codec (`compress-type=gz`), the one the original defect was observed with. gz, bz2 and zst
+now stream. **lz4 does not** — its codec binding still buffers the compressed frame and decodes it at
+flush (see the `crate-io` `compress` module note), so an lz4 repository's restore still peaks with
+that relation's *compressed* size. The lz4 byte output is unchanged and re-proven by
+`backup_codec_oracle` (all four codecs, both directions, including bundled lz4), but its memory
+behaviour is a remaining gap, not part of this fix.
+
 ### The gap list (what this measurement found, cause against the C)
 
 Every axis where the port is slower, with the cause identified and classified as **ours** (fixable in
