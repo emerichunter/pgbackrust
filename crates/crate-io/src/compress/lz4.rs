@@ -10,9 +10,10 @@
 //! values our previous encoder emitted: the size is selected from the first write exactly as
 //! before, so swapping the codec does not change the block layout.
 //!
-//! Decompression still buffers the frame and decodes it on flush. liblz4 reads every valid frame,
-//! including LZ4HC frames written by pgBackRest and frames written by the previous `lz4_flex`
-//! encoder.
+//! Decompression retains the compressed frame and decodes it at flush via `decompress_to_vec`.
+//! liblz4 reads every valid frame, including LZ4HC frames written by pgBackRest and frames written
+//! by the previous `lz4_flex` encoder; this codec is the one stream gap noted in the `compress`
+//! module docs.
 
 use std::io::Write as _;
 
@@ -135,7 +136,13 @@ impl Filter for Lz4Compress {
     }
 }
 
-/// LZ4 decompressing filter. Buffers the compressed stream, then decodes on flush.
+/// LZ4 decompressing filter. Retains the compressed frame and decodes it at flush with
+/// `lzzzz::lz4f::decompress_to_vec`.
+///
+/// This is the one codec that is not streamed: `lzzzz`'s streaming decoders share an 8 KiB
+/// internal output buffer, which cannot decode the independent blocks this port writes
+/// (see the `compress` module note). `decompress_to_vec` grows its destination to whatever the
+/// largest block needs, so it is used here and the frame is buffered instead.
 #[derive(Debug)]
 pub struct Lz4Decompress {
     input: Vec<u8>,
@@ -155,6 +162,13 @@ impl Lz4Decompress {
             finished: false,
         }
     }
+
+    /// Compressed bytes retained until the flush. This makes the lz4 streaming gap visible: the
+    /// value grows with the relation's compressed size until the frame is decoded at flush.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.input.len()
+    }
 }
 
 impl Filter for Lz4Decompress {
@@ -173,7 +187,7 @@ impl Filter for Lz4Decompress {
                 let mut decoded = Vec::new();
                 lzzzz::lz4f::decompress_to_vec(self.input.as_slice(), &mut decoded)
                     .expect("lz4 frame decode of buffered input");
-                self.pump.sync(&decoded);
+                self.pump.take(&mut decoded);
                 self.finished = true;
             }
             None => {}

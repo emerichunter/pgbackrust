@@ -115,6 +115,16 @@ impl ZstDecompress {
             finished: false,
         }
     }
+
+    /// Bytes still held inside the codec's own output buffer (see
+    /// [`super::gz::GzDecompress::buffered_len`] for the contract this exposes).
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.decoder
+            .as_ref()
+            .map(|decoder| decoder.get_ref().len())
+            .unwrap_or(0)
+    }
 }
 
 impl Filter for ZstDecompress {
@@ -134,14 +144,14 @@ impl Filter for ZstDecompress {
                     .write_all(input.bytes())
                     .expect("in-memory decompression cannot fail");
                 let produced = decoder.get_mut();
-                self.pump.sync(produced);
+                self.pump.take(produced);
             }
             None if !self.finished => {
                 let mut decoder = self.decoder.take().expect("decoder open");
                 // zstd's write decoder may hold a final block until flushed.
                 let _ = decoder.flush();
-                let produced = decoder.get_mut().clone();
-                self.pump.sync(&produced);
+                let produced = decoder.get_mut();
+                self.pump.take(produced);
                 self.finished = true;
             }
             None => {}

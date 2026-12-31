@@ -107,6 +107,16 @@ impl Bz2Decompress {
             finished: false,
         }
     }
+
+    /// Bytes still held inside the codec's own output buffer (see
+    /// [`super::gz::GzDecompress::buffered_len`] for the contract this exposes).
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.decoder
+            .as_ref()
+            .map(|decoder| decoder.get_ref().len())
+            .unwrap_or(0)
+    }
 }
 
 impl std::fmt::Debug for Bz2Decompress {
@@ -134,12 +144,12 @@ impl Filter for Bz2Decompress {
                     .write_all(input.bytes())
                     .expect("in-memory decompression cannot fail");
                 let produced = decoder.get_mut();
-                self.pump.sync(produced);
+                self.pump.take(produced);
             }
             None if !self.finished => {
                 let mut decoder = self.decoder.take().expect("decoder open");
-                let produced = decoder.finish().expect("bzip2 decoder finish");
-                self.pump.sync(&produced);
+                let mut produced = decoder.finish().expect("bzip2 decoder finish");
+                self.pump.take(&mut produced);
                 self.finished = true;
             }
             None => {}

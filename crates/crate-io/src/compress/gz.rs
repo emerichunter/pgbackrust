@@ -75,7 +75,7 @@ impl Decoder {
         }
     }
 
-    fn produced(&mut self) -> &[u8] {
+    fn produced(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Gzip(dec) => dec.get_mut(),
             Self::Zlib(dec) => dec.get_mut(),
@@ -204,6 +204,20 @@ impl GzDecompress {
             finished: false,
         }
     }
+
+    /// Bytes still held inside the codec's own output buffer.
+    ///
+    /// The streaming contract is that this stays at zero once a process call has drained the
+    /// codec: the decoder's `Vec` is emptied into the pump on every call. It exists so a test can
+    /// prove decompression does not accumulate the whole stream.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        match &self.decoder {
+            Some(Decoder::Gzip(dec)) => dec.get_ref().len(),
+            Some(Decoder::Zlib(dec)) => dec.get_ref().len(),
+            None => 0,
+        }
+    }
 }
 
 impl Filter for GzDecompress {
@@ -223,12 +237,12 @@ impl Filter for GzDecompress {
                     .write(input.bytes())
                     .expect("in-memory decompression cannot fail");
                 let produced = decoder.produced();
-                self.pump.sync(produced);
+                self.pump.take(produced);
             }
             None if !self.finished => {
                 let decoder = self.decoder.take().expect("decoder open");
-                let produced = decoder.finish();
-                self.pump.sync(&produced);
+                let mut produced = decoder.finish();
+                self.pump.take(&mut produced);
                 self.finished = true;
             }
             None => {}

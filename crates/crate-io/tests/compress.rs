@@ -58,6 +58,24 @@ fn payload(len: usize) -> Vec<u8> {
     data
 }
 
+/// A high-entropy payload (xorshift64*). Incompressible input makes the streaming bound below
+/// honest: each codec stores roughly one byte of input per byte, so a 64 KiB feed chunk becomes
+/// one decode chunk, and the whole decoded stream is many chunks rather than one.
+fn random_payload(len: usize) -> Vec<u8> {
+    let mut data = vec![0u8; len];
+    let mut state: u64 = 0x853c_49e6_748f_ea9b;
+    for chunk in data.chunks_mut(8) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        for (i, byte) in chunk.iter_mut().enumerate() {
+            *byte = (word >> (i * 8)) as u8;
+        }
+    }
+    data
+}
+
 fn have(cmd: &str) -> bool {
     Command::new(cmd)
         .arg("--version")
@@ -327,6 +345,74 @@ fn round_trip_empty_and_large_inputs() {
             "{compress_type:?} 1 MiB"
         );
     }
+}
+
+/// Regression guard for the axis-9.5 restore finding of 2026-12-31: each decompression filter
+/// previously accumulated the *whole* decompressed stream inside the codec's own output `Vec`
+/// (fed by `OutputPump::sync`) instead of draining it on every process call. A streaming filter
+/// must leave the codec's own buffer empty after each call; `buffered_len` reports that buffer.
+///
+/// **What this measures:** the codec-side retained bytes at each step, not wall clock and not
+/// process RSS. It does not measure the caller's buffers or the pump, both of which are bounded by
+/// the caller's chunk/emit sizes. It is an honest "output is produced in drained chunks" check,
+/// not a memory high-water mark.
+///
+/// **Why lz4 is absent:** its codec binding cannot stream (see the `compress` module note), so a
+/// streaming bound would fail by design; lz4 round-tripping is covered by the tests above.
+#[test]
+fn decompression_streams_instead_of_accumulating() {
+    let data = random_payload(1024 * 1024);
+    const CHUNK: usize = 64 * 1024;
+    const BOUND: usize = 256 * 1024;
+
+    macro_rules! check_streaming {
+        ($label:expr, $compressor:expr, $decoder:expr) => {{
+            let mut compressor = $compressor;
+            let compressed = run(&mut *compressor, &data);
+            let mut decoder = $decoder;
+            let mut out = Buffer::new(data.len().saturating_add(64));
+
+            for (index, chunk) in compressed.chunks(CHUNK).enumerate() {
+                decoder.process_in_out(Some(&Buffer::from_bytes(chunk)), &mut out);
+                assert!(
+                    decoder.buffered_len() < BOUND,
+                    "{} still held {} bytes inside the codec after input chunk {} of {}; \
+                     decompression must drain each chunk, not accumulate the stream",
+                    $label,
+                    decoder.buffered_len(),
+                    index,
+                    compressed.len() / CHUNK + 1,
+                );
+            }
+
+            let mut result = out.bytes().to_vec();
+            while !decoder.done() {
+                let mut more = Buffer::new(64 * 1024);
+                decoder.process_in_out(None, &mut more);
+                result.extend_from_slice(more.bytes());
+                if more.used() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(result, data, "{} must round-trip while streaming", $label);
+        }};
+    }
+
+    check_streaming!(
+        "gz",
+        CompressType::Gz.compress_filter(6, false).unwrap(),
+        gz::GzDecompress::new(false)
+    );
+    check_streaming!(
+        "bz2",
+        CompressType::Bz2.compress_filter(9, false).unwrap(),
+        bz2::Bz2Decompress::new(false)
+    );
+    check_streaming!(
+        "zst",
+        CompressType::Zst.compress_filter(3, false).unwrap(),
+        zst::ZstDecompress::new(false)
+    );
 }
 
 #[test]

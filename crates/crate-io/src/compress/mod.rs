@@ -18,12 +18,20 @@
 //! [`decompress_param_list`] — plus the ability of each side to decompress the other's stream.
 //! That interop is tested against the real `gzip`, `bzip2` and `zstd` CLIs.
 //!
-//! ## Known gap
+//! ## Streaming
 //!
-//! - **lz4 decompression buffers.** `lzzzz`'s streaming decoder does not expose the
-//!   frame-complete check upstream uses to reject truncated input, so a compressed lz4 stream is
-//!   accumulated and decoded when the filter is flushed. The other three formats stream in both
-//!   directions.
+//! Every decompression filter drains its codec output buffer on each process call
+//! ([`OutputPump::take`]), mirroring the compression filters, so a restore holds only one input
+//! chunk's worth of decoded output rather than the whole relation. This fix is complete for gz,
+//! bz2 and zst.
+//!
+//! lz4 is the remaining gap: `lzzzz`'s streaming decoders (`WriteDecompressor`, `ReadDecompressor`,
+//! `BufReadDecompressor`) share an 8 KiB internal output buffer and cannot decode the independent
+//! blocks this port writes (the reference binary writes linked blocks, but it must also be able to
+//! read ours, and we must read both). `DecompressionContext`, which would let us grow the output
+//! buffer exactly as `decompress_to_vec` does, is private to `lzzzz`. The lz4 filter therefore
+//! still retains the compressed frame and decodes it at flush, in both directions bounded only by
+//! the relation's compressed size.
 
 pub mod bz2;
 pub mod gz;
@@ -203,38 +211,29 @@ pub fn decompress_param_list(raw: bool) -> Result<Vec<u8>> {
 
 /// Collects bytes a codec has produced and moves them into the caller's buffer a slice at a time.
 ///
-/// The crate encoders write into an internal `Vec<u8>`; this keeps our own copy of what has been
-/// produced so far plus a read position, which is what makes `input_same` honest: when the
-/// caller's buffer fills we report that output is pending and continue from `pos` next call.
+/// The crate codecs write into an internal `Vec<u8>`; this keeps our own copy of what has been
+/// produced so far plus a read position, which is what makes streaming honest: when the caller's
+/// buffer fills we hold the undelivered remainder and continue from `pos` next call.
+///
+/// The codec's own output buffer must be drained on every process call ([`OutputPump::take`]), or
+/// the codec keeps the whole stream in memory until the file completes. Compression filters were
+/// fixed to drain theirs; the decompression filters followed, so a restore holds at most one
+/// input chunk's worth of decoded output instead of the entire relation.
 #[derive(Debug, Default)]
 pub(crate) struct OutputPump {
     out: Vec<u8>,
     pos: usize,
-    /// Total bytes read out of the codec so far. Independent of `compact`, because the codec
-    /// keeps its whole stream and `compact` only trims our delivered prefix.
-    seen: usize,
 }
 
 impl OutputPump {
-    /// Append bytes the codec produced since the last sync. Also used for the final flush, where
-    /// the codec returns its complete stream: only the part past `seen` is new.
-    pub fn sync(&mut self, produced: &[u8]) {
-        if produced.len() > self.seen {
-            self.out.extend_from_slice(&produced[self.seen..]);
-            self.seen = produced.len();
-        }
-    }
-
     /// Move all newly produced output into the pump and clear the codec's output buffer.
     ///
-    /// Encoders write into an owned `Vec` that would otherwise retain the entire compressed
-    /// stream. Taking it on every process call keeps only the bytes not yet delivered, so a
-    /// streaming caller does not hold the whole compressed file in memory. Callers using this
-    /// must not also rely on `seen`, hence it is reset.
+    /// Codecs write into an owned `Vec` that would otherwise retain the entire stream. Taking it
+    /// on every process call keeps only the bytes not yet delivered, so a streaming caller does
+    /// not hold the whole file in memory.
     pub fn take(&mut self, produced: &mut Vec<u8>) {
         self.out.append(produced);
         produced.clear();
-        self.seen = 0;
     }
 
     /// Move as much pending output as fits into `output`.
@@ -252,8 +251,7 @@ impl OutputPump {
         self.out.len() - self.pos
     }
 
-    /// Drop already-emitted bytes so a long stream does not grow without bound. `seen` is
-    /// deliberately untouched: it indexes the codec's own stream, not this buffer.
+    /// Drop already-emitted bytes so a long stream does not grow without bound.
     pub fn compact(&mut self) {
         if self.pos > 0 {
             self.out.drain(..self.pos);
