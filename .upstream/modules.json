@@ -38,17 +38,17 @@
   {
    "pattern": "src/command/archive/",
    "crate": "crate-command",
-   "status": "pending"
+   "status": "ported"
   },
   {
    "pattern": "src/command/expire/",
    "crate": "crate-command",
-   "status": "pending"
+   "status": "ported"
   },
   {
    "pattern": "src/command/verify/",
    "crate": "crate-command",
-   "status": "pending"
+   "status": "ported"
   },
   {
    "pattern": "src/command/check/",
@@ -224,8 +224,7 @@
   {
    "pattern": "src/protocol/",
    "crate": "crate-protocol",
-   "status": "pending",
-   "planned": true
+   "status": "ported"
   },
   {
    "pattern": "build/config.yaml",

@@ -71,8 +71,12 @@ seed_state; prev_report "$TIP"
 out="$(run)" || fail "the sync script exited non-zero"
 rep="$(report)"
 
-grep -q "\[PENDING\] .*Fix an availability bug in the parallel executor" <<<"$rep" \
-  || { echo "$rep"; fail "a protocol-only commit was not classified PENDING (it should no longer be SECURITY)"; }
+# The mapping decides whether a ported area reports PORTED or PENDING; what this test pins is that a
+# directory name is not a security signal, and that the commit still lands on the right crate.
+grep -qE "^- \[(PORTED|PENDING)\] .*Fix an availability bug in the parallel executor" <<<"$rep" \
+  || { echo "$rep"; fail "a protocol-only commit was classified neither PORTED nor PENDING"; }
+grep -q "crate: crate-protocol" <<<"$rep" \
+  || { echo "$rep"; fail "the protocol commit did not land on crate-protocol"; }
 grep -q "matched: path 'crypto' in src/crypto/a.c" <<<"$rep" \
   || { echo "$rep"; fail "a crypto path did not produce a SECURITY match, or the reason is not printed"; }
 grep -q "matched: subject 'cve-'" <<<"$rep" \
