@@ -25,7 +25,6 @@
 )]
 
 use crate_crypto::cipher_block::{CipherBlockHeader, decrypt_one_shot, encrypt_one_shot};
-use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
 use crate_crypto::xxhash::XX_HASH_SIZE_MAX;
 use crate_error::{Error, Result, error_type};
@@ -2625,17 +2624,12 @@ fn manifest_build_info(
                     }
                 }
 
-                // Compute the source SHA-1 checksum. This is the same hash the copy phase records
-                // as `checksum` (SHA-1 of the unmodified file content), so it is deterministic and
-                // matches an oracle-written manifest regardless of the compress implementation.
-                // Stream it: a relation file can be far larger than the buffer and the walk only
-                // needs the digest, not the bytes.
-                if entry_size != 0 {
-                    let content_path = format!("{}/{}", pg_path, entry_name);
-                    if let Ok(digest) = hash_file_sha1(&content_path) {
-                        file.checksum_sha1 = Some(digest);
-                    }
-                }
+                // The source checksum is deliberately NOT computed here. The upstream manifest
+                // walk records only size/timestamp/mode; the `checksum` (SHA-1 of the unmodified
+                // content) is produced by the copy phase and recorded on each file from the worker's
+                // per-file result. Computing it here would read every relation a second time (once
+                // in the walk, once in the copy) — upstream reads each source byte once — so the
+                // field stays `None` until the copy fills it in.
 
                 manifest.file_add(&file);
             }
@@ -3079,44 +3073,6 @@ fn is_db_path_for_relation(manifest_name: &[u8], tablespace_id: &[u8]) -> bool {
         parts.last(),
         Some(p) if !p.is_empty() && p[0].is_ascii_digit()
     )
-}
-
-/// Chunk size used when hashing a source file during the manifest walk.
-const MANIFEST_HASH_BUFFER_SIZE: usize = 1024 * 1024;
-
-/// SHA-1 a file without holding it in memory.
-///
-/// The manifest walk uses this only to record the source checksum. Reading the whole file worked
-/// for small relations but a single multi-megabyte file set the process high-water mark for the
-/// rest of the backup, so the read is chunked and the digest is streaming.
-fn hash_file_sha1(path: &str) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let mut file = std::fs::File::open(path).map_err(|error| {
-        Error::throw_sys(
-            error_type("file-open"),
-            error.raw_os_error().unwrap_or(0),
-            format!("unable to open file '{path}' for read"),
-        )
-    })?;
-    let mut hash = CryptoHash::new(HASH_TYPE_SHA1)?;
-    let mut chunk = vec![0u8; MANIFEST_HASH_BUFFER_SIZE];
-
-    loop {
-        let read = file.read(&mut chunk).map_err(|error| {
-            Error::throw_sys(
-                error_type("file-read"),
-                error.raw_os_error().unwrap_or(0),
-                format!("unable to read file '{path}'"),
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&chunk[..read]);
-    }
-
-    Ok(hash.final_hash())
 }
 
 /// SHA-1 hash of zero-length data.

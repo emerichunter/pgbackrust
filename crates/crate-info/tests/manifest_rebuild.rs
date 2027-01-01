@@ -22,8 +22,10 @@ use crate_storage::posix::storage_posix_new;
 const FIXTURE: &str = "tests/fixtures/pg16.manifest";
 
 /// Completion-time fields normalised before the rebuild comparison. Everything else — file
-/// ordering, section ordering, key ordering, modes, sizes, timestamps and checksums — must be
-/// byte-identical. Do not widen this list without a round decision.
+/// ordering, section ordering, key ordering, modes, sizes and timestamps — must be byte-identical.
+/// The per-file `checksum`/`rck`/`repo-size` members are copy-phase outputs and are stripped in
+/// [`compare_map_section`] (see [`strip_repo_keys`]). Do not widen this list without a round
+/// decision.
 const NORMALISED_KEYS: &[&str] = &[
     "backup-label",
     "backup-lsn-start",
@@ -125,9 +127,10 @@ fn manifest_rebuild_matches_oracle() {
     );
 
     // The builder (manifestNewBuild) only walks the tree; it does not read pg_control, the
-    // database list, the backup options, or the file ownership, and the repo checksum/size are
-    // only produced by the copy phase. Copy those inputs from the oracle so the comparison
-    // measures the tree walk the builder is actually responsible for.
+    // database list, the backup options, or the file ownership, and the per-file source checksum
+    // (`checksum`) and repo checksum/size (`rck`/`repo-size`) are only produced by the copy phase.
+    // Copy those inputs from the oracle so the comparison measures the tree walk the builder is
+    // actually responsible for.
     built.data = oracle.data.clone();
     built.db_list = oracle.db_list.clone();
     built.reference_list = oracle.reference_list.dup();
@@ -152,30 +155,19 @@ fn manifest_rebuild_matches_oracle() {
         l.group = group_default.clone();
     }
 
-    // The fixture is a snapshot of a specific cluster state. If a non-volatile file that exists
-    // in the fixture has changed and its live mtime is newer than the fixture snapshot, another
-    // process (typically another test in this workspace) moved the cluster under the fixture;
-    // comparing would measure drift, not the builder. Say so instead of failing obscurely.
+    // The fixture is a snapshot of a specific cluster state. If a non-volatile file has a live mtime
+    // newer than the fixture snapshot, another process (typically another test in this workspace)
+    // moved the cluster under the fixture; comparing would measure drift, not the builder. Say so
+    // instead of failing obscurely.
+    //
+    // Drift is detected by mtime, not content: the builder does not read file contents (matching
+    // upstream's manifest walk), so a same-size in-place change is invisible here. The mtime guard
+    // is the faithful signal — a frozen cluster has every mtime at or before the snapshot, while a
+    // running cluster rewrites catalogs (pg_class, pg_statistic) and creates files, both with newer
+    // mtimes. Any non-volatile file touched after the snapshot is drift.
     let fixture_stop = oracle.data.backup_timestamp_stop;
-    let oracle_files: std::collections::BTreeMap<String, (Option<Vec<u8>>, u64)> = oracle
-        .file_list
-        .iter()
-        .map(|file| {
-            (
-                file.name.log_text(),
-                (file.checksum_sha1.clone(), file.size),
-            )
-        })
-        .collect();
     if let Some(file) = built.file_list.iter().find(|file| {
-        let name = file.name.log_text();
-        if VOLATILE_FILES.contains(&name.as_str()) {
-            return false;
-        }
-        let Some((checksum, size)) = oracle_files.get(&name) else {
-            return false; // live-only files are governed by the capped tolerance above
-        };
-        (checksum != &file.checksum_sha1 || *size != file.size) && file.timestamp > fixture_stop
+        file.timestamp > fixture_stop && !VOLATILE_FILES.contains(&file.name.log_text().as_str())
     }) {
         eprintln!(
             "skipping live rebuild comparison: {} was modified at {} after the fixture snapshot \
@@ -464,10 +456,11 @@ fn compare_map_section(
     }
 }
 
-/// Inside a JSON object value, allow the repo-storage members to differ. `repo-size` is the
-/// compressed size and `rck` the SHA-1 of the compressed stream; both are produced by the copy
-/// phase's compression filter, whose byte output depends on the zlib implementation, so they are
-/// not reproducible by the builder. All other members must be identical, in key and order.
+/// Inside a JSON object value, allow the copy-phase file members to differ. `repo-size` is the
+/// compressed size and `rck` the SHA-1 of the compressed stream; `checksum` is the SHA-1 of the
+/// source bytes. All three are produced by the copy phase, not the tree walk this builder is
+/// responsible for, so they are not reproducible here (`repo-size`/`rck` also depend on the zlib
+/// implementation). All other members must be identical, in key and order.
 fn json_equal_except_repo_size(o: &str, b: &str) -> bool {
     strip_repo_keys(o) == strip_repo_keys(b)
 }
@@ -480,7 +473,7 @@ fn strip_repo_keys(s: &str) -> Vec<(String, String)> {
             let part = part.trim();
             let colon = part.find(':')?;
             let key = &part[..colon];
-            if key == "\"rck\"" || key == "\"repo-size\"" {
+            if key == "\"rck\"" || key == "\"repo-size\"" || key == "\"checksum\"" {
                 return None;
             }
             Some((key.to_string(), part[colon + 1..].to_string()))

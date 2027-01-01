@@ -505,3 +505,102 @@ The numbers that now pass are recorded in this file at the commit below; a later
 against them. The compatibility harness (`scripts/t1-backup-compat.sh`,
 `scripts/t2-restore-parity.sh`, `scripts/e2e/run.sh`) stays the byte-compatibility gate and is
 re-run on any compression/IO change; it is not widened or loosened by this round.
+
+### 2027-01-01 — the copy-path gap was the manifest walk reading every file twice
+
+**Status: attributed and fixed.** The 22–46% wall-clock gap on the uncompressed/fast-codec copy path
+(the December 31 gap-list item 1, "not yet attributed to a single dominant cause") is attributed and
+removed. One code change, measured before and after with the same `strace -f -e read,write` profile.
+
+**Machine and method:** identical to the 2026-12-31 entry — AMD EPYC 9354P 4 vCPU, 15,992 MB, ext4,
+the committed 2.4 GB `bench` dataset on port 55433, release build, back-to-back against the pinned
+2.61.0dev oracle, three runs per cell, medians, every run recorded below. The dataset is not
+byte-identical to December 31 (the live cluster has rolled forward: `bench_1` carries 272,144 rows
+against the December 31 figure and this session's diff/incr measurement grew `bench_2`), so sizes are
+stated per session and the R-vs-C **ratio** measured back-to-back is the valid signal.
+
+#### Attribution: the parent read the whole dataset, then the worker read it again
+
+`strace -f -e trace=read,write` on a full `--compress-type=none` backup, this session, same command:
+
+| side | read syscalls | read bytes | write syscalls | write bytes |
+|------|--------------:|-----------:|---------------:|------------:|
+| port **before** | 9,446 | 5.10 GB | 3,515 | 2.6 GB |
+| reference | 6,487 | 2.5 GB | 6,215 | 2.5 GB |
+| port **after** | 4,850 | 2.55 GB | 3,515 | 2.55 GB |
+
+The port read the dataset **twice**: once in the parent (the manifest walk hashed every source file's
+full content to record its SHA-1) and once in the copy worker. The reference's manifest walk records
+only size/timestamp/mode; it computes the source SHA-1 exactly once, in the copy, and writes it back
+with the per-file copy result. The port's walk-time hash was redundant — the copy result overwrites
+the same field with the same value — and was the entire 2.5 GB of extra reads plus a second SHA-1 pass
+over 2.5 GB. `perf` confirmed it: SHA-1 was ~36% of cycles with half of that spent in the redundant
+walk hash, and the read call chain had two callers where the reference has one. The same double read
+measured on every codec (lz4 and zst both read 5.10 GB before, 2.55 GB is the walk for both), which
+is why the fast codecs showed it as a larger wall-clock percentage — they are the most I/O-bound.
+
+#### The fix
+
+The manifest walk no longer computes the source checksum. It keeps recording size/timestamp/mode, and
+the copy phase computes and records the SHA-1 of the unmodified source (the value that lands in the
+manifest) exactly as before — the field was already overwritten by the copy result, so removing the
+walk-time pass changes no output byte, only the redundant read. The only supporting change is the
+`manifest_rebuild` golden test, which had been asserting the walk produced the checksum; the checksum
+is copy-phase output (like the repo checksum and repo size the same test already strips), so it is now
+stripped from the builder comparison instead of demanded from the walk.
+
+#### Axis 9.2 re-measured (default levels, 3 runs, medians, every run recorded)
+
+| ct | lvl | R wall | C wall | Δ (s) | Δ (%) | R repo | C repo |
+|----|-----|--------|--------|-------|-------|--------|--------|
+| none | – | 8.190 s | 8.580 s | −0.39 | **−4.5%** | 2,490,636 KB | 2,490,656 KB |
+| gz | 6 | 11.950 s | 24.470 s | −12.52 | **−51%** | 113,140 KB | 109,856 KB |
+| lz4 | 1 | 6.200 s | 6.630 s | −0.43 | **−6.5%** | 164,320 KB | 164,464 KB |
+| zst | 3 | 6.760 s | 7.530 s | −0.77 | **−10%** | 92,460 KB | 92,440 KB |
+
+Runs: none R 8.190/10.170/7.940, C 8.580/8.820/8.440 — gz R 11.82/12.55/11.95, C 24.47/27.09/23.38 —
+lz4 R 8.74/6.15/6.20, C 7.99/6.01/6.63 — zst R 6.76/6.49/6.98, C 7.53/7.50/10.68.
+The spread tracks the page cache (the first run of a cell is the cold one; lz4 R's 8.74 s and zst C's
+10.68 s are the same effect, recorded not discarded). Against the December 31 reading of the same
+three cells (R at 13.09 / 10.16 / 9.92 s) the port dropped 37% / 39% / 32%, and against the reference
+in the same session it is now at parity or ahead on all three: the two fast codecs and the
+uncompressed baseline are no longer slower, they are a few tenths to a few percent **faster**.
+
+#### Axis 9.4 re-measured (full / differential / incremental, gz default)
+
+| type | R wall | C wall | Δ |
+|------|--------|--------|---|
+| full | 11.542 s (11.28/11.54/13.06) | 23.572 s (23.81/23.57/23.46) | −51% |
+| diff | 1.361 s (1.36/1.34/1.41) | 3.542 s (3.83/3.54/3.13) | −62% |
+| incr | 1.355 s (1.31/1.31/1.36) | 3.804 s (3.80/3.73/3.86) | −64% |
+
+The diff/incr gain is the same fix seen end-on: the walk no longer SHA-1s the whole 2.5 GB tree, so a
+backup that copies 5,000 changed rows no longer hashes the other 2.4 GB it is not copying. The
+per-artifact picture is unchanged by the fix itself (it touches no compression code), so the December
+31 coverage statement — every artefact is compressed by both binaries, defaults and levels untouched —
+still holds and is re-proven by the harness below.
+
+#### What did not change
+
+- **Repository bytes.** The fix deletes an in-memory computation, not a write. The copy path stores
+  the same data files and records the same manifest checksums. Proven both directions this session:
+  `scripts/t1-backup-compat.sh` (the oracle's `info --output=json` is byte-identical and its `verify`
+  exits 0 on the port's repository; the port's `info` is byte-identical against an oracle repository),
+  and `scripts/t2-restore-parity.sh` on both an oracle-written and a port-written repository
+  (byte-identical trees: 15,294 and 15,336 entries respectively, 0 differences, modes and mtimes
+  match). Codec sizes are still identical to the reference to the same precision as before — `zst`
+  matches to the kilobyte (92,460 vs 92,440), and the `lz4`/`none` cells differ by the same ~144 KB /
+  ~20 KB run-order drift the December 31 session showed, which is the live cluster accruing WAL
+  between the port's run and the reference's, not a codec difference.
+- **Defaults, levels, options, manifest, info files, log lines, exit codes.** Touched none of them;
+  the only behavioural change is the removal of a redundant read.
+- **The compression engine.** Untouched — no backend switched, no parameter changed, the gz size
+  question not reopened. The gz row above is the same +3.0% size gap at the same ~2× speed win, which
+  the January 1 gz-parameter entry attributed to zlib-rs; this fix makes the speed win slightly larger
+  for the same reason it makes the fast codecs faster.
+
+#### Gap-list delta
+
+Item 1 of the December 31 gap list is closed: the 22–46% slow-fast-codec wall-clock gap is attributed
+to the walk-time double read and removed. The remaining table rows (gz engine win, restore RSS,
+compress-level passthrough) are unaffected by this fix.
