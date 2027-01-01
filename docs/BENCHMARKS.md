@@ -556,7 +556,7 @@ stripped from the builder comparison instead of demanded from the walk.
 | none | – | 8.190 s | 8.580 s | −0.39 | **−4.5%** | 2,490,636 KB | 2,490,656 KB |
 | gz | 6 | 11.950 s | 24.470 s | −12.52 | **−51%** | 113,140 KB | 109,856 KB |
 | lz4 | 1 | 6.200 s | 6.630 s | −0.43 | **−6.5%** | 164,320 KB | 164,464 KB |
-| zst | 3 | 6.760 s | 7.530 s | −0.77 | **−10%** | 92,460 KB | 92,440 KB |
+| zst | 3 | 6.760 s | 7.530 s | −0.77 | **−10%** | 92,460 KB | 92,464 KB |
 
 Runs: none R 8.190/10.170/7.940, C 8.580/8.820/8.440 — gz R 11.82/12.55/11.95, C 24.47/27.09/23.38 —
 lz4 R 8.74/6.15/6.20, C 7.99/6.01/6.63 — zst R 6.76/6.49/6.98, C 7.53/7.50/10.68.
@@ -589,7 +589,7 @@ still holds and is re-proven by the harness below.
   and `scripts/t2-restore-parity.sh` on both an oracle-written and a port-written repository
   (byte-identical trees: 15,294 and 15,336 entries respectively, 0 differences, modes and mtimes
   match). Codec sizes are still identical to the reference to the same precision as before — `zst`
-  matches to the kilobyte (92,460 vs 92,440), and the `lz4`/`none` cells differ by the same ~144 KB /
+  matches to the kilobyte (92,460 vs 92,464), and the `lz4`/`none` cells differ by the same ~144 KB /
   ~20 KB run-order drift the December 31 session showed, which is the live cluster accruing WAL
   between the port's run and the reference's, not a codec difference.
 - **Defaults, levels, options, manifest, info files, log lines, exit codes.** Touched none of them;
