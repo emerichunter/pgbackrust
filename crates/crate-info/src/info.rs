@@ -26,7 +26,7 @@ use crate_format::cipher_spec_map::{
 };
 use crate_format::format::{PROJECT_VERSION, REPOSITORY_FORMAT_MAX, REPOSITORY_FORMAT_MIN};
 use crate_types::json::{JsonWrite, json_from_var};
-use crate_types::variant::{var_new_str_z, var_new_uint};
+use crate_types::variant::{var_new_str, var_new_str_z, var_new_uint};
 use crate_types::{EncodingType, String, decode_to_bin};
 
 use super::{InfoSection, parse_info_bytes, to_json_quoted};
@@ -477,7 +477,11 @@ impl InfoSave {
     ///
     /// `json_value` must be a JSON value (never an array — that would be confused with a section
     /// when the file is read back as INI).
-    pub fn save_value(&mut self, section: &str, key: &str, json_value: &str) {
+    ///
+    /// # Errors
+    /// `FormatError` when the key or value contains a linefeed, which would split the single line
+    /// the key/value is stored on and make the file unloadable.
+    pub fn save_value(&mut self, section: &str, key: &str, json_value: &str) -> Result<()> {
         assert!(
             !json_value.is_empty(),
             "assertion 'strSize(jsonValue) != 0' failed"
@@ -486,6 +490,9 @@ impl InfoSave {
             !json_value.starts_with('['),
             "assertion 'strZ(jsonValue)[0] != [' failed"
         );
+
+        // Each key/value in the ini file must be on a single line.
+        info_check_linefeed(section, key, json_value)?;
 
         let section_bytes = section.as_bytes();
         let key_bytes = key.as_bytes();
@@ -528,6 +535,8 @@ impl InfoSave {
         self.output.cat_chr(b'=');
         self.output.cat_zn(value_bytes, value_bytes.len());
         self.output.cat_chr(b'\n');
+
+        Ok(())
     }
 
     /// Finish the checksum and append the `[backrest]` checksum footer, mirroring the tail of
@@ -553,6 +562,35 @@ impl Default for InfoSave {
     }
 }
 
+/// Refuse a key or value containing a linefeed, mirroring the check upstream added to
+/// `infoSaveValue()` (`info.c:388-391`).
+///
+/// Each key/value is stored on a single line, so a linefeed in either would split the line and
+/// make the file unloadable. The key is rendered JSON-escaped in the message, exactly as upstream
+/// formats it.
+///
+/// # Errors
+/// `FormatError` `key/value contains a linefeed: section '<section>', key <key>` for a linefeed in
+/// the key or the value.
+pub fn info_check_linefeed(section: &str, key: &str, json_value: &str) -> Result<()> {
+    let key_has_linefeed = key.bytes().any(|byte| byte == b'\n');
+    let value_has_linefeed = json_value.bytes().any(|byte| byte == b'\n');
+
+    if key_has_linefeed || value_has_linefeed {
+        let key_json = json_from_var(Some(&var_new_str(&String::from_bytes(key.as_bytes()))));
+        return Err(Error::throw(
+            error_type("format"),
+            format!(
+                "key/value contains a linefeed: section '{}', key {}",
+                section,
+                key_json.log_text()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Check if the section should be saved.
 ///
 /// See [`InfoSave::save_section`].
@@ -568,8 +606,16 @@ pub fn info_save_section(
 /// Save a JSON formatted value and update the checksum.
 ///
 /// See [`InfoSave::save_value`].
-pub fn info_save_value(info_save_data: &mut InfoSave, section: &str, key: &str, json_value: &str) {
-    info_save_data.save_value(section, key, json_value);
+///
+/// # Errors
+/// `FormatError` when the key or value contains a linefeed.
+pub fn info_save_value(
+    info_save_data: &mut InfoSave,
+    section: &str,
+    key: &str,
+    json_value: &str,
+) -> Result<()> {
+    info_save_data.save_value(section, key, json_value)
 }
 
 /// Render the `[cipher]` section entries for a non-empty cipher map, mirroring the cipher block of
@@ -673,29 +719,34 @@ pub fn info_cipher_section_entries(
 /// `section_next` is `"cipher"`.
 ///
 /// Returns the complete written file bytes.
-#[must_use]
-pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&str>)) -> String {
+///
+/// # Errors
+/// `FormatError` when a written key or value contains a linefeed (propagated from the callback).
+pub fn info_save(
+    info: &Info,
+    callback: &mut dyn FnMut(&mut InfoSave, Option<&str>) -> Result<()>,
+) -> Result<String> {
     let mut info_save_data = InfoSave::new();
 
     // Add version and format.
-    callback(&mut info_save_data, Some("backrest"));
+    callback(&mut info_save_data, Some("backrest"))?;
     info_save_value(
         &mut info_save_data,
         "backrest",
         "backrest-format",
         &json_from_var(Some(&var_new_uint(info.format))).log_text(),
-    );
+    )?;
     info_save_value(
         &mut info_save_data,
         "backrest",
         "backrest-version",
         &json_from_var(Some(&var_new_str_z(info.backrest_version.bytes()))).log_text(),
-    );
+    )?;
 
     // Add cipher keys if defined.
     let cipher_spec_map = &info.cipher_spec_map;
     if cipher_spec_map_size(cipher_spec_map) != 0 {
-        callback(&mut info_save_data, Some("cipher"));
+        callback(&mut info_save_data, Some("cipher"))?;
 
         for (key, value) in info_cipher_section_entries(info.format, cipher_spec_map) {
             info_save_value(
@@ -703,15 +754,15 @@ pub fn info_save(info: &Info, callback: &mut dyn FnMut(&mut InfoSave, Option<&st
                 "cipher",
                 &key.log_text(),
                 &value.log_text(),
-            );
+            )?;
         }
     }
 
     // Flush out any additional sections.
-    callback(&mut info_save_data, None);
+    callback(&mut info_save_data, None)?;
 
     // Add checksum (this must be set after all other values or it will not be valid).
-    info_save_data.finish()
+    Ok(info_save_data.finish())
 }
 
 /// The canonical name of a hash type StringId.

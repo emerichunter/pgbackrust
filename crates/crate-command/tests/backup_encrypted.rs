@@ -95,7 +95,7 @@ fn manifest_cipher_spec_survives_save_and_load() {
     let pass: Vec<u8> = (0u8..32).collect();
     set_manifest_file_cipher(&mut manifest, &pass);
 
-    let bytes = manifest_save(&manifest);
+    let bytes = manifest_save(&manifest).unwrap();
     let text = bytes.log_text();
     assert!(
         text.contains("[cipher]"),
@@ -117,7 +117,8 @@ fn manifest_cipher_spec_survives_save_and_load() {
 
     // A manifest with no cipher section loads as unencrypted.
     let plain = Manifest::new(REPO_FORMAT);
-    let plain_loaded = manifest_load(manifest_save(&plain).bytes()).expect("load plain manifest");
+    let plain_loaded =
+        manifest_load(manifest_save(&plain).unwrap().bytes()).expect("load plain manifest");
     assert_eq!(
         plain_loaded.cipher_spec().expect("none").cipher_type(),
         CIPHER_TYPE_NONE

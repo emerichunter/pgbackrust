@@ -4602,7 +4602,7 @@ fn finish_manifest(
     // backup's file passphrase so the history manifest outlives the backup with no key material in
     // it (upstream 7320d787e91e).
     manifest.cipher_spec_set(None);
-    let bytes = crate_info::manifest::manifest_save(manifest);
+    let bytes = crate_info::manifest::manifest_save(manifest)?;
     let compressed = compress_bytes(bytes.bytes(), CompressType::Gz, 9)?;
     let history_stored = encrypt_stored(&compressed, manifest_key)?;
     let year = label.get(0..4).unwrap_or("0000");
@@ -5807,7 +5807,7 @@ mod tests {
 
         // The manifest JSON records the error the way the oracle does: `checksum-page:false` plus
         // the error list, and `checksum-page:true` with no list for the clean file.
-        let json = crate_info::manifest::manifest_save(&manifest);
+        let json = crate_info::manifest::manifest_save(&manifest).unwrap();
         let text = json.log_text();
         assert!(
             text.contains("pg_data/base/1/1234={\"checksum\":\"")

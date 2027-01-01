@@ -535,7 +535,7 @@ fn build_restore_fixture(root: &Path) -> PathBuf {
     std::fs::create_dir_all(&dir).expect("create manifest dir");
     std::fs::write(
         dir.join("backup.manifest"),
-        manifest_save(&manifest).bytes(),
+        manifest_save(&manifest).unwrap().bytes(),
     )
     .expect("write manifest");
 

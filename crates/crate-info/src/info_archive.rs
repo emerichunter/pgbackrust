@@ -67,7 +67,7 @@ impl InfoArchive {
     ///
     /// Returns the PLAINTEXT. The caller must encrypt via [`super::info_file_encrypt`] before
     /// writing to storage, or use the higher-level save functions.
-    pub fn save_to_bytes(&self) -> String {
+    pub fn save_to_bytes(&self) -> Result<String> {
         // Build [db] and [db:history] sections.
         let (db_sec, history_sec) = self.info_pg.to_sections(InfoPgType::Archive);
 
@@ -88,10 +88,11 @@ impl InfoArchive {
                             &section.name.log_text(),
                             &key.log_text(),
                             &value.log_text(),
-                        );
+                        )?;
                     }
                 }
             }
+            Ok(())
         })
     }
 
@@ -332,7 +333,7 @@ pub fn info_archive_save_to_storage(
     file_name: &str,
     cipher_spec: &CipherSpec,
 ) -> Result<()> {
-    let bytes = info_archive.save_to_bytes();
+    let bytes = info_archive.save_to_bytes()?;
     super::info_save_file_to_storage(
         storage,
         file_name,
@@ -348,7 +349,7 @@ pub fn info_archive_save_file(
     file_name: &str,
     cipher_spec: &CipherSpec,
 ) -> Result<()> {
-    let bytes = info_archive.save_to_bytes();
+    let bytes = info_archive.save_to_bytes()?;
     let encrypted = super::info_file_encrypt(bytes.bytes(), cipher_spec, info_archive.format)?;
 
     for path in [file_name.to_string(), format!("{}.copy", file_name)] {

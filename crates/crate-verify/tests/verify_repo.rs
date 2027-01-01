@@ -68,11 +68,11 @@ fn build_repository(root: &Path, corrupt: bool) -> (PathBuf, String, PathBuf) {
     let (pg_id, pg_version, pg_system_id) = (pg.id, pg.version, pg.system_id);
     write_file(
         &repo.join("backup").join(STANZA).join("backup.info"),
-        backup.save_to_bytes().bytes(),
+        backup.save_to_bytes().unwrap().bytes(),
     );
     write_file(
         &repo.join("archive").join(STANZA).join("archive.info"),
-        archive.save_to_bytes().bytes(),
+        archive.save_to_bytes().unwrap().bytes(),
     );
 
     // The manifest for the backup.
@@ -120,7 +120,7 @@ fn build_repository(root: &Path, corrupt: bool) -> (PathBuf, String, PathBuf) {
         .join(STANZA)
         .join(&label)
         .join("backup.manifest");
-    write_file(&manifest_path, manifest_save(&manifest).bytes());
+    write_file(&manifest_path, manifest_save(&manifest).unwrap().bytes());
 
     // The data file, optionally corrupted.
     let data_path = repo

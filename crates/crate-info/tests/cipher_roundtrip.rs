@@ -39,7 +39,7 @@ fn format_6_archive_info_cipher_section_matches_oracle_layout() {
     let mut archive = InfoArchive::new(160000, 7696811664993587904, 6, None);
     info_archive_cipher_rotate(&mut archive, &spec, 1700000000);
 
-    let plain = archive.save_to_bytes();
+    let plain = archive.save_to_bytes().unwrap();
     let text = plain.log_text();
 
     // Upstream 545c05e2e651 writes the per-key time inside each sub-key in the cipher-pass map,
@@ -90,7 +90,7 @@ fn format_6_backup_info_cipher_section_default_key() {
     let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA256, &key).unwrap();
     let backup = InfoBackup::new(160000, 7696811664993587904, 202309051, 6, Some(&spec));
 
-    let plain = backup.save_to_bytes();
+    let plain = backup.save_to_bytes().unwrap();
     let text = plain.log_text();
     let key_b64 = crate_types::encode_to_str(crate_types::EncodingType::Base64, &key);
 
@@ -116,7 +116,7 @@ fn format_5_info_cipher_section_is_plain_string() {
     let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, b"12345678").unwrap();
     let backup = InfoBackup::new(160000, 7696811664993587904, 202309051, 5, Some(&spec));
 
-    let plain = backup.save_to_bytes();
+    let plain = backup.save_to_bytes().unwrap();
     let text = plain.log_text();
     assert!(
         text.contains("cipher-pass=\"12345678\""),
@@ -154,7 +154,7 @@ fn encrypted_info_file_round_trip_with_wrong_pass_error() {
     cipher_spec_map_add(&mut map, CIPHER_SPEC_MAP_ID_DEFAULT, &sub_spec);
 
     let archive = InfoArchive::new(160000, 7696811664993587904, 6, Some(&map));
-    let plain = archive.save_to_bytes();
+    let plain = archive.save_to_bytes().unwrap();
 
     let encrypted = info_file_encrypt(plain.bytes(), &repo_spec, 6).expect("encrypt");
     assert!(

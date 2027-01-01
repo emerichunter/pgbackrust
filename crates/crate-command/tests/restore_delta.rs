@@ -212,7 +212,9 @@ fn build_fixture(root: &Path) -> (PathBuf, PathBuf) {
 
     std::fs::write(
         backup_dir.join("backup.manifest"),
-        crate_info::manifest::manifest_save(&manifest).bytes(),
+        crate_info::manifest::manifest_save(&manifest)
+            .unwrap()
+            .bytes(),
     )
     .expect("write manifest");
 

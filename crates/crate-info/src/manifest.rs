@@ -27,6 +27,7 @@
 use crate_crypto::cipher_block::{CipherBlockHeader, decrypt_one_shot, encrypt_one_shot};
 use crate_crypto::hash::{CryptoHash, HASH_TYPE_SHA1};
 use crate_crypto::spec::{CIPHER_TYPE_NONE, CipherSpec};
+use crate_crypto::xxhash::XX_HASH_SIZE_MAX;
 use crate_error::{Error, Result, error_type};
 use crate_format::format::PROJECT_VERSION;
 use crate_storage::posix::PosixStorage;
@@ -650,7 +651,7 @@ fn bytes_starts_with(haystack: &[u8], needle: &[u8]) -> bool {
 
 // ── Save ───────────────────────────────────────────────────────────────────
 
-pub fn manifest_save(manifest: &Manifest) -> String {
+pub fn manifest_save(manifest: &Manifest) -> Result<String> {
     let data = &manifest.data;
     let mut sections: Vec<InfoSection> = Vec::new();
 
@@ -1146,7 +1147,7 @@ pub fn manifest_save_to_storage(
     storage: &PosixStorage,
     name: &str,
 ) -> Result<()> {
-    let bytes = manifest_save(manifest);
+    let bytes = manifest_save(manifest)?;
     let opts = write_options_default();
     let mut w = storage.new_write(name, &opts);
     // No compression for manifest files
@@ -1172,7 +1173,7 @@ pub fn manifest_save_to_storage_cipher(
     name: &str,
     cipher_spec: &CipherSpec,
 ) -> Result<()> {
-    let bytes = manifest_save(manifest);
+    let bytes = manifest_save(manifest)?;
     let stored = if cipher_spec.cipher_type() == CIPHER_TYPE_NONE {
         bytes.bytes().to_vec()
     } else {
@@ -1357,7 +1358,7 @@ pub fn manifest_load(bytes: &[u8]) -> Result<Manifest> {
                 }
             } else if sb.eq(MANIFEST_SECTION_TARGET_FILE) {
                 for (key, value) in &sec.entries {
-                    let file = read_file_entry(key, value, &manifest, reference_list_found);
+                    let file = read_file_entry(key, value, &manifest, reference_list_found)?;
                     // Update reference list if needed
                     if let Some(r) = file.reference.as_ref() {
                         if !reference_list_found {
@@ -1476,7 +1477,7 @@ fn read_file_entry(
     value: &String,
     manifest: &Manifest,
     _ref_list_found: bool,
-) -> ManifestFile {
+) -> Result<ManifestFile> {
     let mut jr = JsonRead::new(value);
     jr.object_begin();
 
@@ -1509,6 +1510,20 @@ fn read_file_entry(
         f.block_incr_size = jr.read_uint64() * BLOCK_INCR_SIZE_FACTOR;
         if jr.read_key_expect_str_id(MANIFEST_KEY_BLOCK_INCR_CHECKSUM) {
             f.block_incr_checksum_size = jr.read_uint64();
+
+            // Checksum size must be >= BLOCK_INCR_CHECKSUM_SIZE_MIN and <= XX_HASH_SIZE_MAX
+            if f.block_incr_checksum_size < BLOCK_INCR_CHECKSUM_SIZE_MIN as u64
+                || f.block_incr_checksum_size > XX_HASH_SIZE_MAX as u64
+            {
+                return Err(Error::throw(
+                    error_type("format"),
+                    format!(
+                        "invalid block checksum size {} for file '{}'",
+                        f.block_incr_checksum_size,
+                        name.log_text()
+                    ),
+                ));
+            }
         }
         if jr.read_key_expect_str_id(MANIFEST_KEY_BLOCK_INCR_MAP) {
             f.block_incr_map_size = jr.read_uint64();
@@ -1594,7 +1609,7 @@ fn read_file_entry(
     }
 
     jr.object_end();
-    f
+    Ok(f)
 }
 
 fn read_link_entry(name: &String, value: &String) -> ManifestLink {

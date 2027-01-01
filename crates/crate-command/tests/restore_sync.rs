@@ -161,8 +161,11 @@ fn write_repo_file(repo: &Path, label: &str, name: &str, raw: &[u8]) -> Vec<u8> 
 fn write_manifest(repo: &Path, label: &str, manifest: &Manifest) {
     let dir = repo.join("backup").join(STANZA).join(label);
     std::fs::create_dir_all(&dir).expect("create manifest dir");
-    std::fs::write(dir.join("backup.manifest"), manifest_save(manifest).bytes())
-        .expect("write manifest");
+    std::fs::write(
+        dir.join("backup.manifest"),
+        manifest_save(manifest).unwrap().bytes(),
+    )
+    .expect("write manifest");
 }
 
 fn backup_entry(
@@ -214,7 +217,7 @@ fn write_info(repo: &Path, full: &InfoBackupData, diff: &InfoBackupData) {
     let mut info = InfoBackup::new(PG_VERSION, PG_SYSTEM_ID, PG_CATALOG_VERSION, 5, None);
     info.data_add(full);
     info.data_add(diff);
-    let bytes = info.save_to_bytes();
+    let bytes = info.save_to_bytes().unwrap();
     let dir = repo.join("backup").join(STANZA);
     std::fs::create_dir_all(&dir).expect("create info dir");
     std::fs::write(dir.join("backup.info"), bytes.bytes()).expect("write backup.info");

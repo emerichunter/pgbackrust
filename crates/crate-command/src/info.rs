@@ -2109,7 +2109,7 @@ mod tests {
         // Write archive.info encrypted.
         let archive =
             crate_info::info_archive::InfoArchive::new(PG_VERSION_16, system_id, format, None);
-        let archive_bytes = archive.save_to_bytes().bytes().to_vec();
+        let archive_bytes = archive.save_to_bytes().unwrap().bytes().to_vec();
         let enc_archive = encrypt_one_shot(
             cipher_pass.as_bytes(),
             HASH_TYPE_SHA1,
@@ -2166,7 +2166,7 @@ mod tests {
         };
         backup.data_add(&backup_data);
 
-        let backup_bytes = backup.save_to_bytes().bytes().to_vec();
+        let backup_bytes = backup.save_to_bytes().unwrap().bytes().to_vec();
         let enc_backup = encrypt_one_shot(
             cipher_pass.as_bytes(),
             HASH_TYPE_SHA1,

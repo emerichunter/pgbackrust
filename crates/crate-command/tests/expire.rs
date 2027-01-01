@@ -1074,6 +1074,48 @@ fn history_retention_removes_old_years_and_manifests() {
     );
 }
 
+/// A `--repo-retention-history` that reaches back before 1970 (the option maximum, here) must not
+/// compute a pre-epoch timestamp. Upstream skips history expiration in that case and retains all
+/// history; the same run must not overflow or panic.
+#[test]
+fn history_retention_at_or_above_days_since_epoch_retains_all_history() {
+    let _guard = config_lock();
+    let root = temp_root("history-epoch");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).expect("log dir");
+
+    let f1 = "20261201-000000F";
+    let repo = build_repo(
+        &root,
+        &[backup_data(
+            f1,
+            BackupType::Full,
+            None,
+            1,
+            1_700_000_000,
+            1_700_000_100,
+        )],
+    );
+
+    history_put(&repo, "2023", "20230101-000000F.manifest.gz");
+
+    load_expire_config(
+        &repo,
+        &log,
+        &[
+            "--repo1-retention-full=2",
+            "--repo1-retention-history=9999999",
+        ],
+    );
+    cmd_expire().expect("expire must not overflow for a pre-epoch retention");
+
+    let history = backup_dir(&repo).join("backup.history");
+    assert!(
+        history.join("2023").exists(),
+        "a pre-epoch retention horizon must retain all history"
+    );
+}
+
 // ── Cipher key expiration ────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -1820,7 +1862,9 @@ fn put_resumable_backup(repo: &Path, label: &str, prior: &str) {
     manifest.data.backup_label_prior = Some(PgString::from_bytes(prior.as_bytes()));
     std::fs::write(
         dir.join("backup.manifest.copy"),
-        crate_info::manifest::manifest_save(&manifest).bytes(),
+        crate_info::manifest::manifest_save(&manifest)
+            .unwrap()
+            .bytes(),
     )
     .expect("write resumable manifest");
 }

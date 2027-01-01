@@ -277,7 +277,7 @@ fn info_new_load_parses_and_calls_back() {
             )],
         },
     ];
-    let bytes = build_info_bytes(&sections, 6, &s("2.60.0dev"));
+    let bytes = build_info_bytes(&sections, 6, &s("2.60.0dev")).unwrap();
 
     let mut seen: Vec<(String, String, String)> = Vec::new();
     let spec = CipherSpec::new(CIPHER_TYPE_AES_256_CBC, HASH_TYPE_SHA1, b"repo-pass").unwrap();
@@ -367,12 +367,12 @@ fn info_save_matches_build_info_bytes() {
             entries: vec![(s("1"), s("{\"db-id\":1,\"db-version\":\"16\"}"))],
         },
     ];
-    let expected = build_info_bytes(&sections, 6, &s("2.60.0dev"));
+    let expected = build_info_bytes(&sections, 6, &s("2.60.0dev")).unwrap();
 
     let info = info_new(6, None);
     let actual = info_save(&info, &mut |save, section_next| match section_next {
-        Some("backrest") | Some("cipher") => {}
-        Some(_) => {}
+        Some("backrest") | Some("cipher") => Ok(()),
+        Some(_) => Ok(()),
         None => {
             for section in &sections {
                 if info_save_section(save, &section.name.log_text(), None) {
@@ -382,12 +382,14 @@ fn info_save_matches_build_info_bytes() {
                             &section.name.log_text(),
                             &key.log_text(),
                             &value.log_text(),
-                        );
+                        )?;
                     }
                 }
             }
+            Ok(())
         }
-    });
+    })
+    .unwrap();
 
     assert_eq!(actual.bytes(), expected.bytes());
 }
@@ -410,19 +412,21 @@ fn info_save_cipher_section_round_trip() {
     // The db sections are written by the callback so the round-trip loader accepts the file.
     let written = info_save(&info, &mut |save, section_next| {
         if section_next.is_none() {
-            info_save_value(save, "db", "db-catalog-version", "202307071");
-            info_save_value(save, "db", "db-control-version", "1300");
-            info_save_value(save, "db", "db-id", "1");
-            info_save_value(save, "db", "db-system-id", "7696811664993587904");
-            info_save_value(save, "db", "db-version", "\"16\"");
+            info_save_value(save, "db", "db-catalog-version", "202307071")?;
+            info_save_value(save, "db", "db-control-version", "1300")?;
+            info_save_value(save, "db", "db-id", "1")?;
+            info_save_value(save, "db", "db-system-id", "7696811664993587904")?;
+            info_save_value(save, "db", "db-version", "\"16\"")?;
             info_save_value(
                 save,
                 "db:history",
                 "1",
                 "{\"db-catalog-version\":202307071,\"db-control-version\":1300,\"db-system-id\":7696811664993587904,\"db-version\":\"16\"}",
-            );
+            )?;
         }
-    });
+        Ok(())
+    })
+    .unwrap();
 
     // The written file must contain the cipher-pass map with the digest and key. Since round
     // 21B the format-6 writer base64-encodes non-SHA-1 keys on write (info.c:482-489, upstream
@@ -493,4 +497,33 @@ fn info_load_missing_then_crypto_resolves_to_crypto() {
 fn info_load_success() {
     let result = info_load("unable to load info file", &mut |try_no| Ok(try_no < 1));
     assert!(result.is_ok());
+}
+
+// ──── Linefeed rejection (save path) ─────────────────────────────────────────
+
+/// A linefeed in a value splits the single line the key/value is stored on, so the save path must
+/// refuse it with the upstream `FormatError` message rather than write an unloadable file.
+#[test]
+fn info_save_value_rejects_linefeed_in_value() {
+    let mut save = crate_info::info::InfoSave::new();
+    let err = info_save_value(&mut save, "c", "key", "1\n")
+        .expect_err("a linefeed in the value must error");
+    assert_eq!(err.name(), "format");
+    assert_eq!(
+        err.message(),
+        "key/value contains a linefeed: section 'c', key \"key\""
+    );
+}
+
+/// A linefeed in a key is refused the same way, with the key rendered JSON-escaped in the message.
+#[test]
+fn info_save_value_rejects_linefeed_in_key() {
+    let mut save = crate_info::info::InfoSave::new();
+    let err = info_save_value(&mut save, "c", "line\nfeed", "1")
+        .expect_err("a linefeed in the key must error");
+    assert_eq!(err.name(), "format");
+    assert_eq!(
+        err.message(),
+        "key/value contains a linefeed: section 'c', key \"line\\nfeed\""
+    );
 }

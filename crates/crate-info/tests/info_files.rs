@@ -110,7 +110,7 @@ fn harness_checksum(content: &str) -> Buffer {
         });
     }
 
-    let bytes = build_info_bytes(&sections, REPOSITORY_FORMAT_5, &s(PROJECT_VERSION));
+    let bytes = build_info_bytes(&sections, REPOSITORY_FORMAT_5, &s(PROJECT_VERSION)).unwrap();
     Buffer::from_bytes(bytes.bytes())
 }
 
@@ -218,11 +218,13 @@ fn test_info_pg_save_to_bytes() {
         201608131,
         InfoPgType::Archive,
     );
-    let bytes = info_pg.save_to_bytes(
-        InfoPgType::Archive,
-        REPOSITORY_FORMAT_5,
-        &s(PROJECT_VERSION),
-    );
+    let bytes = info_pg
+        .save_to_bytes(
+            InfoPgType::Archive,
+            REPOSITORY_FORMAT_5,
+            &s(PROJECT_VERSION),
+        )
+        .unwrap();
     assert!(find_byte(bytes.bytes(), b'[') >= 0);
     assert!(bytes.bytes().contains(&b'd'));
 
@@ -263,7 +265,7 @@ fn test_archive_info_new_save_roundtrip() {
     assert_eq!(ar.data_total(), 1);
     assert_eq!(ar.archive_id().bytes(), b"17-1");
 
-    let bytes = ar.save_to_bytes();
+    let bytes = ar.save_to_bytes().unwrap();
     let ar2_result = InfoArchive::load_from_bytes(bytes.bytes());
     assert!(ar2_result.is_ok());
     let ar2 = ar2_result.ok().unwrap();
@@ -445,7 +447,7 @@ fn test_backup_info_save_load_new() {
         REPOSITORY_FORMAT_5,
         None,
     );
-    let bytes = ib.save_to_bytes();
+    let bytes = ib.save_to_bytes().unwrap();
     assert!(find_byte(bytes.bytes(), b'[') >= 0);
 
     let ib2_result = InfoBackup::load_from_bytes(bytes.bytes());
@@ -867,7 +869,7 @@ fn test_backup_round_trip_full() {
     };
     info_backup_data_add(&mut ib, &b);
 
-    let bytes = ib.save_to_bytes();
+    let bytes = ib.save_to_bytes().unwrap();
     let ib2_result = info_backup_new_load(bytes.bytes());
     assert!(ib2_result.is_ok());
     let ib2 = ib2_result.unwrap();
@@ -894,7 +896,7 @@ fn test_archive_round_trip_full() {
     );
     info_archive_pg_set(&mut ar, PG_VERSION_10, 6626363367545678089);
 
-    let bytes = ar.save_to_bytes();
+    let bytes = ar.save_to_bytes().unwrap();
     let ar2_result = InfoArchive::load_from_bytes(bytes.bytes());
     assert!(ar2_result.is_ok());
     let ar2 = ar2_result.unwrap();
@@ -923,7 +925,9 @@ fn test_info_pg_round_trip() {
         InfoPgType::Backup,
     );
 
-    let bytes = info_pg.save_to_bytes(InfoPgType::Backup, REPOSITORY_FORMAT_5, &s(PROJECT_VERSION));
+    let bytes = info_pg
+        .save_to_bytes(InfoPgType::Backup, REPOSITORY_FORMAT_5, &s(PROJECT_VERSION))
+        .unwrap();
     let result = InfoPg::new_load_from_bytes(bytes.bytes(), InfoPgType::Backup);
     assert!(result.is_ok());
     let (info_pg2, _, _) = result.unwrap();
@@ -963,7 +967,7 @@ fn build_format_6_info_with_cipher(cipher_entries: &[(&str, &str)]) -> String {
         name: s("cipher"),
         entries: cipher_entries,
     });
-    build_info_bytes(&sections, 6, &s(PROJECT_VERSION))
+    build_info_bytes(&sections, 6, &s(PROJECT_VERSION)).unwrap()
 }
 
 #[test]

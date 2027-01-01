@@ -216,7 +216,7 @@ impl InfoBackup {
         info_backup_new_load(bytes)
     }
 
-    pub fn save_to_bytes(&self) -> String {
+    pub fn save_to_bytes(&self) -> Result<String> {
         let mut sections: Vec<InfoSection> = Vec::new();
 
         // [backup:current] — upstream emits this section only when it has at least one backup.
@@ -254,10 +254,11 @@ impl InfoBackup {
                             &sec.name.log_text(),
                             &key.log_text(),
                             &value.log_text(),
-                        );
+                        )?;
                     }
                 }
             }
+            Ok(())
         })
     }
 
@@ -928,7 +929,7 @@ pub fn info_backup_save_to_storage(
     file_name: &str,
     cipher_spec: &CipherSpec,
 ) -> Result<()> {
-    let bytes = info_backup.save_to_bytes();
+    let bytes = info_backup.save_to_bytes()?;
     super::info_save_file_to_storage(
         storage,
         file_name,
@@ -949,7 +950,7 @@ pub fn info_backup_save_file(
         return Ok(());
     }
 
-    let bytes = info_backup.save_to_bytes();
+    let bytes = info_backup.save_to_bytes()?;
     let encrypted = super::info_file_encrypt(bytes.bytes(), cipher_spec, info_backup.format)?;
 
     let paths = [file_name.to_string(), format!("{}.copy", file_name)];

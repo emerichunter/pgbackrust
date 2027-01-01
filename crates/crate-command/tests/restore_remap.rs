@@ -536,7 +536,7 @@ fn write_info(repo: &Path) {
         option_hardlink: false,
         option_online: false,
     });
-    let bytes = info.save_to_bytes();
+    let bytes = info.save_to_bytes().unwrap();
     let dir = repo.join("backup").join(STANZA);
     std::fs::create_dir_all(&dir).expect("create info dir");
     std::fs::write(dir.join("backup.info"), bytes.bytes()).expect("write backup.info");
@@ -622,7 +622,7 @@ fn build_fixture(root: &Path) -> PathBuf {
     std::fs::create_dir_all(&dir).expect("create manifest dir");
     std::fs::write(
         dir.join("backup.manifest"),
-        manifest_save(&manifest).bytes(),
+        manifest_save(&manifest).unwrap().bytes(),
     )
     .expect("write manifest");
 
@@ -699,7 +699,7 @@ fn build_file_link_fixture(root: &Path) -> (PathBuf, Vec<u8>) {
     std::fs::create_dir_all(&dir).expect("create manifest dir");
     std::fs::write(
         dir.join("backup.manifest"),
-        manifest_save(&manifest).bytes(),
+        manifest_save(&manifest).unwrap().bytes(),
     )
     .expect("write manifest");
     write_info(&repo);

@@ -76,7 +76,7 @@ fn manifest_backup_label_set() {
 #[test]
 fn manifest_save_load_roundtrip_minimal() {
     let m = make_minimal_manifest();
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes());
     assert!(m2.is_ok(), "manifest_load should succeed");
     let loaded = m2.ok().unwrap();
@@ -158,7 +158,7 @@ fn manifest_save_file_with_checksum() {
     };
     m.file_add(&f);
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
 
     assert!(m2.file_total() == 1);
@@ -203,7 +203,7 @@ fn manifest_save_load_with_options() {
     m.file_user_default = Some(s("postgres"));
     m.file_group_default = Some(s("postgres"));
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
 
     assert!(m2.data.backup_option_archive_check == true);
@@ -530,7 +530,7 @@ fn manifest_save_with_archive_range() {
     m.data.backup_timestamp_stop = 1565282125;
     m.data.backup_label_prior = Some(s("20250101-000000F"));
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
 
     assert!(
@@ -595,7 +595,7 @@ fn manifest_save_with_block_incr_file() {
     };
     m.file_add(&f);
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
 
     assert!(m2.data.block_incr == true);
@@ -646,7 +646,7 @@ fn manifest_save_checksum_page() {
     };
     m.file_add(&f);
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
     let f2 = m2.file_find(&s("pg_data/base/1/16384")).unwrap();
 
@@ -690,7 +690,7 @@ fn manifest_save_load_multiple_files() {
         m.file_add(&f);
     }
 
-    let bytes = manifest_save(&m);
+    let bytes = manifest_save(&m).unwrap();
     let m2 = manifest_load(bytes.bytes()).ok().unwrap();
 
     assert!(m2.file_total() == 3);
@@ -711,7 +711,7 @@ fn manifest_save_different_compress_types() {
         let mut m = make_minimal_manifest();
         m.data.backup_option_compress_type = ct;
 
-        let bytes = manifest_save(&m);
+        let bytes = manifest_save(&m).unwrap();
         let m2 = manifest_load(bytes.bytes()).ok().unwrap();
         assert!(
             m2.data.backup_option_compress_type == ct,
@@ -745,7 +745,7 @@ fn manifest_save_different_backup_types() {
             tablespace_name: None,
         });
 
-        let bytes = manifest_save(&m);
+        let bytes = manifest_save(&m).unwrap();
         let m2 = manifest_load(bytes.bytes()).ok().unwrap();
         assert!(
             m2.data.backup_type == bt,
@@ -1149,4 +1149,77 @@ fn manifest_build_links_outside_tablespaces() {
     assert_eq!(files, ["pg_data/PG_VERSION", "pg_data/postgresql.conf"]);
 
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ── Robustness: block checksum size bounds (upstream manifest serialize check) ───────────────────
+
+/// A manifest whose `[target:file]` entry carries a block checksum size above the maximum must be
+/// refused at load with the upstream `FormatError` message, rather than overflowing the 16-byte
+/// block-map buffer the size is consumed in.
+#[test]
+fn manifest_load_rejects_block_checksum_size_above_max() {
+    let manifest = "[backrest]\nbackrest-format=5\nbackrest-version=\"2.61.0\"\n\n\
+        [target:file]\npg_data/bogus={\"bi\":1,\"bic\":17,\"size\":0,\"timestamp\":0}\n";
+    let err = manifest_load(manifest.as_bytes()).expect_err("checksum size above max must error");
+    assert_eq!(err.name(), "format");
+    assert_eq!(
+        err.message(),
+        "invalid block checksum size 17 for file 'pg_data/bogus'"
+    );
+}
+
+/// A block checksum size of zero is also refused: it divides by zero in the restore and manifest
+/// paths.
+#[test]
+fn manifest_load_rejects_block_checksum_size_zero() {
+    let manifest = "[backrest]\nbackrest-format=5\nbackrest-version=\"2.61.0\"\n\n\
+        [target:file]\npg_data/bogus={\"bi\":1,\"bic\":0,\"size\":0,\"timestamp\":0}\n";
+    let err = manifest_load(manifest.as_bytes()).expect_err("checksum size zero must error");
+    assert_eq!(err.name(), "format");
+    assert_eq!(
+        err.message(),
+        "invalid block checksum size 0 for file 'pg_data/bogus'"
+    );
+}
+
+// ── Robustness: linefeed rejection (manifest save path) ──────────────────────────────────────────
+
+/// A manifest file entry whose name (the INI key) contains a linefeed must be refused at save, with
+/// the same `FormatError` message the info-file save path uses. The name is written raw as the INI
+/// key, so a linefeed would split the line and make the manifest unloadable.
+#[test]
+fn manifest_save_rejects_linefeed_in_file_name() {
+    let mut m = make_minimal_manifest();
+    let f = ManifestFile {
+        name: s("pg_data/line\nfeed"),
+        copy: false,
+        delta: false,
+        resume: false,
+        checksum_page: false,
+        checksum_page_error: false,
+        mode: m.file_mode_default,
+        checksum_sha1: None,
+        checksum_repo_sha1: None,
+        checksum_page_error_list: None,
+        user: None,
+        group: None,
+        reference: None,
+        bundle_id: 0,
+        bundle_offset: 0,
+        block_incr_size: 0,
+        block_incr_checksum_size: 6,
+        block_incr_map_size: 0,
+        size: 0,
+        size_original: 0,
+        size_repo: 0,
+        timestamp: 0,
+    };
+    m.file_add(&f);
+
+    let err = manifest_save(&m).expect_err("a linefeed in a manifest key must error");
+    assert_eq!(err.name(), "format");
+    assert_eq!(
+        err.message(),
+        "key/value contains a linefeed: section 'target:file', key \"pg_data/line\\nfeed\""
+    );
 }

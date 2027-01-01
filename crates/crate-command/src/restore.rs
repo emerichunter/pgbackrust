@@ -1489,7 +1489,7 @@ HINT: backup.manifest cannot be opened and is required to perform a restore."
 pub fn save_restart_manifest(manifest: &mut Manifest, pg_path: &str) -> Result<()> {
     manifest.cipher_spec_set(None);
 
-    let bytes = manifest_save(manifest);
+    let bytes = manifest_save(manifest)?;
     let path = format!("{pg_path}/{BACKUP_MANIFEST_FILE}");
     std::fs::write(&path, bytes.bytes()).map_err(|error| {
         Error::throw_sys(

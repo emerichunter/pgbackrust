@@ -1307,7 +1307,15 @@ fn remove_expired_history(
 ) -> Result<Vec<std::string::String>> {
     let mut result: Vec<std::string::String> = Vec::new();
 
-    if !cfg_option_idx_test(ConfigOption::RepoRetentionHistory, repo_idx) {
+    let time_now = now_seconds();
+
+    // Retention >= days since the epoch retains all history. Without this guard a retention that
+    // reaches back before 1970 computes a negative timestamp (an assertion in debug builds, an
+    // overflow in release), and a retention at the option maximum (9999999) overflows outright.
+    if !cfg_option_idx_test(ConfigOption::RepoRetentionHistory, repo_idx)
+        || cfg_option_idx_uint(ConfigOption::RepoRetentionHistory, repo_idx) as i64
+            >= time_now / SEC_PER_DAY as i64
+    {
         return Ok(result);
     }
 
@@ -1315,7 +1323,7 @@ fn remove_expired_history(
     let current_backup_list = label_list(info, true, true, true, true);
 
     let retention_days = cfg_option_idx_uint(ConfigOption::RepoRetentionHistory, repo_idx) as i64;
-    let min_timestamp = now_seconds() - retention_days * SEC_PER_DAY as i64;
+    let min_timestamp = time_now - retention_days * SEC_PER_DAY as i64;
     let min_backup_label = backup_label_full(min_timestamp);
 
     // The years that still have a current backup.

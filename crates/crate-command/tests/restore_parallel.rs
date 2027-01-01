@@ -287,7 +287,7 @@ fn build_fixture(root: &Path) -> (PathBuf, Vec<(String, Expected)>, Manifest) {
 
     std::fs::write(
         backup_dir.join("backup.manifest"),
-        manifest_save(&manifest).bytes(),
+        manifest_save(&manifest).unwrap().bytes(),
     )
     .expect("write manifest");
 
@@ -301,7 +301,7 @@ fn rewrite_manifest(repo: &Path, manifest: &Manifest) {
         .join(STANZA)
         .join(FULL_LABEL)
         .join("backup.manifest");
-    std::fs::write(path, manifest_save(manifest).bytes()).expect("rewrite manifest");
+    std::fs::write(path, manifest_save(manifest).unwrap().bytes()).expect("rewrite manifest");
 }
 
 /// Load a minimal process config for the parallel path, under the config lock.
@@ -587,7 +587,7 @@ fn build_sparse_fixture(root: &Path) -> PathBuf {
 
     std::fs::write(
         backup_dir.join("backup.manifest"),
-        manifest_save(&manifest).bytes(),
+        manifest_save(&manifest).unwrap().bytes(),
     )
     .expect("write manifest");
     repo

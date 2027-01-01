@@ -74,7 +74,7 @@ fn fixture_bytes() -> Vec<u8> {
 fn manifest_load_save_fixture_byte_identical() {
     let bytes = fixture_bytes();
     let manifest = manifest_load(&bytes).expect("fixture must parse");
-    let out = manifest_save(&manifest);
+    let out = manifest_save(&manifest).unwrap();
     assert_eq!(
         bytes.as_slice(),
         out.bytes(),
@@ -187,8 +187,8 @@ fn manifest_rebuild_matches_oracle() {
         return;
     }
 
-    let built_out = manifest_save(&built);
-    let oracle_out = manifest_save(&oracle);
+    let built_out = manifest_save(&built).unwrap();
+    let oracle_out = manifest_save(&oracle).unwrap();
 
     compare(oracle_out.bytes(), built_out.bytes());
 }

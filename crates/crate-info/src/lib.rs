@@ -303,7 +303,11 @@ pub fn parse_info_bytes(bytes: &[u8]) -> Result<(Vec<InfoSection>, u32, String)>
 }
 
 /// Build full info file bytes from content sections. Adds backrest header and checksum footer.
-pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String) -> String {
+///
+/// # Errors
+/// `FormatError` when a key or value contains a linefeed (mirrors the `infoSaveValue()` check the
+/// manifest and info-pg save paths share).
+pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String) -> Result<String> {
     let backrest_name = String::from_bytes(INFO_SECTION_BACKREST);
     let fmt_str =
         crate_types::json::json_from_var(Some(&crate_types::variant::var_new_uint(format)));
@@ -345,6 +349,7 @@ pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String)
         result.cat(&sec.name);
         result.cat_z(b"]\n");
         for (key, value) in &sec.entries {
+            info::info_check_linefeed(&sec.name.log_text(), &key.log_text(), &value.log_text())?;
             result.cat(key);
             result.cat_chr(b'=');
             result.cat(value);
@@ -359,7 +364,7 @@ pub fn build_info_bytes(sections: &[InfoSection], format: u32, version: &String)
     result.cat(&checksum_json);
     result.cat_chr(b'\n');
 
-    result
+    Ok(result)
 }
 
 /// Decrypt an info file, detecting the repository format from the bytes themselves.
