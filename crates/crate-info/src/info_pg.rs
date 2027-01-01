@@ -252,20 +252,6 @@ pub fn info_pg_new_load(bytes: &[u8], pg_type: InfoPgType) -> Result<(InfoPg, u3
     Ok((info_pg, format, version))
 }
 
-/// Byte-oriented equivalent of C `infoPgSave`, returning the file contents instead of writing them
-/// through an `IoWrite`. Same sections, same order, same checksum, same format and version fields.
-///
-/// # Errors
-/// `FormatError` when a key or value contains a linefeed.
-pub fn info_pg_save(
-    info: &InfoPg,
-    pg_type: InfoPgType,
-    format: u32,
-    version: &String,
-) -> Result<String> {
-    info.save_to_bytes(pg_type, format, version)
-}
-
 fn find_byte(bytes: &[u8], needle: u8) -> i32 {
     for i in 0..bytes.len() {
         if bytes[i] == needle {

@@ -184,8 +184,15 @@ fn full_backup_writes_a_verifiable_layout_and_releases_the_backup_point() {
         "backup/test/backup.info".to_string(),
         "backup/test/backup.info.copy".to_string(),
         "backup/test/backup.history".to_string(),
-        "backup/test/backup.history/2026".to_string(),
-        format!("backup/test/backup.history/2026/{label}.manifest.gz"),
+        // The history year comes from the backup label, never from a literal. A label is
+        // `YYYYMMDD-hhmmssF`, so its first four characters are the year, and hardcoding 2026 made this
+        // test fail the moment the wall clock rolled to 2027-01-01, in a file that has nothing to do
+        // with the port. Taking the year from the label also keeps it stable under a mocked clock.
+        format!("backup/test/backup.history/{}", &label[..4]),
+        format!(
+            "backup/test/backup.history/{}/{label}.manifest.gz",
+            &label[..4]
+        ),
         "backup/test/latest".to_string(),
         format!("backup/test/{label}"),
         format!("backup/test/{label}/backup.manifest"),
