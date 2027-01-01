@@ -364,6 +364,94 @@ that relation's *compressed* size. The lz4 byte output is unchanged and re-prove
 `backup_codec_oracle` (all four codecs, both directions, including bundled lz4), but its memory
 behaviour is a remaining gap, not part of this fix.
 
+### 2027-01-01 — the gz size gap is the engine, not the parameters
+
+**Status: negative result.** The hypothesis under test was that the gz size gap (+3.0% at level 6,
++4.8% at level 9 over the reference) is a compressor *parameter* difference rather than an inherent
+cost of zlib-rs. The reference's parameters and ours were extracted and compared; exactly one
+differs, and that one is measured on this dataset's real bytes to be worth roughly a tenth of the
+gap. The remaining ~90% is the engine.
+
+#### The five `deflateInit2` parameters, reference vs ours
+
+The reference initialises zlib with
+`deflateInit2(level, Z_DEFLATED, (raw ? 0 : WANT_GZ) | WINDOW_BITS, MEM_LEVEL, Z_DEFAULT_STRATEGY)`
+where `WINDOW_BITS = 15`, `WANT_GZ = 16`, `MEM_LEVEL = 9` (all in the reference's gz header). Ours
+drives the flate2 `zlib-rs` backend, which calls `zlib_rs::Deflate::new(level, zlib_header,
+window_bits)` with `zlib_rs::DeflateConfig::default()` filling the rest.
+
+| parameter | reference | ours (flate2 → zlib-rs) | same? |
+|-----------|-----------|--------------------------|-------|
+| level | requested (−1..9; −1 → 6) | requested (−1..9; −1 → 6) | yes |
+| method | `Z_DEFLATED` = 8 | `Method::Deflated` = 8 | yes |
+| windowBits | `(raw ? 0 : 16) \| 15` → 31 (gzip) or 15 (zlib) | 31 or 15 (same wrappers) | yes |
+| memLevel | **9** (`MEM_LEVEL`) | **8** (`zlib_rs::DEF_MEM_LEVEL`; flate2 cannot set it) | **no** |
+| strategy | `Z_DEFAULT_STRATEGY` = 0 | `Strategy::Default` = 0 | yes |
+
+One difference: memLevel. There is no streaming-vs-oneshot split — the reference passes the same
+`deflateInit2` on both the copy path and the block-incremental path; only `windowBits` changes with
+`raw`.
+
+#### What memLevel 9 is worth, on this dataset's real bytes
+
+Measured on 306,905,088 bytes read directly from the `bench_1` heap relation — the dataset's actual
+PostgreSQL pages, not a synthetic payload — one stream per cell, gzip wrapper:
+
+| engine | level | memLevel 8 | memLevel 9 | delta |
+|--------|-------|-----------:|-----------:|------:|
+| zlib (the reference's engine) | 6 | 11,566,302 | 11,534,548 | −0.27% |
+| zlib (the reference's engine) | 9 | 11,332,770 | 11,300,486 | −0.28% |
+| zlib-rs (ours) | 6 | 11,937,350 | 11,906,052 | −0.26% |
+| zlib-rs (ours) | 9 | 11,998,398 | 11,973,058 | −0.21% |
+
+At the same memLevel the engine gap on those same bytes is zlib-rs vs zlib: +3.2% at level 6 and
++5.9% at level 9. The parameter is worth about a tenth of the engine difference.
+
+#### Full-scale confirmation, same method as 2026-12-31
+
+A temporary build set memLevel = 9 through `zlib_rs::DeflateConfig` directly (the only way to
+express it, see below), then ran the same `scripts/bench/bench.sh` sweep — 3 runs, medians,
+back-to-back against the reference, nothing discarded:
+
+| ct | lvl | R wall | C wall | R repo | C repo |
+|----|-----|--------|--------|--------|--------|
+| gz | 6 | 16.17 s | 27.01 s | 112,856 KB | 109,828 KB |
+| gz | 9 | 24.26 s | 84.17 s | 112,936 KB | 107,904 KB |
+
+Size three ways, as the method requires. **Against the reference** (same session, back-to-back):
+R is +2.76% at level 6 and +4.66% at level 9. **Against our own previous number** (2026-12-31:
+112,760 / 112,740 KB): +96 KB (+0.09%) and +196 KB (+0.17%) — confounded by session drift, because
+the *reference's* own size moved +372 KB between the two sessions (109,456 → 109,828), so the
+dataset is not byte-identical between sessions and the absolute change is not attributable to
+memLevel alone. **In absolute kilobytes**: 112,856 (level 6), 112,936 (level 9).
+
+The persistent ~2.8% / ~4.7% with memLevel already aligned is the engine. zlib-rs makes different
+match and block decisions than zlib at the same level, and at level 9 it does not carry the level-9
+work the way zlib does (its own level 9 compressed this data *larger* than its level 6). The speed
+win is unchanged and real: R is 1.7× faster at level 6 and 3.5× faster at level 9, and every byte it
+writes remains a valid gzip stream the reference reads.
+
+#### Why no code changed
+
+Aligning memLevel to 9 is the one legitimate parameter fix, but flate2's public `Compression` facade
+carries only the level — it cannot express memLevel. Setting it requires calling
+`zlib_rs::Deflate::new_with_config` directly, i.e. promoting `zlib-rs` (already flate2's vendored,
+locked 0.6.8 backend) to a direct `crate-io` dependency. That is a dependency change, which this
+round's "no new dependency" rule and the gate's `.gate/deps-approved` approval mechanism forbid
+without explicit approval. Because the measured effect is ~0.26% and does not close the gap, the
+honest answer is this negative result — the comparison table plus the measurement — rather than a
+dependency that chases a tenth of a point.
+
+#### What was not changed
+
+- **Decompressed bytes**: unchanged, proven both directions by `scripts/t1-backup-compat.sh`,
+  `scripts/t2-restore-parity.sh` on a PgBackRust-written and a reference-written repository
+  (byte-identical trees), and the full suite with `PGBR_VERIFY_ORACLE=1` and
+  `PGBR_ENCRYPTED_ORACLE=1` (codec oracle and encrypted-write oracle both pass).
+- **The decompression path**: untouched. **Reference fixtures**: untouched. **Our fixtures**:
+  none changed, because no code shipped.
+- **No user-visible option**: no default, level, codec or flag changed.
+
 ### The gap list (what this measurement found, cause against the C)
 
 Every axis where the port is slower, with the cause identified and classified as **ours** (fixable in

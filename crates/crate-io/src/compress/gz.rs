@@ -9,6 +9,13 @@
 //!   around a deflate stream, *not* a no-wrapper deflate stream.
 //!
 //! Level `-1` means `Z_DEFAULT_COMPRESSION`, which zlib treats as 6.
+//!
+//! One parameter of that call is not honoured here: `flate2::Compression` carries only the level,
+//! so the `memLevel = 9` in the reference's `deflateInit2` is not expressible through flate2 and the
+//! zlib-rs backend stays at its `DEF_MEM_LEVEL` (8). Closing it would promote `zlib-rs` from
+//! flate2's internal backend to a direct dependency, which the dependency rules forbid; and the gap
+//! is measured to be ~0.26% of the output size, not the engine-level difference between zlib-rs and
+//! zlib (see `docs/BENCHMARKS.md`, 2027-01-01). Recorded so the known difference stays visible.
 
 use std::io::Write as _;
 
